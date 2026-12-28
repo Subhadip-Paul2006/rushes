@@ -3,7 +3,7 @@
 import os
 import sys
 
-__version__ = "0.4.0b2"
+__version__ = "0.4.0"
 
 # Libraries Rushes loads that report usage to their maker unless told not to. Set here, before any of them is imported
 # and inherited by every child process: ONNX Runtime sends events to Microsoft by default in its official builds, and
@@ -11,6 +11,16 @@ __version__ = "0.4.0b2"
 LIBRARY_TELEMETRY_OFF = {"ORT_DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
 for _name, _value in LIBRARY_TELEMETRY_OFF.items():
     os.environ.setdefault(_name, _value)
+
+# Windows looks for programs in the current folder first, which is the folder of the videos: only PATH counts.
+if sys.platform == "win32":
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
+    if sys.version_info < (3, 12):  # shutil.which reads that variable from Python 3.12 on
+        import shutil
+
+        from .which import which_on_path
+
+        shutil.which = which_on_path
 
 # Once PyTorch is loaded, MediaPipe prints its debug lines (thousands in one run) unless the shared logger's level is given.
 os.environ.setdefault("GLOG_v", "0")

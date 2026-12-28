@@ -33,14 +33,20 @@
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
       "wix": {
-        "version": "0.4.302",
+        "version": "0.4.999",
         "upgradeCode": "64add410-750f-5205-9e73-1cd13c3ebc03",
         "template": "windows/main.wxs",
         "fragmentPaths": ["windows/setup.wxs", "setup/engine.wxs"]
       }
     },
     "linux": {
-      "deb": { "section": "video", "recommends": ["ffmpeg"] }
+      "appimage": {
+        "files": { "/usr/share/rushes/system-libraries.sh": "linux/system-libraries.sh" }
+      },
+      "deb": {
+        "section": "video",
+        "recommends": ["ffmpeg", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad", "gstreamer1.0-libav"]
+      }
     }
   },
   "plugins": {
