@@ -267,8 +267,10 @@ def turn(
         elif not (ctx.outdir / "work/edl.json").is_file():
             reply.update(status="unchanged", text="I can't change that yet. There is no cut to edit.")
         else:
-            parsed = directions.parse_to_run(ctx, profile, text, at=at, selected=selected, meant=meant)
-            note = {"text": text, "scope": "video", "t": float(at or 0)}
+            parsed = thread.answer_offer(text, msgs, profile.name) or directions.parse_to_run(
+                ctx, profile, text, at=at, selected=selected, meant=meant
+            )
+            note = {"text": parsed.get("note", text), "scope": "video", "t": float(at or 0)}
             pick = re.fullmatch(r"Script line ([1-9]\d{0,5}): use take ([1-9]\d{0,5})", text, re.I)
             unavailable = parsed.get("unavailable")
             if pick or unavailable:
@@ -276,7 +278,7 @@ def turn(
             refused = bool(parsed.get("refused"))
             if refused:  # understood, and it would spoil the picture: the answer says what works instead
                 reply.update(status="unchanged", text=parsed["message"])
-            if not parsed["understood"] and not refused:
+            if not parsed["understood"] and not refused and not parsed.get("note"):
                 probe = feedback.apply_to_run(ctx, profile, dry_run=True, direction=thread._merge({}, parsed, note))
                 if not probe["edits_changed"] and all(n["status"] == "not_understood" for n in probe["notes"]):
                     try:
@@ -292,15 +294,35 @@ def turn(
             scoped = thread._merge({}, parsed, note)
             # what a language model read into the message is the model's choice, not the person's
             author = origin.MODEL if parsed.get("via") == "model" else origin.who()
+            pending = None
             if not pick and not unavailable and not refused:
                 stays = directions.lasting(parsed)
                 with origin.acting(author):
-                    feedback.save(take, ctx.outdir, thread._merge(before["feedback"], stays, note), profile)
+                    pending = thread._merge(before["feedback"], stays, note)
+                    feedback.save(take, ctx.outdir, pending, profile)
+                    saved = feedback.rev(take)
             if "status" not in reply:
                 with origin.acting(author):
                     result = feedback.apply_to_run(
-                        ctx, profile, direction=scoped, take_choice=(int(pick[1]), int(pick[2])) if pick else None
+                        ctx,
+                        profile,
+                        direction=scoped,
+                        prior_notes=before["feedback"].get("notes", []),
+                        take_choice=(int(pick[1]), int(pick[2])) if pick else None,
                     )
+                    if pending is not None:
+                        # Only this turn was applied. Leave other proposals, skipped settings and votes alone.
+                        done = {d["id"] for d in result["applied"] + result["already"]}
+                        kept = [d for d in pending["decisions"] if d["action"] != "change" or d["id"] not in done]
+                        values = _read(files["edits"], "edits").get("profile", {})
+                        made = {k for k, v in scoped.get("profile", {}).items() if k in values and values[k] == v}
+                        if made or kept != pending["decisions"]:
+                            pending["decisions"] = kept
+                            for key in made:
+                                pending["profile"].pop(key, None)
+                            if not pending.get("profile"):
+                                pending.pop("profile", None)
+                            feedback.save(take, ctx.outdir, pending, profile, since=saved)
                 if pick and result["edits_changed"]:
                     parsed["changes"].append({"say": text})
                 status, answer, said = thread._reply(parsed, result, note)

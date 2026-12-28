@@ -164,21 +164,35 @@ def ffmpeg_major(version_line: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-@lru_cache(maxsize=1)
-def filter_script_flag() -> str:
-    """The ffmpeg option that reads a ``-filter_complex`` graph from a file.
-
-    FFmpeg 7 added ``-/filter_complex <file>`` and FFmpeg 8 removed ``-filter_complex_script``; 6.x (Ubuntu 24.04)
-    only has the old one. Git snapshots and unparsable versions are new builds, so they get the new form.
-    """
+def ffmpeg_version() -> str:
+    """The first line of ``ffmpeg -version``; empty when it does not run."""
     try:
-        first = subprocess.run(
+        said = subprocess.run(
             ["ffmpeg", "-version"], capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace"
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return "-/filter_complex"
-    major = ffmpeg_major(first.splitlines()[0] if first else "")
-    return "-filter_complex_script" if major is not None and major < 7 else "-/filter_complex"
+        return ""
+    return said.splitlines()[0] if said else ""
+
+
+@lru_cache(maxsize=1)
+def _before_ffmpeg_7() -> bool:
+    """Whether the installed ffmpeg is 6.x (Ubuntu 24.04). Git snapshots and unparsable versions are new builds."""
+    major = ffmpeg_major(ffmpeg_version())
+    return major is not None and major < 7
+
+
+def filter_script_flag() -> str:
+    """The ffmpeg option that reads a ``-filter_complex`` graph from a file.
+
+    FFmpeg 7 added ``-/filter_complex <file>`` and FFmpeg 8 removed ``-filter_complex_script``; 6.x only has the old one.
+    """
+    return "-filter_complex_script" if _before_ffmpeg_7() else "-/filter_complex"
+
+
+def input_time_base() -> list[str]:
+    """Keep the times of the recording as they are. FFmpeg 9.1 takes the word only, 6.0 the number only."""
+    return ["-enc_time_base", "-1" if _before_ffmpeg_7() else "demux"]
 
 
 def which(name: str) -> str | None:
