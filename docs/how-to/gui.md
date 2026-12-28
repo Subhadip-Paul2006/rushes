@@ -8,7 +8,7 @@ The studio runs on your machine, and your recordings stay there unless you set u
 - a hosted AI service, switched on in **Settings, AI services** or in a profile, gets the transcript and other text about
   the video: captions, cuts, measurements of sound and picture, the names of your clips, your notes, messages, decisions
   and settings, and what Rushes chose and why. With `scan.ocr` on the co-pilot sends text read from the
-  screen, and with pictures allowed the storyboard sends what a model on your computer saw in the stills
+  screen, and with pictures allowed the storyboard sends what a local model saw in the stills
   ([which job sends what](../models.md#choosing-services-by-job)). Pictures go only when you allow them;
 - an AI agent you connect gets what the Rushes tools tell it;
 - a computer you paired or named as a worker gets the recordings it works on;
@@ -87,8 +87,8 @@ request a different edit. When the run finishes, play the finished video in plac
 
 A new project starts **guided**, at the level you chose last, or at the one [your profile names](agent-panel.md#how-often-to-ask).
 **Hands-off** runs straight through. **Guided** waits for your approval of the storyboard, and after that stops only when
-the profile sets `review.signoff`. **Hands-on** also stops for the cut, look and package. [Sign-off](sign-off.md) says
-what each stop means.
+the profile sets `review.signoff`. **Hands-on** stops after the cut, then waits for look and package approval before rendering.
+When you continue a run that stopped for [sign-off](sign-off.md), only **Hands-off** skips the remaining approvals.
 
 ## Name and delete projects
 
@@ -174,6 +174,11 @@ On **Review**, the video and the first decision are on screen together. **Pictur
 on the picture, comparing and zoom; its label says so while one of them is on. The timeline accepts finger scrubbing,
 horizontal swipes and a two-finger pinch; a tap near a mark picks the nearest one. Buttons, sliders and editing grips
 are at least 44 px.
+
+This browser can restore unsaved choices, notes and drafts after a reload, a closed tab or a crash.
+It keeps them for up to 30 days at the same address if browser storage is available. Save before quitting Rushes.
+A restart can change the address. **Save feedback** saves your review choices and added notes. Send or copy
+unfinished messages separately.
 
 Use the browser's **Add to Home Screen** action for a standalone window. Rushes supplies a web app manifest and safe
 area spacing for notches and home indicators. It does not install a service worker or cache footage for offline use:
@@ -348,6 +353,9 @@ Remove the chip to clear the reference. Rushes understands directions such as th
 - "2 seconds longer", "half a second shorter": a graphic or a B-roll insert stays on screen longer or shorter; a piece
   of the cut ends later or earlier (whole sentences, as when you drag its edge).
 - "remove this", "put this back": leave it out, or bring back the sentence the cut left out there.
+- "remove the last sentence", "cut the second sentence", "remove the next sentence", "remove sentence 3": that sentence of
+  the finished video, wherever the playhead is ("previous" and "next" start from it). If it is not clear which one you
+  mean, Rushes asks and changes nothing.
 - "move the camera to the top left", "put the captions at the top".
 - "make the map 5 seconds long", "remove the lower third": a decision named by its name instead of "this".
 
@@ -371,12 +379,15 @@ wrong always shows.
 
 The version is at the foot of the sidebar. Click it for **Settings, Updates**, where you can check for a newer one.
 
-## If the page says the UI is not built
+## If the page says the studio is missing
 
-A pip-installed Rushes ships the built studio. In a source checkout, build it once (Node 22 or newer):
+Published wheels include the studio pages. In a source checkout, build them with Node.js 22.12 or newer and npm,
+then restart the server.
 
 ```bash
-cd ui && npm ci && npm run build
+cd ui
+npm ci
+npm run build
 ```
 
 or point `--ui` (or `RUSHES_UI_DIR`) at a built `dist` folder.

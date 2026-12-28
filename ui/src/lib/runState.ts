@@ -109,6 +109,8 @@ export interface NeedsYou {
   group: SignoffGroupName | null;
   /** The one thing to do: sign the group off, approve the storyboard, or build (changes come first, or all is signed). */
   next: 'sign' | 'board' | 'build';
+  /** The question is answered already, elsewhere: nothing is left but to go on. */
+  resumes?: true;
   steps: { group: SignoffGroupName; label: string; state: 'signed' | 'current' | 'next' | 'stale' }[];
 }
 
@@ -118,6 +120,8 @@ export interface Failure {
   groups?: CheckGroup[];
   repair?: FailedCheck;
   title: string;
+  /** The result in one sentence: the headline, the panel beside the video and the status bar say this and nothing else. */
+  said: string;
   why: string;
   stoppedAt: string;
   ranSecs: number | null;
@@ -153,7 +157,7 @@ const GROUP_COVERS: Record<SignoffGroupName, string> = {
   package: 'the graphics, captions and chapter names',
 };
 
-function signoffNeed(signoff: SignoffStatus | null): NeedsYou | null {
+function signoffNeed(signoff: SignoffStatus | null, asked?: SignoffGroupName): NeedsYou | null {
   if (!signoff) return null;
   const order: SignoffGroupName[] = ['cut', 'look', 'package'];
   const groups = [...signoff.groups].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group));
@@ -165,6 +169,11 @@ function signoffNeed(signoff: SignoffStatus | null): NeedsYou | null {
     return { title: 'Your changes come first', covers: `Rushes makes them, then you sign off the ${changed.group}.`, group: null, next: 'build', steps: [] };
   }
   if (!target) return null;
+  // what comes after a signed cut was not made yet: the run goes on to the next question
+  if (target.group !== 'cut' && !target.can_sign && target.missing?.length) {
+    const title = asked === target.group ? `The ${asked} is not ready to sign off` : `The ${asked ?? 'cut'} is signed off`;
+    return { title, covers: `Rushes goes on, then you sign off the ${target.group}.`, group: null, next: 'build', resumes: true, steps: [] };
+  }
   let seen = false;
   const steps = groups.map((group) => {
     let state: 'signed' | 'current' | 'next' | 'stale';
@@ -265,7 +274,13 @@ function runSeconds(r: RunView): number | null {
   return r.started != null && r.lastT != null ? Math.max(0, r.lastT - r.started) : null;
 }
 
-function makeFailure(r: RunView, lastSecs: Record<string, number>): Failure | null {
+/** What the final check found, in the words every place uses (#988). `video`: there is one to watch. */
+export function checksSaid(failed: number, video: boolean): string {
+  const what = failed ? `${failed} ${failed === 1 ? 'check' : 'checks'} failed` : 'the final check failed';
+  return video ? `The video is made, but ${what}` : capitalize(what);
+}
+
+function makeFailure(r: RunView, lastSecs: Record<string, number>, video: boolean): Failure | null {
   const bad = r.gates.filter((gate) => !gate.ok && !gate.warn_only);
   const warns = r.gates.filter((gate) => !gate.ok && gate.warn_only);
   const errored = r.order.map((name) => r.stages[name]).find((stage) => stage?.status === 'failed' && stage.error);
@@ -288,6 +303,7 @@ function makeFailure(r: RunView, lastSecs: Record<string, number>): Failure | nu
     : 'Rushes stopped before this part of the edit was ready.');
   return {
     title,
+    said: finalCheck ? checksSaid(gates.length, video) : title,
     why,
     stoppedAt: r.lastT == null ? '' : new Date(r.lastT * 1000).toISOString(),
     ranSecs: runSeconds(r),
@@ -316,7 +332,7 @@ function signoffHold(r: RunView, signoff: SignoffStatus | null, held: boolean): 
   if (r.waitsFor?.waits_for === 'signoff') {
     const group = r.waitsFor.group;
     if (!signoff && group) return { title: `Waiting for you to sign off the ${group}`, covers: GROUP_COVERS[group], group, next: 'sign', steps: [] };
-    return signoffNeed(signoff) ?? { title: 'Everything is signed off', covers: 'The finished video can be made now.', group: null, next: 'build', steps: [] };
+    return signoffNeed(signoff, group ?? undefined) ?? { title: 'Everything is signed off', covers: 'The finished video can be made now.', group: null, next: 'build', steps: [] };
   }
   if (!r.ended || r.ok !== false || (r.failed && r.failed !== 'render')) return null;
   const gate = [r.endError, r.stages.render?.error].some(e =>
@@ -370,9 +386,11 @@ export function summarize(i: {
   renderHeld?: boolean;
   stopped: { stage: string; done: number } | null;
   videoSecs?: number | null;
+  /** There is a finished video to watch, whatever its checks say. */
+  video?: boolean;
 }): RunSummary {
   const { r } = i;
-  const detectedFailure = makeFailure(r, i.lastSecs);
+  const detectedFailure = makeFailure(r, i.lastSecs, !!i.video);
   // A failure seen in this run's own events outranks an older interruption read from persisted status.
   const failure = i.starting ? null : detectedFailure;
   const hold = i.starting ? null : boardHold(r) ?? signoffHold(r, i.signoff, !!i.renderHeld);
@@ -401,7 +419,7 @@ export function summarize(i: {
   else if (kind === 'running') text = current ? `${headline(current.name, r.cutMode)}${pieceText(current)}` : 'Running';
   else if (kind === 'paused') text = current && !i.starting ? `Paused · ${headline(current.name, r.cutMode)}${pieceText(current)}` : 'Paused';
   else if (kind === 'needs-you') text = needsYou?.title ?? 'Waiting for you';
-  else if (kind === 'failed') text = failure?.title ?? 'The run stopped';
+  else if (kind === 'failed') text = failure?.said ?? 'The run stopped';
   else if (kind === 'stopped' && i.stopped) text = `Stopped · ${headline(i.stopped.stage, r.cutMode)}`;
   else if (kind === 'done') {
     const parts = [`Finished in ${fmtSecs(r.secs) || '0.0s'}`];
@@ -413,7 +431,7 @@ export function summarize(i: {
 
   const pill = { ...PILLS[kind] };
   const failedChecks = failure?.gates.filter((gate) => gate.kind === 'failed').length ?? 0;
-  if (kind === 'failed' && failedChecks) pill.label = failedChecks > 1 ? `Failed · ${failedChecks} checks` : 'Failed a check';
+  if (kind === 'failed' && failedChecks && failure?.checks) pill.label = checksSaid(failedChecks, false); // of the final check: another step says itself what went wrong
   return {
     kind,
     pill,

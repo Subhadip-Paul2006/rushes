@@ -530,6 +530,7 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl:
         "sfx": [],
         "max_pause_floor": max_floor,
         "max_boom": max_boom,
+        "max_harshness": float(ctx.p("qa.max_harshness", voice_chain.BRIGHT_MAX)),
         "tail_s": held_tail_s(edl),
         "bed_music": soundrun.has_music({"sound": sound}),
         "loud": loud_spans(edl),
@@ -673,6 +674,8 @@ def _key_values(values: dict) -> dict:
     generated = str(values.get("audio.music_generate") or "").strip()
     if generated or values.get("audio.music"):
         values["music bed"] = "measured"  # a bed that falls silent is made good (rushes#1080)
+    if values.pop("llm.provider", None) == "none":
+        values["generate.no_ai"] = True
     if generated and not values.get("audio.music"):
         return values
     return {k: v for k, v in values.items() if not k.startswith(("generate.", "audio.music_generate"))}
@@ -766,7 +769,8 @@ def _unended(facts: dict) -> list[str]:
     version=9,
     reads=[
         *("audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"),
-        *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.max_boom", "qa.warn_only"),
+        *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.max_boom", "qa.max_harshness"),
+        "qa.warn_only",
         *("sound.library", "sound.music", "sound.music_mood", "sound.music_sections", "sound.music_under_db"),
         *(
             "sound.music_where",
@@ -781,6 +785,7 @@ def _unended(facts: dict) -> list[str]:
         ),
         *("intro.place", "render.intro", *J.reads("bumper")),
         "generate",
+        "llm.provider",
     ],
     key_values=lambda ctx, values: _key_values(values),
     inputs=_inputs,

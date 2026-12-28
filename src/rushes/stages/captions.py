@@ -1916,7 +1916,6 @@ def accent_marks(words: Sequence[Sequence], C: dict) -> set[int]:
 
 
 HIGHLIGHTS = ("spoken", "keywords", "both", "none")
-ANIMATIONS = ("none", "fade", "pop", "bounce", "rise")
 
 
 def display_case(chunks: list[list[list]], C: dict) -> list[list[list]]:
@@ -2721,6 +2720,8 @@ def _salience_reasons(ctx: Ctx) -> list[dict | str]:
         return []
     if isinstance(doc, list):
         return doc
+    if not isinstance(doc, dict):
+        return []
     for key in ("sentences", "reasons", "terms", "items", "salience"):
         if isinstance(doc.get(key), list):
             return doc[key]

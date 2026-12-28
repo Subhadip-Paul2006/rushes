@@ -5,7 +5,7 @@
   // order with the messages, and the tail that always sits at the bottom (questions, the choice being weighed).
   import { tick, untrack, type Snippet } from 'svelte';
   import { app } from '../lib/app.svelte';
-  import { autonomy, runRequestFor } from '../lib/autonomy.svelte';
+  import { autonomy, goesOnAsking, runRequestFor } from '../lib/autonomy.svelte';
   import { appendPair, sayBody } from '../lib/thread';
   import { estimate, intent, option, merge, nextTurn, plain, arrived, keepWaiting, readWaiting, type Answering, type Pending, type Point, understoodLine } from '../lib/conversation';
   import { reducedMotion } from '../lib/motion';
@@ -42,11 +42,11 @@
   const kept = untrack(() => readWaiting(take, profile));
   let queue = $state<Pending[]>(kept.queue);
   /** a request phrased as a question, waiting for "do it" or "explain it" */
-  let undecided = $state<{ text: string; point: Point | null } | null>(kept.undecided);
+  let undecided = $state(kept.undecided);
   let sending = $state<Pending | null>(null);
   let failed = $state<Pending | null>(null);
   let interrupted = $state(false);
-  let minutes = $state(0);
+  let minutes = $state<number | 'unknown'>(0);
   let unsure = $state(false);
   let understood = $state(''); // one line: what was read in the request, where, and what it does to the length
   let scroll = $state<HTMLElement>();
@@ -54,7 +54,7 @@
   let box = $state<HTMLTextAreaElement>();
   let following = true;
   let fresh = $state(false);
-  let noService = $state(false);
+  let noService = $state(false); let offHere = $state(false);
   const rows = $derived(merge(items, messages, join));
   const seconds = $derived(s ? estimate(s.run, s.lastSecs) : 0);
   const point = $derived(s?.point);
@@ -71,6 +71,7 @@
   $effect(() => { blocking = confirm; });
   $effect(() => { waiting = queue.flatMap(q => q.about ?? []); });
   $effect(() => keepWaiting(take, profile, { queue, undecided }));
+  $effect(() => { if (s) s.unsent = queue.filter(q => !q.held).length + Number(!!undecided); });
   $effect(() => { if (point || answering?.id !== replyId) replyId = ''; });
   const tries = $derived(enabled && !readOnly && !text && !point && !answering && !said && phase === 'ready' ? examples.slice(0, 2) : []);
   export function writeAnswer(id: string) {
@@ -99,6 +100,7 @@
   $effect(() => {
     if (s && enabled && app.caps.ai_services) void app.client.aiServices(profile).then(data => {
       noService = data.none.in_use || (data.provider === 'auto' && !data.local.in_use && !data.routing?.available.length);
+      offHere = !!data.own && data.none.in_use;
     }).catch(() => {});
   });
   // A change said while a run works: when the run has picked it up, the message and its answer are in the conversation.
@@ -199,6 +201,14 @@
     return true;
   }
 
+  // A refresh while someone types must not give the same numbers new meanings.
+  const shown = () => board?.now && board.answer?.rev ? { rev: board.answer.rev, ops: board.operations.length } : undefined;
+  let draftBoard = $state<Pending['board']>();
+  $effect(() => {
+    if (!text) draftBoard = undefined;
+    else draftBoard ??= untrack(shown);
+  });
+
   function reference(mode: 'ask' | 'change', at: Point | null | undefined): Point | null {
     return board && mode === 'ask' ? { at: at?.at ?? 0, id: 'board:' + (at?.part ?? '') } : at ?? null;
   }
@@ -216,13 +226,13 @@
       return;
     }
     if (!point && !confirm && matchTake?.(clean)) return;
-    if (mode === 'unsure') undecided = { text: clean, point: point ?? null };
-    else queue.push({ text: clean, point: reference(mode, point), mode });
+    if (mode === 'unsure') undecided = { text: clean, point: point ?? null, board: draftBoard };
+    else queue.push({ text: clean, point: reference(mode, point), mode, board: mode === 'change' ? draftBoard : undefined });
     if (s && !(s.review && point?.id)) s.point = null;
   }
   function decide(mode: 'ask' | 'change') {
     if (!undecided) return;
-    queue.push({ text: undecided.text, point: reference(mode, undecided.point), mode });
+    queue.push({ text: undecided.text, point: reference(mode, undecided.point), mode, board: mode === 'change' ? undecided.board : undefined });
     undecided = null;
   }
 
@@ -232,7 +242,7 @@
   });
 
   export function request(text: string, words: string, point: Point | null, about: string, cancel: () => void) {
-    queue.push({ text, words, point, mode: 'change', about, cancel });
+    queue.push({ text, words, point, mode: 'change', about, cancel, board: point?.id === 'board:' ? draftBoard ?? shown() : undefined });
     void tick().then(() => reveal());
   }
 
@@ -242,30 +252,41 @@
   }
   async function deliver(turn: Pending, confirmed = false) {
     sending = turn;
-    const run = runRequestFor(profile, autonomy.level, app.caps.signoff);
+    const run = goesOnAsking(runRequestFor(profile, autonomy.level, app.caps.signoff), s?.run.waitsFor, app.caps.signoff);
     const body = sayBody(turn.text, turn.point?.at ?? null, turn.point?.id ?? null, run);
     try {
       if (turn.mode === 'change') {
-        if (changeBoard(turn.text, turn)) {
+        if (changeBoard(turn.text, turn)) { // "this" is the selected part; the rest is read by the server
           queue.splice(queue.indexOf(turn), 1);
           return;
         }
-        if (turn.point?.part) {
-          app.toast('info', 'Select a part and try “move this earlier”, “remove this” or “restore this”.');
-          queue.splice(queue.indexOf(turn), 1);
-          if (!text) text = turn.text;
-          return;
+        if (turn.board) {
+          await board?.sent;
+          turn.sent = messages.length;
+          const said = await app.client.say(take, {
+            profile, text: turn.text, words: turn.words, mode: 'change', id: 'board:' + (turn.point?.part ?? ''), board: turn.board,
+          });
+          if (!said.elsewhere) {
+            messages = appendPair(messages, said.message, said.reply);
+            done(turn);
+            await board?.refresh();
+            return;
+          }
+          turn.board = turn.sent = undefined;
         }
-        if (!confirmed && seconds >= 60 && s && !active) {
-          // Only count the steps downstream of a known change. Unknown directions
-          // use the last whole run as an upper estimate, before any write.
-          const parsed = await app.client.parseDirection(take, profile, { text: body.text, at: body.at, id: body.id }).catch(() => null);
-          const stages = parsed?.changes.map(c => c.stage) ?? [];
-          const duration = parsed?.refused ? 0 : stages.length === 1 && stages[0] ? cost(stages[0], s.run, s.lastSecs) ?? seconds : seconds;
-          if (duration >= 60) {
+        const held = s?.run.waitsFor?.waits_for === 'signoff';
+        if (!confirmed && s && !active && (seconds >= 60 || held)) {
+          const parsed = await app.client.parseDirection(take, profile, body).catch(() => null);
+          let duration = parsed?.effect?.seconds ?? null;
+          // Older servers have no estimate. Only a complete run can supply one.
+          if (!held && parsed?.effect === undefined) {
+            const stages = parsed?.changes.map(c => c.stage) ?? [];
+            duration = stages.length === 1 && stages[0] ? cost(stages[0], s.run, s.lastSecs) ?? seconds : seconds;
+          }
+          if (!parsed?.refused && (duration === null ? run.no_signoff || seconds >= 60 : duration >= 60)) {
             const pack = parsed?.understood ? await app.client.reviewPack(take, profile).catch(() => null) : null;
             understood = understoodLine(parsed, pack);
-            minutes = Math.ceil(duration / 60);
+            minutes = duration === null ? 'unknown' : Math.ceil(duration / 60);
             unsure = parsed?.understood === false; // the server reads it again and may find a change
             return;
           }
@@ -318,10 +339,13 @@
           {@render item?.(row.item)}
         {:else if row.message}
           {@const m = row.message}
+          {@const off = !!m.op && !!board?.state.undone.includes(m.op)}
           <div class="msg enter" class:you={m.from === 'you'} data-testid="thread-message">
-            <p>{#if m.from === 'you'}{m.text}{:else if timed}{@render timed(plain(m.text))}{:else}{plain(m.text)}{/if}</p>
+            <p class:off>{#if m.from === 'you'}{m.text}{:else if timed}{@render timed(plain(m.text))}{:else}{plain(m.text)}{/if}</p>
             {#if m.status === 'noted'}<small>Not applied · kept as a note</small>{/if}
-            {#if (m.undoable && !readOnly) || m.status || (m.from !== 'you' && plain(m.text) !== m.text)}
+            {#if m.op && board?.now}
+              <div class="acts"><button class="btn sm" disabled={readOnly} onclick={() => off ? board?.putBack(m.op!) : s?.undoOnBoard(m.op!)}>{off ? 'Put back' : 'Undo'}</button></div>
+            {:else if (m.undoable && !readOnly) || m.status || (m.from !== 'you' && plain(m.text) !== m.text)}
               <div class="acts">
                 {#if m.undoable && !readOnly}
                   <button class="btn sm" disabled={queue.some(q => q.undo === m.id)} onclick={() => queue.push({ mode: 'undo', undo: m.id, text: 'Undo', point: null })}><Icon name="undo" size={14} />Undo</button>
@@ -358,7 +382,7 @@
       {#if !undecided && (failed || minutes)}
         <div class="msg enter" tabindex="-1" data-question data-testid="agent-question">
           {#if !failed && (understood || unsure)}<p data-testid="understood">{understood || 'I could not tell yet what to change. I will read it again when you go ahead.'}</p>{/if}
-          <p>{failed ? interrupted ? 'The page closed while this message was being sent. Send it again?' : 'Could not send. Try again when the project is free.' : unsure ? `If this changes the edit, updating the video could take about ${minutes} min. Go ahead?` : `Updating the video could take about ${minutes} min. Make this change?`}</p>
+          <p>{failed ? interrupted ? 'The page closed while this message was being sent. Send it again?' : 'Could not send. Try again when the project is free.' : minutes === 'unknown' ? 'The run time is unknown. Make this change?' : unsure ? `If this changes the edit, updating the video could take about ${minutes} min. Go ahead?` : `Updating the video could take about ${minutes} min. Make this change?`}</p>
           <div class="acts">
             <button class="btn sm" onclick={() => { if (failed) failed = null; else if (pending) { minutes = 0; void deliver(pending, true); } }}>{failed ? interrupted ? 'Send again' : 'Try again' : unsure ? 'Go ahead' : 'Make change'}</button>
             <button class="btn sm ghost" onclick={() => cancel(failed ? queue.indexOf(failed) : 0)}>Cancel</button>
@@ -377,7 +401,7 @@
 {#if enabled || target}
   <form onsubmit={e => { e.preventDefault(); submit(); }}>
     {#if readOnly}<small>Choose an installed profile to send messages.</small>{/if}
-    {#if noService && !target}<small>Choose a service in Settings for questions.</small>{/if}
+    {#if noService && !target}<small>{offHere ? 'AI is off for this profile. Choose a service in Profiles to ask questions.' : 'Choose a service in Settings for questions.'}</small>{/if}
     {#if enabled && active && !during}<small>Changes wait until this run ends</small>{/if}
     {#if point}
       {@const label = point.label && point.id && !point.part ? point.label + ', ' + fmtTime(point.at) : point.label ?? fmtTime(point.at)}
@@ -402,6 +426,7 @@
   .quiet { color: var(--c-muted); }
   /* one voice: the agent's words sit on the pane, the person's in a soft bubble on the right */
   .log :global(.msg) { display: flex; flex-direction: column; gap: var(--s-3); max-width: 100%; }
+  .off { color: var(--c-muted); text-decoration: line-through; }
   .log :global(.msg > p) { text-wrap: pretty; }
   .log :global(.msg.you) { align-self: flex-end; max-width: 86%; padding: var(--s-3) var(--s-5); border-radius: var(--r-lg) var(--r-lg) var(--r-xs) var(--r-lg); background: var(--c-raised); white-space: pre-wrap; }
   .log :global(.acts) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); }

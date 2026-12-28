@@ -66,6 +66,7 @@ qa.json also lists every engine and external program each stage used (backend, v
 with its licence terms (``engines``, ``plugins``). Writes out/qa.json and a contact sheet.
 
 Invariants:
+- Report a large crop as a notice even with camera moves off. Test: tests/test_canvas.py::test_qa_reports_the_planned_crop_without_moves
 - Check settled letters at phone width too. Test: tests/test_spokentype_stage.py::test_a_settled_frame_can_fail_only_on_a_phone
 - Confirm speech freezes on camera pixels outside burned captions. Test: tests/test_holds.py::test_caption_change_under_speech
 - Check burned caption alignment and reject unrequested graphics. Test: tests/test_modern_captions.py::test_requested_cards_and_rows
@@ -122,6 +123,7 @@ from ..audio import beats as beatlib
 from ..audio import sfxfamily, soundrun
 from ..audiolab import BOOM_SOURCE_RISE, dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
 from ..cache import read_text_shared
+from ..canvas import crop_notice
 from ..caption_band import Band
 from ..contract import RushesError
 from ..exposure import decide as exposure_decide
@@ -287,7 +289,7 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.info["audio_offset_ms"] = skip
         r.notices.append(f"audio_offset: {skip}")
     else:
-        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
+        # The delivered audio must line up with the spliced voice.
         off = audio_offset_ms(voice, wav, skip_s=skip)
         tol = min(float(r.Q["av_sync_ms"]), 500.0 / r.fps)
         r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
@@ -365,6 +367,18 @@ def voice_dynamics_info(r: QARun) -> None:
     }
 
 
+# A word or two. Measured on 214 clips of three voices: only ones with under 0.7 s of words stay too bright once corrected,
+# by 0.8 dB at most.
+SHORT_SPEECH_S, SHORT_SPEECH_OVER = 1.0, 2.0
+NO_LENGTH_S = 0.06  # nobody says a word in less: such times are rough
+
+
+def spoken_s(r: QARun) -> float | None:
+    """How long the words of the edit last in all. None without a word, or when a word has no length: such times are rough."""
+    spans = [float(w[1]) - float(w[0]) for w in r.speech_words]
+    return sum(spans) if spans and min(spans) > NO_LENGTH_S else None
+
+
 def harshness_check(r: QARun, wav: Path) -> None:
     """The tone gates: the finished voice (work/voice_bus.wav, the voice chain's output before any music bed or SFX)
     against its source (work/voice_edit.wav), on speech frames (``audiolab.tone_ratios``):
@@ -374,6 +388,9 @@ def harshness_check(r: QARun, wav: Path) -> None:
     - ``lowmid``: the 150-400 Hz share within ``qa.max_lowmid`` dB of the source's, either way (warmth not mud, not thin);
     - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1 dB (a boomy source
       the chain did not make boomier passes).
+
+    With less than ``SHORT_SPEECH_S`` of words, ``harshness`` only warns up to ``SHORT_SPEECH_OVER`` dB over its limit: one
+    vowel and its caught peak move the whole ratio.
 
     The voice bus, not the delivered mix: a music bed under the voice adds its own highs and lows, which say nothing
     about how the voice was treated. The delivered audio's ratios (after any intro) are recorded as information
@@ -409,6 +426,14 @@ def harshness_check(r: QARun, wav: Path) -> None:
         "max_db": lim["max_harshness"],
     }
     r.gates["harshness"] = delta["hf_ratio"] <= lim["max_harshness"]
+    said, over = spoken_s(r), delta["hf_ratio"] - lim["max_harshness"]
+    if said is not None and said < SHORT_SPEECH_S and 0 < over <= SHORT_SPEECH_OVER:
+        r.warn_only.add("harshness")
+        r.info["harshness"]["speech_s"] = round(said, 2)
+        r.notices.append(
+            f"harshness: the voice is {delta['hf_ratio']:.1f} dB brighter above 5 kHz than in the recording; with less than "
+            f"{SHORT_SPEECH_S:g} s of speech to measure this is a remark, not a failed check"
+        )
     if delta["hf_ratio"] < DULL_BELOW:
         r.notices.append(
             f"harshness: the voice may sound dull ({delta['hf_ratio']:+.1f} dB above 5 kHz against its source); if it "
@@ -1649,7 +1674,8 @@ def lip_sync_gate(r: QARun) -> None:
         master = measure(r.master, landmarker=landmarker, ranges=m_ranges, allow_fallback=False)
         source = measure(Path(ing[role]), landmarker=landmarker, ranges=s_ranges, allow_fallback=False)
     except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
-        r.info["lip_sync"] = f"not checked (face-landmarker probe unavailable: {e})"
+        log(f"qa: lip sync probe failed: {e}")
+        r.info["lip_sync"] = "not checked (face-landmarker probe unavailable)"
         return
     pairs = _paired_lags(master, source, [(m, s) for (m, _d), (s, _e) in zip(m_ranges, s_ranges, strict=True)])
     diffs = [a - b for a, b in pairs]
@@ -2819,9 +2845,6 @@ def cold_open_gate(r: QARun) -> None:
     r.info["cold_open"] = {"sids": r.edl["cold_open"]["sids"], "errors": errs[:20]}
 
 
-DISFLUENCY_GATES = ("captions_no_fillers", "edit_no_repeats", "edit_no_doubles")
-
-
 def disfluency_family(r: QARun) -> None:
     """``captions_no_fillers``, ``edit_no_repeats``, ``edit_no_doubles``: what the profile's word-level trims remove
     (``cut.fillers``, ``cut.repeats``, ``cut.false_starts``) is gone, by the same rules as the cut
@@ -3806,6 +3829,14 @@ NOTICE_SOURCES: list[StageGates] = [
 
 
 def notice_family(r: QARun) -> None:
+    picture = r.art("work/picture.json", "picture", {}) or {}
+    if picture.get("fit") == "crop":
+        from ..redact import frame_size  # noqa: PLC0415 - not the moves planner's: who reads qa would depend on it
+
+        main = Path(str((r.art("work/ingest.json", "ingest", {}) or {}).get("main") or ""))
+        src = frame_size(main) if main.is_file() else (0, 0)
+        if crop := crop_notice(src, (picture["width"], picture["height"])):
+            r.notices.append(crop)
     for e in NOTICE_SOURCES:
         f = r.ctx.w(f"{e.artifact}.json")
         if not f.exists():
@@ -4985,7 +5016,7 @@ def picture_sources_gate(r: QARun) -> None:
     shown: owed.Shown = {}  # what is seen of others: over the voice, then in the recordings, the intro and the outro
     own = []
     for n in dict.fromkeys(str(s["insert"]) for s in broll.get("spans") or [] if not s.get("generated")):
-        file = n if "." in n else Path(str((inserts.get(n) or {}).get("file") or n)).name
+        file = Path(n if "." in n else str((inserts.get(n) or {}).get("file") or n)).name
         inside = owed.of_insert(broll, n)
         for k, d in inside.items():  # one by one: another picture in it may have the name of its file
             owed.join(shown, {file if k == n else k: d})
@@ -4993,9 +5024,9 @@ def picture_sources_gate(r: QARun) -> None:
     owed.join(shown, owed.others(r.ctx.outdir, r.ctx.p, unknown=own))
     if not shown and not own:
         return
-    lost = owed.lost(shown)
+    lost = [Path(n).name for n in owed.lost(shown)]
     r.info["picture_sources"] = {
-        "known": [{"file": n, **d} for n, d in shown.items() if d],
+        "known": [{**d, "file": Path(n).name} for n, d in shown.items() if d],
         "unknown": [*lost, *own],
         "lost": lost,
     }
@@ -5485,7 +5516,7 @@ def qa(ctx: Ctx) -> None:
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), r.duration)
         ctx.events.preview(ctx.o("contact.jpg"))
-    res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F), **_engines(r)}
+    res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": F.name, **_engines(r)}
     if failed:
         res["failed_checks"] = failed_checks(
             failed,

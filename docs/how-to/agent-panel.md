@@ -43,10 +43,8 @@ The video stays as it was.
 In Review, selecting an item takes priority over an open question. Check **About** above the box
 for the item and time. Remove the reference to stop pointing at that item.
 
-Select a storyboard part, a sentence or decision in Review, or a moment on the timeline or Run preview.
-The chip says what “this” refers to. Try “Why this opening?”, “Remove this” or “Captions at the top”.
-On a storyboard, try “Move this earlier” or “Change the title to My first garden”. The storyboard itself is a sketch.
-Once you approve it, the full edit follows it.
+In Review, select a sentence, a decision or a moment. The chip says what “this” refers to.
+Try “Why this opening?”, “Remove this” or “Captions at the top”.
 
 In Review, press **D** to focus the agent box. Choose **Add note** or press **N** to write a note at the current
 moment. **Send to agent** moves the draft and its timestamp into the box. Check the message and press **Send**.
@@ -55,6 +53,23 @@ moment. **Send to agent** moves the draft and its timestamp into the box. Check 
 matching decisions based on confidence and how much they affect the video. Both can be empty even when **All**
 shows decisions, for example if the agent didn’t give those decisions a confidence score.
 
+## Change the storyboard in words
+
+On Storyboard, open **Agent**. These requests work without an AI service.
+
+- “About 2 minutes” or “At most 90 seconds”. Rushes leaves out whole parts, keeping the ends and parts you
+  edited by hand or asked to keep or move. If the limit is too short, it tells you the shortest length it can make.
+- “Leave out part 3” or “Bring back The way home”. Use a unique name or a number. For “bring back”, count
+  from 1 in **Left out**.
+- “Open with part 4” or “End with ‘The boat finally floats.’” Quote the whole first or last sentence heard in a part.
+- “Move part 3 before part 2” or “Move part 1 after part 4”.
+- With a part selected: “Remove this”, “Restore this”, “Shorten this” or “Move this earlier”.
+- “Change the title to My first garden”.
+
+You can combine requests, as in “Open with part 3 and leave out part 2.” Use the numbers you see before sending.
+If the storyboard changes while you type, check the numbers and try again. If a request is unclear or two conflict,
+nothing changes. One **Undo** takes back the whole message. Approve the storyboard to use it in the full edit.
+
 ## How often to ask
 
 Open **How often to ask** to choose a level. The conversation changes immediately. The next run uses the new
@@ -62,9 +77,9 @@ sign-off setting. The current run keeps the rules it started with.
 
 - **Hands-off** decides everything, writes down why, and skips sign-off.
 - **Guided** decides too, and asks only what it cannot know: on a storyboard at most two questions. The profile determines whether sign-off is required.
-- **Hands-on** decides with you, one thing at a time, and requires sign-off before the final video.
+- **Hands-on** asks you to sign off the cut before picture and sound work, then the look and package before rendering.
 
-You can change the level at any moment. Nothing you decided is lost.
+If a run is waiting for sign-off, continuing it keeps the remaining approvals. Choose **Hands-off** to skip them.
 
 The studio remembers the last level you chose. A profile of your own can name the level its videos start with: **Profiles →
 Style → How much it asks at first** (`review.level`). What you choose in the studio wins over it, and is remembered for that
@@ -116,11 +131,12 @@ later, open the profile and use **Ask me again** under **Style → What it asks 
 Questions go through during a run using the latest available context. A run also picks up changes and Undo while it
 works: the message says so until it is done, or says why it could not be. A change to a part of the storyboard waits until
 the run ends. Use **Cancel** to withdraw a queued request, and keep the panel open while one is queued. Messages already delivered are saved with the take. If recent timings suggest at least a minute
-of work, Studio asks before making a change. The estimate uses the affected steps when known, otherwise the last run.
-Without timings, the estimate is unavailable. Cached work can make the update faster.
+of work, Studio asks before making a change. The estimate covers the affected steps up to the next sign-off.
+After a stop for approval, **Hands-off** includes the remaining work. If timings are missing, Studio can ask
+without showing a time. Cached work can make the update faster.
 
-Choose a service in **Settings → AI services** for questions and more flexible directions. Simple edits work without
-one. Answers use the existing review and style notes service. Recent messages, editing reasons and relevant take text
+Choose a service in **Settings → AI services** or [for one profile](../models.md#a-service-for-one-profile).
+Simple edits work without one. Recent messages from this profile, editing reasons and relevant take text
 may go to that service under the project's disclosure checks. An answer has no tools. Automatic edit proposals use
 decision references and times, without the words of the footage. Rushes checks proposed changes before applying them.
 

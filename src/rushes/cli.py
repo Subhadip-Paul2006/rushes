@@ -31,7 +31,7 @@
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
   rushes qa <take-dir> --profile ...                the QA verdict of a run (out/qa.json)
   rushes mcp [--list]                               the Rushes tools over MCP on stdio (rushes[agent])
-  rushes agent --prompt ... [--adapter claude-code] run your own logged-in agent CLI with the Rushes tools (spike)
+  rushes agent --prompt ... [--adapter claude-code] run your own logged-in agent CLI with the Rushes tools
   rushes serve [--root DIR] [--open]                local API + web UI on 127.0.0.1 (token; extra rushes[serve])
 
 Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
@@ -52,9 +52,9 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, firstaid
 from .cache import read_text_shared
-from .contract import EXIT, RushesError, contract, emit, envelope
+from .contract import EXIT, RushesError, contract, emit, envelope, storage_error
 from .folders import FolderInUse
 from .profiles import ProfileError
 
@@ -160,6 +160,7 @@ def _whose_project(take: Path, outdir: Path, prof: Any, *, no_signoff: bool = Fa
 
 def cmd_run(args: argparse.Namespace) -> int:
     from . import signoff  # noqa: PLC0415
+    from .canvas import crop_warning  # noqa: PLC0415
     from .pipeline import STAGE_NAMES, Ctx, load_state, run  # noqa: PLC0415
 
     mode = getattr(args, "copilot", "off")
@@ -205,6 +206,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     from .util import log  # noqa: PLC0415
 
     warns = [*profile_warnings(prof), *style_warnings(prof)]
+    if crop := crop_warning(ctx):
+        warns.append(crop)
+        ctx._shared["crop_notice"] = crop
     for w in warns:
         log(f"profile warning: {w}")
     _sigterm_interrupts()  # a cancelled run (rushes serve, a process manager) still gets its error + run_end events
@@ -359,6 +363,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def cmd_draft(args: argparse.Namespace) -> int:
+    from .canvas import crop_warning  # noqa: PLC0415
     from .draft import DEFAULT_HEIGHT, run_draft  # noqa: PLC0415
     from .pipeline import Ctx  # noqa: PLC0415
 
@@ -374,6 +379,8 @@ def cmd_draft(args: argparse.Namespace) -> int:
     outdir = _outdir(take, prof.name, args.out)
     _whose_project(take, outdir, prof)
     ctx = Ctx(take=take, outdir=outdir, profile=prof)
+    if crop := crop_warning(ctx):
+        log(f"profile warning: {crop}")
     try:
         rec = run_draft(ctx, int(getattr(args, "height", None) or DEFAULT_HEIGHT), bool(args.force))
     except KeyboardInterrupt:
@@ -385,7 +392,8 @@ def cmd_draft(args: argparse.Namespace) -> int:
         raise
     data = {"outdir": str(ctx.outdir), "draft": rec["video"]["file"], **rec}
     v = rec["video"]
-    _out(args, data, f"DRAFT: {v['file']} ({v['width']}x{v['height']}, {rec['seconds']['total']} s; review only, never out/)")
+    text = f"DRAFT: {v['file']} ({v['width']}x{v['height']}, {rec['seconds']['total']} s; review only, never out/)"
+    _out(args, data, text, warnings=[crop] if crop else [])
     return 0
 
 
@@ -825,7 +833,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 def _profile_notes(args: argparse.Namespace, prof) -> int:  # noqa: ANN001 - rushes.profiles.Profile
     """``rushes profile notes``: style notes to profile values, shown as a mapping; written only with --write."""
-    from . import profile_proposal, style_notes  # noqa: PLC0415
+    from . import origin, profile_proposal, style_notes  # noqa: PLC0415
     from . import profiles as P  # noqa: PLC0415
     from .llm import Provider  # noqa: PLC0415
 
@@ -862,7 +870,7 @@ def _profile_notes(args: argparse.Namespace, prof) -> int:  # noqa: ANN001 - rus
     if args.write:
         extra = (
             [("style.notes", text.strip(), "style notes")]
-            if given is not None and text.strip() != prof.get("style.notes")
+            if given is not None and not origin.guarded() and text.strip() != prof.get("style.notes")
             else []
         )
         path = profile_proposal.write(
@@ -913,12 +921,14 @@ def _profile_history(args: argparse.Namespace, a: str) -> int:
     path = P.find(name, args.profile_path)
     if P.BUILTIN.resolve() in path.resolve().parents:
         raise RushesError("usage", f"{name} is a built-in profile", fix="restore a version of your own profile")
-    # both looked at where the version is kept: the style itself never says less, not even for a moment
+    # Check the saved bytes at the destination before replacing the current profile.
     then = {path: H.version_file(path, n).read_bytes()}
     keep_what_is_asked(then, args.profile_path, f"restore it yourself: rushes profile restore {name}@{n}")
     if origin.guarded():
-        now, back = (P.load(str(p), args.profile_path, validate_it=False).values for p in (path, H.version_file(path, n)))
-        _agent_keeps_guards(now, back)
+        now = P.load(str(path), args.profile_path, validate_it=False)
+        with P.as_if(then):
+            back = P.load(name, args.profile_path)
+        _agent_keeps_guards(now.values, back.values)
     H.restore(path, n)
     P.load(name, args.profile_path)  # the restored file still loads
     _out(args, {"profile": name, "restored": n, "file": str(path)}, f"restored {name}@{n} into {path}")
@@ -1559,12 +1569,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         chosen = load(args.profile or "talking-head")
         accel = args.accel or str(chosen.get("hardware.accel", "auto") or "auto")
         encode = str(chosen.get("hardware.encode", "auto") or "auto")
+        if chosen.get("hardware.where.render", "auto") == "cpu":  # as the render itself decides
+            encode = "cpu"
     except ProfileError:
         pass
     caps = detect(probe_encoders=True, accel=accel)
     enc = delivery_encoder(encode, accel, "h264", caps)
+    working = caps["ffmpeg"].get("working_encoders", {})
+    encoder_ok = working.get(enc[1]) is True
     plan = {
-        "render/shorts encode": f"{enc[1]} ({enc[0]})",
+        "render/shorts encode": f"{enc[1]} ({enc[0]})" if encoder_ok else f"{enc[1]} (unavailable)",
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
         "models (onnxruntime)": ", ".join(ort_providers(accel, caps)),
     }
@@ -1641,17 +1655,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     gpu_warn += [f"{w}; choose again with rushes setup, or bring it back" for w in gone]
     by = lease.holder(lease.LEASE) if lease.busy(lease.LEASE) else None
     data["reservation"] = {"held_by": by, "reserve": prof.get("hardware.reserve", "run") if prof is not None else "run"}
+    problem = firstaid.check_ffmpeg(caps, encoder_ok)
     if args.json:
-        if not caps["tools"]["ffmpeg"]:
-            err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
-            return emit(envelope("doctor", False, data, err))
-        _out(
-            args,
-            data,
-            "",
-            warnings=list(caps.get("device_hints") or []) + gpu_warn + core_warn + opencv_warn + fill_warn + plan_warnings,
-        )
-        return 0
+        warnings = list(caps.get("device_hints") or []) + gpu_warn + core_warn + opencv_warn + fill_warn + plan_warnings
+        return emit(envelope("doctor", problem is None, data, problem, warnings))
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
     L.append("devices (what each does):")
@@ -1665,16 +1672,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if ff.get("present"):
         L.append(f"ffmpeg: {ff['version']}")
         L.append(f"  hwaccels: {', '.join(ff['hwaccels']) or 'none'}")
-        L.append(
-            "  encoders: "
-            + ", ".join(
-                f"{e}{'' if ff['working_encoders'].get(e, e.startswith('lib')) else ' (listed, not working)'}"
-                for e in ff["encoders"]
-            )
-        )
+        L.append("  encoders: " + ", ".join(f"{e}{'' if working.get(e) else ' (listed, not working)'}" for e in ff["encoders"]))
         L.append("  filters: " + ", ".join(f"{k}{'' if v else ' (missing)'}" for k, v in ff["filters"].items()))
     else:
-        L.append("ffmpeg: NOT FOUND (required): install ffmpeg 6+ and put it on PATH")
+        L.append("ffmpeg: NOT FOUND (required)")
     L.append("tools: " + ", ".join(f"{k}{'' if v else ' (missing)'}" for k, v in caps["tools"].items()))
     L.append(
         "generate: "
@@ -1744,8 +1745,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if e.get("why"):
             L.append(f"    {', '.join(f'{k} = {v}' for k, v in e.get('params', {}).items())} ({e['why']})")
         L.extend(f"    warning: {w}" for w in e["warnings"])
+    if problem:
+        L.extend(["", f"Not ready: {problem.message}", f"fix: {problem.fix}"])
+    else:
+        L.append("FFmpeg checks passed.")
     print("\n".join(L))
-    return 0 if caps["tools"]["ffmpeg"] else EXIT["missing_tool"]
+    return EXIT[problem.kind] if problem else 0
 
 
 def cmd_deps(args: argparse.Namespace) -> int:
@@ -1804,7 +1809,9 @@ def _remote_lines(remote) -> list[str]:  # noqa: ANN001
     paired = [workers.row(c) for c in configs_from_env({}) if c.worker_id]
     lines = [] if paired and remote.state == "none" else [_remote_line(remote)]
     for w in paired:
-        gpus = ", ".join(f"{d['backend']}{'' if d['on'] else ' (switched off)'}" for d in w["devices"]) or "no GPU reported"
+        gpus = ", ".join(f"{d['backend']}{'' if d['on'] else ' (switched off)'}" for d in w["devices"]) or (
+            "GPU not known yet" if w["checking"] else "no GPU reported"
+        )
         what = f"ok ({gpus})" if w["state"] == "ok" else f"{w['state']} ({w['why']})"
         lines.append(f"paired worker: {w['name'] or w['address']}: {what}; runs share work with it (not in the plan below)")
     return lines
@@ -1816,13 +1823,13 @@ def _remote_line(remote) -> str:  # noqa: ANN001
         return "remote worker: none configured (RUSHES_REMOTE_URL; see docs/remote-workers.md)"
     if remote.state == "ok":
         mem = [f"{v:g} GB" for v in remote.device_memory_gb.values() if isinstance(v, (int, float))]
-        gpu = ", ".join([remote.machine or "GPU name not reported", *mem[:1]])
+        gpu = ", ".join([remote.machine or ("GPU not known yet" if remote.checking else "GPU name not reported"), *mem[:1]])
         offers = "; ".join(
             f"{eid} on {'/'.join(b for b in (i.get('backends') or []) if b != 'cpu') or 'cpu only'}"
             for eid, i in sorted(remote.engines.items())
         )
         mismatch = f"; {'; '.join(remote.mismatches)}" if remote.mismatches else ""
-        return f"remote worker: {remote.worker}: ok ({gpu}); offers {offers or 'no engines'}{mismatch}"
+        return f"remote worker: {remote.worker}: ok ({gpu}); offers {offers or ('not known yet' if remote.checking else 'no engines')}{mismatch}"
     return f"remote worker: {remote.worker}: {remote.state} ({remote.reason}); model stages run on this machine (plan below)"
 
 
@@ -2710,6 +2717,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
+    from . import llm, profiles  # noqa: PLC0415
     from .agent import AgentSession, get_adapter  # noqa: PLC0415
 
     if args.max_turns < 1:
@@ -2722,6 +2730,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
         ad = FakeAgent.from_file(Path(args.script))
     else:
         ad = get_adapter(args.adapter)
+    if ad.name != "fake" and llm.service(profiles.load("builtin:base").section("llm")) == "none":
+        raise RushesError(
+            "usage",
+            "No AI is chosen in Settings, so no agent is started",
+            fix="choose a service in Settings, or run `rushes setup`",
+        )
     why = ad.unavailable()
     if why:
         raise RushesError("missing_tool", f"agent adapter {ad.name}: {why}", fix="install it, or pick another with --adapter")
@@ -3063,6 +3077,18 @@ def cmd_style_match(args: argparse.Namespace) -> int:
     return 0
 
 
+def _direction_effect(ctx: Any, prof: Any, parsed: dict) -> dict | None:
+    """Estimate the proposed change without applying it."""
+    from . import feedback, thread  # noqa: PLC0415
+
+    if not parsed["understood"] or not parsed["changes"]:
+        return None
+    try:
+        return feedback.apply_to_run(ctx, prof, dry_run=True, peek=True, direction=thread._merge({}, parsed, None))["effect"]
+    except (RushesError, OSError, KeyError, ValueError):
+        return None
+
+
 def cmd_feedback(args: argparse.Namespace) -> int:
     from . import feedback  # noqa: PLC0415
     from .pipeline import Ctx  # noqa: PLC0415
@@ -3102,6 +3128,7 @@ def cmd_feedback(args: argparse.Namespace) -> int:
                 fix='rushes feedback parse <take> --text "2 seconds longer" --id <decision id>',
             )
         d = directions.parse_to_run(ctx, prof, args.text, at=args.at, selected=args.id, llm=args.propose)
+        d["effect"] = _direction_effect(ctx, prof, d)
         lines = [f"proposed: {c['say']} (re-run from {c['stage']})" for c in d["changes"]] or [d["message"]]
         _out(args, d, "\n".join(lines), warnings=d.get("warnings") or [])
         return 0
@@ -4107,7 +4134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_mcp)
 
-    p = sub.add_parser("agent", help="run your own logged-in agent CLI with the Rushes tools (spike)")
+    p = sub.add_parser("agent", help="run your own logged-in agent CLI with the Rushes tools")
     p.add_argument("--prompt", required=True, help="what to ask the agent")
     p.add_argument("--adapter", help="claude-code (default; or RUSHES_AGENT), codex or fake")
     p.add_argument(
@@ -4174,11 +4201,15 @@ def main(argv: list[str] | None = None) -> int:
         args = build_parser().parse_args(raw)
         return int(args.fn(args) or 0)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
-        err = _as_error(e)
+        err = _as_error(e, args)
     if _Parser.json_mode:
         return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err), compact=_events_on_stdout(raw))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
+    ffmpeg_missing = err.kind == "missing_tool" and err.fix == firstaid.ffmpeg_step()
+    disk = err.envelope_kind == "stage_failed" or "read-only disk" in err.message  # what to do now
+    if err.fix and (ffmpeg_missing or disk):
+        print(f"fix: {err.fix}", file=sys.stderr)
     return EXIT[err.envelope_kind]
 
 
@@ -4202,7 +4233,7 @@ def _read_bounded(name: str, limit: int) -> bytes:
     return raw
 
 
-def _as_error(e: BaseException) -> RushesError:
+def _as_error(e: BaseException, args: argparse.Namespace | None = None) -> RushesError:
     if isinstance(e, ProfileError):
         return RushesError("profile_invalid", str(e), fix=e.fix, file=e.file)
     if isinstance(e, RushesError):
@@ -4211,8 +4242,11 @@ def _as_error(e: BaseException) -> RushesError:
         return RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
     if isinstance(e, FolderInUse):
         return RushesError("locked", e.said, fix=e.fix)
-    if isinstance(e, PermissionError):
-        return RushesError("bad_input", f"no permission for {e.filename}", fix="allow this user to read and write there")
+    if missing := firstaid.missing_program(e):
+        return missing
+    place = getattr(args, "out", None) or getattr(args, "take", None)  # where a command writes
+    if (storage := storage_error(e, place if isinstance(place, (str, Path)) else None)) is not None:
+        return storage
     traceback.print_exception(e, file=sys.stderr)
     return RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
 
@@ -4232,7 +4266,7 @@ def call(argv: list[str]) -> tuple[dict, int]:
             args = build_parser().parse_args(raw)
             rc = int(args.fn(args) or 0)
         except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
-            rc = emit(envelope(_command(args) if args else _argv_command(raw), False, {}, _as_error(e)))
+            rc = emit(envelope(_command(args) if args else _argv_command(raw), False, {}, _as_error(e, args)))
         if not sink:
             rc = emit(envelope(_argv_command(raw), False, {}, RushesError("internal", "the command printed no envelope")))
         return sink[-1], rc

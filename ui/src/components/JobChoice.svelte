@@ -15,7 +15,7 @@
   let pins = $state(initial.pins);
   let saving = $state(false);
   const modes = [
-    { id: 'local', name: 'This computer only', about: 'A model server on this computer helps. Nothing is sent anywhere.' },
+    { id: 'local', name: 'This computer only', about: 'A local model helps. Nothing is sent anywhere.' },
     { id: 'first', name: 'This computer first', about: 'A service you allow helps with the hard jobs when this computer cannot.' },
     { id: 'best', name: 'Best available', about: 'Each job goes to the service that measured best at it, among those you allow. Until you measure them, this computer comes first.' },
   ];
@@ -58,7 +58,7 @@
     </div>
   {/if}
   <div class="set-row">
-    <div class="set-what"><span id="{uid}-frames">Allow frames</span><small id="{uid}-frames-about">Draft review and thumbnail judging look at pictures from your video. A service outside this computer gets them only after every frame was scanned for private text.</small></div>
+    <div class="set-what"><span id="{uid}-frames">Allow frames</span><small id="{uid}-frames-about">For all profiles that use these settings. Draft review and thumbnail judging can use video frames. A service outside this computer gets them only after every frame was scanned for private text.</small></div>
     <button type="button" class="switch" role="switch" aria-checked={frames} aria-labelledby="{uid}-frames" aria-describedby="{uid}-frames-about" disabled={saving} onclick={() => (frames = !frames)}></button>
   </div>
   <details>

@@ -117,7 +117,7 @@ def test_worker_only_samples_for_live_health(monkeypatch):
     monkeypatch.setattr(utilization, "meters", lambda: calls.append(1) or {"nvidia-1": {"util": 31}})
     monkeypatch.setattr(worker, "ThreadingHTTPServer", lambda addr, handler: SimpleNamespace(handler=handler))
 
-    def health():
+    def health(wait_s):
         return {"busy": False, "rushes_worker": remote.PROTOCOL, "engines": {"test": {"backends": ["cuda"]}}}
 
     server = worker.make_server(SimpleNamespace(pairing=None, health=health, running=1), "", 0)
@@ -183,7 +183,9 @@ def test_existing_worker_routes_with_live_readings(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "pair", lambda address, code, **kw: {"id": "abc"})
     monkeypatch.setattr(remote, "configs_from_env", lambda *_, **__: [cfg])
     monkeypatch.setattr(
-        remote, "doctor_probe_config", lambda cfg, wake: remote.RemoteStatus("ok", engines={"test": {"backends": ["rocm"]}})
+        remote,
+        "doctor_probe_config",
+        lambda cfg, *, wake=False, once=False: remote.RemoteStatus("ok", engines={"test": {"backends": ["rocm"]}}),
     )
     monkeypatch.setattr(
         remote.Client, "live_health", lambda self: {"engines": {"test": {"backends": ["rocm"]}}, "meters": {"rocm": {"util": 11}}}

@@ -113,6 +113,10 @@ export interface AiServices {
   local: AiLocal; providers: AiProvider[]; agents: AiAgent[]; agent_terms_issue: number;
   /** The profile names its own provider, so the settings page cannot change it. Absent on a serve that cannot choose. */
   own?: boolean;
+  /** Its own file names it, not one it builds on. */
+  here?: boolean;
+  /** A service can be saved in this profile (never true for all profiles, a built-in or a shared one). */
+  can_choose?: boolean;
 }
 /** GET /api/hardware: this computer's devices, the choice, and who uses the GPU now. */
 /**
@@ -123,7 +127,7 @@ export interface HardwareGpu {
   id: string; name: string; kind: string; builtin: boolean; memory_gb: number | null; backend: string | null; usable: boolean;
   does: 'models_and_export' | 'models' | 'export' | 'none'; does_text: string; why: string;
 }
-export interface HardwareWorker { machine?: string; default_name?: string; address: string; name: string; memory_gb: number | null; state: 'ok' | 'busy' | 'missing'; why: string; chosen: boolean; }
+export interface HardwareWorker { checking?: boolean; machine?: string; default_name?: string; address: string; name: string; memory_gb: number | null; state: 'ok' | 'busy' | 'missing'; why: string; chosen: boolean; }
 export interface Hardware {
   name?: string; address?: string | null;
   graphics_mb?: number;
@@ -156,6 +160,8 @@ export interface PairedWorker {
   components?: { name: string; kind: string }[];
   id: string; address: string; name: string; source: 'paired' | 'environment'; version: string;
   state: 'ok' | 'busy' | 'missing' | 'update' | 'off'; why: string;
+  /** It answers, and what its graphics card can do is not known yet. */
+  checking?: boolean;
   /** Which computer to update when the versions differ: "this computer" or "the other device". */
   update: string | null;
   devices: { name?: string; kind?: string; backend: string; memory_gb: number | null; on: boolean }[];
@@ -345,7 +351,7 @@ export interface Source {
   offset?: number | null;
 }
 
-export type RunState = 'running' | 'paused' | 'checking' | 'done' | 'failed' | 'cancelled';
+export type RunState = 'running' | 'paused' | 'checking' | 'waiting' | 'done' | 'failed' | 'cancelled';
 
 export interface Run {
   run_id: string;
@@ -835,6 +841,8 @@ export interface ChangeFields {
   words?: { out?: string[]; back?: string[] };
   /** A graphic's or a B-roll span's start, output seconds. */
   time?: number;
+  /** One sentence of a kept piece to leave out (cut: ids): "remove the last sentence". */
+  sid?: number;
 }
 export interface FeedbackDecision extends ChangeFields {
   id: string;
@@ -845,6 +853,7 @@ export interface FeedbackDecision extends ChangeFields {
 }
 /** `rushes feedback parse` data: a typed direction as proposed changes (#453). Nothing is written. */
 export interface DirectionAnswer {
+  effect?: EditEffect | null;
   understood: boolean;
   /** rules: the deterministic parser; model: the profile's language model proposed it; null: not understood. */
   via: 'rules' | 'model' | null;
@@ -865,7 +874,8 @@ export interface ThreadMessage {
   t?: number | null;
   decision?: string | null;
   reply_to?: string;
-  /** applied: the edit changed; noted: kept as a note, NOT applied; unchanged: the edit already was so. */
+  /** An edit to undo on the storyboard. */
+  op?: string;
   status?: 'applied' | 'noted' | 'unchanged';
   changes?: string[];
   decisions?: string[];
@@ -874,6 +884,8 @@ export interface ThreadMessage {
 export interface Thread { messages: ThreadMessage[]; waiting?: { id: string; state: string }[] }
 /** POST /api/takes/{take}/thread: the message, the answer and the run it started (null: nothing to re-run). */
 export interface ThreadSaid {
+  /** A cut direction needs the usual estimate first. */
+  elsewhere?: boolean;
   message: ThreadMessage;
   reply: ThreadMessage;
   /** Said while a run works: the run picks it up, and the message and its answer come then. */
@@ -999,17 +1011,6 @@ export interface Peaks {
   duration: number;
   rate: number;
   peaks: [number, number][];
-}
-
-// ---- GUI2 (#22 live scrub, SCHED lanes). Frame history is in serve (GUI3); the SCHED fields come with SCHED (the
-// mock fakes them, MOCK-ONLY), and the UI works without them.
-
-/** SCHED: where a stage runs and what it waits on. The API adds `lane` and `waits_on` to progress and considering
- * events and a per-stage field in run state (`rushes status` stages). Values are lane ids such as `local-cpu`,
- * `local-vaapi`, `worker-5080`; `waits_on` lists stage names or short reasons. */
-export interface SchedFields {
-  lane?: string | null;
-  waits_on?: string[] | string | null;
 }
 
 /** #22: GET /api/takes/{take}/frames?profile=&stage= lists every live frame the current run kept, oldest

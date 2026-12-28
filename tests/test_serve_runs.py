@@ -89,6 +89,42 @@ def test_run_argv_and_finish(root, fake, monkeypatch):
     assert c.get("/api/runs", headers=AUTH).json()["data"][0]["run_id"] == run["run_id"]
 
 
+def test_a_run_that_stops_for_its_person_is_waiting(root, tmp_path, monkeypatch):
+    """Not failed: it asks for the sign-off of the cut, or for the storyboard (#1062)."""
+    c = make_client(root)
+    script = tmp_path / "held.py"
+    for data, state in (({"waits_for": "signoff", "group": "cut"}, "waiting"), ({}, "failed")):
+        doc = {"rushes_json": 1, "command": "run", "ok": False, "data": data, "error": None, "warnings": []}
+        script.write_text(f"print({json.dumps(json.dumps(doc))})\nraise SystemExit(1)\n")
+        c.app.state.runs.prefix = [sys.executable, str(script)]
+        run = c.post("/api/takes/take1/run", json={"profile": "talking-head"}, headers=AUTH).json()["data"]
+        assert _wait(c, run["run_id"], lambda v: v["ended"])["state"] == state
+
+
+def test_the_time_before_go_ahead_ends_at_the_question(root):
+    from rushes import signoff
+    from rushes.artifacts import write_artifact
+    from rushes.pipeline import STAGE_NAMES
+
+    from .test_feedback import _synthetic_run
+
+    take, run, pack = _synthetic_run(root)
+    folder = take / "_rushes" / "talking-head"
+    folder.parent.mkdir()
+    run.rename(folder)
+    stages = {n: {"status": "done", "key": n, "secs": 1.0} for n in STAGE_NAMES}
+    stages["render"]["secs"] = 70
+    stages["picture"] = {"status": "held", "error": signoff.SAYS, "before": stages["picture"]}
+    write_artifact(folder / "state.json", "state", {"stages": stages, "history": []})
+    c = make_client(root)
+    for choice in ("signoff", "no_signoff"):
+        body = {"text": "remove this", "id": pack["cuts"][0]["id"], choice: True}
+        data = c.post("/api/takes/take/feedback/parse", json=body, headers=AUTH).json()["data"]
+        assert ("render" in data["effect"]["stages"]) == (choice == "no_signoff")
+        assert (data["effect"]["seconds"] >= 60) == (choice == "no_signoff")
+    assert not (take / "edits.json").exists() and not (take / "feedback.json").exists()
+
+
 def test_rerun_maps_to_force_only(root, fake, monkeypatch):
     monkeypatch.setenv("FAKE_SLEEP", "0")
     c = make_client(root)
@@ -126,10 +162,8 @@ def test_run_409_when_locked(root, fake):
     c.post(f"/api/runs/{r.json()['data']['run_id']}/cancel", json={}, headers=AUTH)
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc"), reason="POSIX signals and /proc (Linux)")
+@pytest.mark.skipif(os.name != "posix", reason="Windows cannot pause a run")
 def test_pause_resume_cancel(root, fake):
-    import os
-
     c = make_client(root)
     fake(c)
     run = c.post("/api/takes/take1/run", json={}, headers=AUTH).json()["data"]
@@ -138,14 +172,17 @@ def test_pause_resume_cancel(root, fake):
     assert c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH).json()["data"]["state"] == "paused"
 
     def state():
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().split(") ")[1][0]
+        return subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()[:1]
 
     t0 = time.time()
     while state() != "T" and time.time() - t0 < 5:  # the stop is delivered asynchronously
         time.sleep(0.02)
     assert state() == "T"
     assert c.post(f"/api/runs/{rid}/resume", json={}, headers=AUTH).json()["data"]["state"] == "running"
+    t0 = time.time()
+    while state() == "T" and time.time() - t0 < 5:
+        time.sleep(0.02)
+    assert state() in ("S", "R")
     c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH)
     # Control endpoints accept a genuinely empty POST as well as the JSON body used by the browser client.
     r = c.post(f"/api/runs/{rid}/cancel", headers=AUTH)  # a paused run is continued so it can take the SIGTERM
@@ -480,38 +517,54 @@ def test_stop_in_the_studio_reaches_the_run_before_its_programs(root, tmp_path, 
     assert proc.wait(20) == 143 and not asked.exists()
 
 
-# The program of an edit starts another one (as it starts FFmpeg), which writes as long as it lives.
+# A live child holds an OS lock even when it gets no CPU time to write a heartbeat.
 WITH_CHILD = r"""
-import os, subprocess, sys, time
-beat = "import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('.')\n    time.sleep(0.05)"
+import subprocess, sys, time
+child = '''
+from pathlib import Path
+import sys, time
+from rushes.cache import RunLock
+folder = Path(sys.argv[1])
+with RunLock(folder):
+    (folder / "ready").touch()
+    time.sleep(60)
+'''
 quiet = {k: subprocess.DEVNULL for k in ("stdin", "stdout", "stderr")}
-subprocess.Popen([sys.executable, "-c", beat, os.environ["BEAT"]], **quiet)
+subprocess.Popen([sys.executable, "-c", child, sys.argv[1]], **quiet)
 time.sleep(60)
 """
 
 
 @pytest.mark.parametrize("how", ["cancel", "shutdown"])
-def test_what_an_edit_started_ends_with_it(root, tmp_path, monkeypatch, how):
+def test_what_an_edit_started_ends_with_it(root, tmp_path, how):
     """On every system: a cancelled edit, and one that runs when the server ends, leave no program behind."""
-    script, beat = tmp_path / "with_child.py", tmp_path / "beat"
+    script, folder = tmp_path / "with_child.py", tmp_path / "child"
     script.write_text(WITH_CHILD)
-    monkeypatch.setenv("BEAT", str(beat))
     runs = make_client(root).app.state.runs
-    runs.prefix = [sys.executable, str(script)]
+    runs.prefix = [sys.executable, str(script), str(folder)]
     run = runs.start("take1", "talking-head", root / "take1" / "_rushes" / "talking-head", ["run"], events=False)
-    t0 = time.time()
-    while not beat.exists():
-        assert time.time() - t0 < 20
-        time.sleep(0.05)
-    if how == "cancel":
-        runs.cancel(run)
-    else:
+    try:
+        deadline = time.monotonic() + 20
+        while not (folder / "ready").exists():
+            assert time.monotonic() < deadline and not run.done.wait(0.02)
+        with pytest.raises(RushesError) as held, RunLock(folder):
+            pytest.fail("the child released its lock before cancellation")
+        assert held.value.kind == "locked"
+        if how == "cancel":
+            runs.cancel(run)
+        else:
+            runs.shutdown()
+        assert run.done.wait(10) and run.state == "cancelled"
+        deadline = time.monotonic() + 0.8
+        while True:
+            try:
+                with RunLock(folder):
+                    break
+            except RushesError as e:
+                assert e.kind == "locked" and time.monotonic() < deadline, "the child is still running"
+                time.sleep(0.01)
+    finally:
         runs.shutdown()
-    assert run.done.wait(10) and run.state == "cancelled"
-    time.sleep(0.3)
-    size = beat.stat().st_size
-    time.sleep(0.5)
-    assert beat.stat().st_size == size
 
 
 def test_a_cancel_that_was_not_sent_can_be_tried_again(root):
@@ -563,13 +616,17 @@ def test_shutdown_survives_a_failing_cancel(root, fake, monkeypatch):
             raise OSError("boom")
         return real(run, grace_s=grace_s)
 
-    monkeypatch.setattr(runs, "cancel", flaky)
-    runs.shutdown()  # the first cancel raises; the other run is still cancelled
-    assert len(calls) == 2
-    other, failed = runs.get(calls[1]), runs.get(calls[0])
-    assert other.done.wait(10) and other.state == "cancelled"
-    real(failed, grace_s=0.5)
-    assert failed.done.wait(10) and {a.run_id, b.run_id} == set(calls)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(runs, "cancel", flaky)
+            runs.shutdown()
+        assert len(calls) == 2
+        other, failed = runs.get(calls[1]), runs.get(calls[0])
+        assert other.done.wait(10) and other.state == "cancelled"
+        real(failed, grace_s=0.5)
+        assert failed.done.wait(10) and {a.run_id, b.run_id} == set(calls)
+    finally:
+        runs.shutdown()
 
 
 def test_pruned_run_view_is_safe(root, fake, monkeypatch):
@@ -748,3 +805,25 @@ def test_shutdown_has_one_deadline_and_refuses_starts(root, monkeypatch, system)
             runs.start("take", "new", root / "new", [])
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_checking_ends_in_waiting(tmp_path, monkeypatch, platform):
+    from rushes.serve import runs
+
+    registry = Runs(tmp_path)
+    proc = Mock()
+    proc.wait.return_value = 1
+    run = Run("r", "take", "p", tmp_path, [], proc=proc, state="checking")
+    monkeypatch.setattr(
+        runs,
+        "os",
+        SimpleNamespace(
+            name="nt" if platform == "win32" else "posix",
+            waitpid=lambda pid, flags: (pid, 256),
+            waitstatus_to_exitcode=lambda code: code >> 8,
+        ),
+    )
+    monkeypatch.setattr(runs.procs, "close_job", Mock())
+    registry._wait(run, [], [b'{"data":{"waits_for":"storyboard"}}'])
+    assert run.done.is_set() and run.state == "waiting"

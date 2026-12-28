@@ -103,7 +103,13 @@
 
   // ---- one quiet line: what would make the result better
   let noService = $state(false);
-  async function askServices() { if (!app.caps.ai_services) return; try { noService = !serviceInUse(await app.client.aiServices()); } catch { /* nothing to suggest then */ } }
+  $effect(() => {
+    const profile = s?.styleNow;
+    if (!profile || !app.caps.ai_services) return;
+    let gone = false; // a style that has a choice of its own is not asked again
+    app.client.aiServices(profile).then((d) => { if (!gone) noService = !d.own && !serviceInUse(d); }).catch(() => { /* nothing to suggest then */ });
+    return () => { gone = true; };
+  });
 
   // ---- the button
   let blocked = $state(''); let copilot = $state<CopilotLevel>('off'); let saving = $state(false);
@@ -149,7 +155,7 @@
     if (!take || !s) return;
     const again = async () => { await poll(); if (!gone) timer = setTimeout(again, document.hidden ? 8000 : sending || !listed ? 1000 : 2000); };
     void s.load().then(() => { if (hub.picked) s.choose({ style: hub.picked }); hub.picked = null; hub.forTake = null; hub.forProfile = ''; }, () => undefined);
-    void loadStyles(); void askServices(); void again();
+    void loadStyles(); void again();
     if (app.caps.imports) void app.client.imports(take).then((i) => { importing = i.files.some(copying); }, () => undefined);
   }
   $effect(() => { document.title = s ? `${s.name} · Rushes` : 'New project · Rushes'; });
@@ -205,7 +211,7 @@
             <label class="about" for="about">What should this video be?<small>Leave it empty and Rushes decides.</small></label>
             <textarea id="about" class="input" rows="3" maxlength={ABOUT_MOST} placeholder={'For example: a 30 second video for my family about our day at the beach. Keep the part where everybody laughs.'} value={s.about} oninput={(e) => s.choose({ about: e.currentTarget.value })}></textarea>
             {#if s.unclearLength}<p role="status">Rushes could not tell how long you want the video, so it left the length unchanged.</p>{/if}
-            <ShapeLength still={picture} shape={s.shapeNow} length={s.lengthNow} lengths={lengthChoices(footage, s.lengthNow || null)} told={{ shape: !!s.shapeSaid, length: !!s.lengthSaid }} mine={{ shape: !!s.shape, length: s.length !== null }} over={s.over} onshape={(shape) => s.choose({ shape })} onlength={(length) => s.choose({ length })} />
+            <ShapeLength still={picture} shape={s.shapeNow} length={s.lengthNow} lengths={lengthChoices(footage, s.lengthNow || null)} told={{ shape: !!s.shapeSaid, length: !!s.lengthSaid }} mine={{ shape: !!s.shape, length: s.length !== null }} over={s.over} cutAway={s.cutAway} onshape={(shape) => s.choose({ shape })} onlength={(length) => s.choose({ length })} />
             {#if s.fresh}
               <SubtitleChoice heading upright={s.shapeNow === 'upright'} value={s.subtitlesNow} lock={s.styleRow?.captionLock} onpick={(subtitles) => s.choose({ subtitles })} />
             {/if}

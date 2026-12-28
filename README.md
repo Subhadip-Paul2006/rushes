@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/rushes-lockup-horizontal-white.svg">
-    <img src="docs/assets/brand/rushes-lockup-horizontal.svg" alt="Rushes" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/rushes-wordmark-white.svg">
+    <img src="docs/assets/brand/rushes-wordmark.svg" alt="Rushes" width="280">
   </picture>
 </h1>
 
@@ -16,8 +16,7 @@ No account, no AI plan needed.</p>
 <p align="center">
   <a href="https://rushes.cloud"><img src="docs/assets/demo/hero.webp" width="800"
     alt="An animated loop. The name Rushes, its letters filled with a rocket on its launch pad, opens onto the long recording laid out as a strip of pictures over its sound. The dull parts dim, are cut and drop out, and the strip gets shorter. The engines light. A pointer drags a part that was cut back into the strip, and the liftoff plays. A gold frame closes on the climbing rocket and lifts it out as an upright video, and the name closes over the picture again."></a><br>
-  <sub><a href="https://rushes.cloud/examples">See more edits</a>
-  · <a href="#example">The example run</a><br>
+  <sub><a href="#example">See the example run</a><br>
   Footage in the loop: NASA / Kennedy Space Center (public domain).</sub>
 </p>
 
@@ -120,7 +119,8 @@ computer. Rushes Cloud is a hosted service that edits on rented computers. Rushe
 [Every case is listed](SECURITY.md#what-can-use-the-network). Rushes itself sends no usage data.
 
 **Do I need an AI model or an API key?** No. If you want AI suggestions, use a local model, an API or a program you are
-already signed in to ([models](docs/models.md)).
+already signed in to ([models](docs/models.md)). You can [edit the storyboard in words](docs/how-to/agent-panel.md#change-the-storyboard-in-words)
+without a model. Try “Open with part 3 and leave out part 2.”
 
 **Why not just ask Claude or ChatGPT to edit my video?** You can, and it will write you commands to run. Rushes is the
 rest of the job: it listens to and looks at the recording itself, shows a storyboard and a player, gives a reason for

@@ -111,7 +111,7 @@ export class ApiError extends Error {
   get changedElsewhere(): boolean {
     return (this.envelope?.data as { code?: string } | null | undefined)?.code === 'changed';
   }
-  /** 501: the feature is not in this server's build (an older serve); the UI shows "coming soon". */
+  /** 501: the feature is not in this server's build (an older serve); the page leaves it out. */
   get notYet(): boolean {
     return this.status === 501;
   }
@@ -323,7 +323,7 @@ export class Client {
     return this.get<{ differences: EditDifference[] }>(`api/takes/${enc(take)}/edits/compare`, { a, b });
   }
   /** `rushes feedback parse`: a typed direction as proposed changes in plain words; it writes no feedback or edits. */
-  parseDirection(take: string, profile: string, body: { text: string; at?: number; id?: string; propose?: boolean }): Promise<DirectionAnswer> {
+  parseDirection(take: string, profile: string, body: { text: string; at?: number; id?: string; propose?: boolean; signoff?: true; no_signoff?: true }): Promise<DirectionAnswer> {
     return this.post<DirectionAnswer>(`api/takes/${enc(take)}/feedback/parse`, body, { profile });
   }
   /** `rushes doctor` for the first run: answered whole even when it fails (no ffmpeg). */
@@ -375,7 +375,7 @@ export class Client {
     return this.get<{ copilot: boolean }>('api/ai', { profile, job: 'copilot' });
   }
   /** The AI services a profile's [llm] could use (report only). */
-  aiServices(profile?: string): Promise<AiServices> {
+  aiServices(profile?: string): Promise<AiServices> { // without a profile: what holds for all of them
     return this.get<AiServices>('api/ai', { profile });
   }
   aiSignin(service: string, device: boolean): Promise<{ ok: boolean }> {
@@ -385,9 +385,13 @@ export class Client {
   aiTest(service: string, profile?: string): Promise<AiTestResult> {
     return this.post<AiTestResult>('api/ai/test', profile ? { service, profile } : { service });
   }
-  /** Use "none", "local" or a provider (with a model name) from now on; a key is never sent. */
+  /** Use "none", "local" or a provider (with a model name) from now on, for every profile that names none; a key is never sent. */
   aiChoose(service: string, model?: string, jobs?: JobChoice): Promise<{ service: string }> {
     return this.post('api/ai/choose', jobs ? {service, jobs} : model ? { service, model } : { service });
+  }
+  /** The same for one profile, saved in its file; "inherit" takes the choice out again. `off_too`: profiles built on it, now without AI. */
+  aiChooseFor(profile: string, service: string, model?: string): Promise<{ service: string; off_too?: string[] }> {
+    return this.post('api/ai/choose', model ? { profile, service, model } : { profile, service });
   }
   hardware(): Promise<Hardware> {
     return this.get<Hardware>('api/hardware');
@@ -549,7 +553,9 @@ export class Client {
   profileNotes(profile: string, body: NotesBody, signal?: AbortSignal): Promise<StyleNotes> { return this.request<StyleNotes>('POST', `api/profiles/${enc(profile)}/notes`, {}, body, signal); }
   /** The profile text the answers would write; `set` (capability profile_keys) adds reviewed keys to it. */
   profileDraft(answers: Record<string, unknown>, set: Record<string, KeyValue> = {}): Promise<{ toml: string | null; errors: string[] }> { return this.post('api/profile/draft', Object.keys(set).length ? { answers, set } : { answers }); }
-  profileSave(answers: Record<string, unknown>, overwrite = false, set: Record<string, KeyValue> = {}): Promise<{ path: string; name: string }> { return this.post('api/profile/save', Object.keys(set).length ? { answers, overwrite, set } : { answers, overwrite }); }
+  profileSave(answers: Record<string, unknown>, overwrite = false, set: Record<string, KeyValue> = {}, copyOf?: string): Promise<{ path: string; name: string }> {
+    return this.post('api/profile/save', { answers, overwrite, ...(Object.keys(set).length ? { set } : {}), ...(copyOf ? { copy_of: copyOf } : {}) });
+  }
   /** Start a draft render of one sample piece (capability profile_preview): a saved profile by name, or choices not saved yet. */
   profilePreview(what: string | { answers: Record<string, unknown>; set: Record<string, KeyValue> }): Promise<{ id: string; expect_s: number }> {
     return this.post('api/profile/preview', typeof what === 'string' ? { profile: what } : Object.keys(what.set).length ? what : { answers: what.answers });

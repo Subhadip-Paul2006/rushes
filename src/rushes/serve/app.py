@@ -36,8 +36,8 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from .. import firstaid, projects, speech_model
 from .. import hidden as hidden_mod
-from .. import projects, speech_model
 from ..bigtype import draw as type_draw
 from ..contract import RushesError, envelope
 from ..footage import find as footage_find
@@ -131,7 +131,6 @@ WS_TOTAL = 32  # event sockets in all
 WS_MAX_LINE = 1 << 20  # a partial events line longer than this is dropped (a broken writer must not grow memory)
 UPLOAD_RESERVE = 1 << 30  # an upload must leave this much free on the take's disk (507 otherwise)
 UPLOADS = 2  # uploads at once per server (429 past that)
-UPLOAD_CHUNK = 1 << 20
 SAMPLE_TAKE = spec.SAMPLE_TAKE  # POST /api/takes/example copies the bundled sample take to <root>/sample-take
 RESERVED_TAKES = {"profiles", "example"}  # <root>/profiles holds root profiles; "example" is the sample route
 # The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
@@ -487,20 +486,21 @@ def build_app(cfg: Config) -> Starlette:
 
         body = await _body(request)
         if "answers" in body:
-            unknown = sorted(set(body) - {"answers", "overwrite", "set"})
+            unknown = sorted(set(body) - {"answers", "overwrite", "set", "copy_of"})
             if unknown:
                 raise RushesError(
-                    "usage", f"unknown profile save field {unknown[0]!r}", fix="send answers, overwrite and set only"
+                    "usage", f"unknown profile save field {unknown[0]!r}", fix="send answers, overwrite, set and copy_of only"
                 )
         answers = body.get("answers", body)
         keys = body.get("set") if "answers" in body else None
+        copy_of = checked_name(body["copy_of"]) if "answers" in body and body.get("copy_of") is not None else None
         overwrite = body.get("overwrite", False)
         if not isinstance(overwrite, bool):
             raise RushesError("usage", "overwrite must be true or false", fix='send "overwrite": true or false')
         if answers is body and "overwrite" in answers:
             answers = {key: value for key, value in answers.items() if key != "overwrite"}
         try:
-            path = save_profile(answers, overwrite=overwrite, keys=keys)
+            path = save_profile(answers, overwrite=overwrite, keys=keys, search=profile_dirs(), copy_of=copy_of)
         except ProfileExistsError as e:
             raise RushesError("locked", str(e), fix='send "overwrite": true to replace it') from e
         except ProfileBuilderError as e:
@@ -885,6 +885,10 @@ def build_app(cfg: Config) -> Starlette:
             argv.append(f"--id={_text(body['id'], 'id')}")  # one token: a value starting with - stays a value
         if body.get("propose") is True:
             argv.append("--propose")
+        if body.get("no_signoff") is True:
+            argv.append("--set=review.signoff=false")
+        elif body.get("signoff") is True:
+            argv.append("--set=review.signoff=true")
         return await cli([*argv, *profile_flags()])
 
     @handle("thread show")
@@ -900,18 +904,21 @@ def build_app(cfg: Config) -> Starlette:
     async def _say_during(t: Path, run: Path, prof: str, live: Any, body: dict) -> Response:
         """A change asked for in the conversation while a run works: the run picks it up."""
         from ..conversation import turn  # noqa: PLC0415
-        from ..directions import MAX_TEXT, parse_to_run  # noqa: PLC0415
+        from ..directions import MAX_TEXT, named_in, parse_to_run  # noqa: PLC0415
 
         if len(body["text"]) > MAX_TEXT:
             raise RushesError("usage", "Invalid message.", fix="Ask a short question or describe a change.")
         said = [body.get(k) for k in ("text", "at", "id", "undo", "words")]
         text, at, about, undo, words = said
+        meant: list[int] = []
 
         def look() -> set:
             ctx, base = history_mod.context(t, run, prof, profile_dirs())
             stages = []
             if body["mode"] == "change":
-                stages = [c.get("stage") for c in parse_to_run(ctx, base, text, at=at, selected=about).get("changes") or []]
+                parsed = parse_to_run(ctx, base, text, at=at, selected=about)
+                meant.extend(named_in(parsed))  # "the last sentence" is the one it is now, not after this run
+                stages = [c.get("stage") for c in parsed.get("changes") or []]
                 if not stages:  # not understood without help: it is read, and answered, when this run ends
                     return set()
             graph = pickup_mod.graph_of(ctx.profile)
@@ -919,7 +926,7 @@ def build_app(cfg: Config) -> Starlette:
 
         def write() -> dict:
             ctx, _ = history_mod.context(t, run, prof, profile_dirs())
-            return turn(ctx, body["mode"], text, at, about, undo, words)
+            return turn(ctx, body["mode"], text, at, about, undo, words, meant=meant)
 
         touches = await anyio.to_thread.run_sync(look)
         item = pickup.add(live, "chat", str(words or text), touches, write)
@@ -935,10 +942,8 @@ def build_app(cfg: Config) -> Starlette:
         take = request.path_params["take"]
         t = take_dir(take)
         body = await _small_body(request)
-        unknown = sorted(
-            set(body)
-            - {"profile", "text", "at", "id", "propose", "signoff", "no_signoff", "run", "mode", "undo", "words", "during"}
-        )
+        keys = {"profile", "text", "at", "id", "propose", "signoff", "no_signoff", "run", "mode", "undo", "words", "during", "board"}  # fmt: skip
+        unknown = sorted(set(body) - keys)
         if unknown:
             raise RushesError("usage", f"unknown field {unknown[0]!r}", fix='send {"profile": "...", "text": "..."}')
         prof = profile_of(request.query_params.get("profile") or body.get("profile"))
@@ -957,10 +962,21 @@ def build_app(cfg: Config) -> Starlette:
         from ..cli import call  # noqa: PLC0415
 
         _, folder = run_dir(take, prof)
-        if body.get("during") is True and body.get("mode") in ("change", "undo") and (live := runs.live_for(folder)) is not None:
+        board = body.get("board")
+        if board is not None and not (
+            isinstance(board, dict) and isinstance(board.get("rev"), str) and type(board.get("ops")) is int and board["ops"] >= 0
+        ):
+            raise RushesError("usage", "Invalid storyboard version.", fix="Reload the storyboard.")
+        on_board = body.get("mode") == "change" and (body.get("id") or "").startswith("board:")
+        if (
+            not on_board
+            and body.get("during") is True
+            and body.get("mode") in ("change", "undo")
+            and (live := runs.live_for(folder)) is not None
+        ):
             return await _say_during(t, folder, prof, live, body)
         # Questions read edit snapshots and record the conversation and model attempts.
-        with contextlib.nullcontext() if body.get("mode") == "ask" else runs.hold(take):
+        with contextlib.nullcontext() if body.get("mode") == "ask" or on_board else runs.hold(take):
             if "mode" in body:
                 from ..conversation import turn  # noqa: PLC0415
                 from ..pipeline import Ctx  # noqa: PLC0415
@@ -978,9 +994,8 @@ def build_app(cfg: Config) -> Starlette:
 
                 def converse() -> dict:
                     ctx = Ctx(t, run, load(prof, profile_dirs()))
-                    return turn(
-                        ctx, body["mode"], body["text"], body.get("at"), body.get("id"), body.get("undo"), body.get("words")
-                    )
+                    args = [body.get(k) for k in ("at", "id", "undo", "words")]
+                    return turn(ctx, body["mode"], body["text"], *args, seen=board)
 
                 env = envelope("thread say", True, await anyio.to_thread.run_sync(converse))
             else:
@@ -1891,7 +1906,13 @@ def build_app(cfg: Config) -> Starlette:
                 if (kept := drawn_kept.get(str(path))) is None or kept[0] != changed:
                     values = _load_profile(name).values
                     mode, lock = start_mod.subtitles(values)
-                    extra = {"length": start_mod.own_length(values), "captionLock": lock, "captions.mode": mode}
+                    fit = str(values.get("picture.fit") or "pad")
+                    extra = {
+                        "length": start_mod.own_length(values),
+                        "captionLock": lock,
+                        "captions.mode": mode,
+                        "picture.fit": fit,
+                    }
                     kept = drawn_kept[str(path)] = (changed, _facts(values, DRAWN) | extra)
                 out[name] = dict(kept[1])
         return out
@@ -2256,25 +2277,30 @@ def build_app(cfg: Config) -> Starlette:
 
     # -------------------------------------------------------------------------------- AI services
 
-    def llm_section(value: str | None) -> tuple[str, dict, bool]:
-        """(profile, its [llm], whether the profile names its own provider, which then wins over the settings)."""
+    def llm_section(value: str | None) -> tuple[str, dict, bool, bool]:
+        """(profile, its [llm], whether the profile names its own provider, which then wins over the settings, and whether
+        its own file does). Without a profile: what holds for all of them."""
         from .. import settings  # noqa: PLC0415
         from ..profiles import BUILTIN, load  # noqa: PLC0415
 
         prof = profile_of(value)
-        p = load(prof, extra=profile_flags()[1::2])
+        p = load(prof if value else "builtin:base", extra=profile_dirs())
         shared = (str((BUILTIN / "base.toml").resolve()), str(settings.path()))
         keys = ("llm.provider", "llm.routing", "llm.frames", "llm.pins", "llm.services")
-        return prof, p.section("llm"), any(p.source.get(key) not in shared for key in keys)
+        sources = {p.source.get(key) for key in keys}
+        return prof, p.section("llm"), not sources <= set(shared), bool(value) and str(p.path) in sources
 
     @handle("serve ai")
     async def ai_ep(request: Request) -> Response:
         from . import ai  # noqa: PLC0415
 
-        prof, llm_cfg, own = await anyio.to_thread.run_sync(llm_section, request.query_params.get("profile"))
+        asked = request.query_params.get("profile")
+        prof, llm_cfg, own, here = await anyio.to_thread.run_sync(llm_section, asked)
         if request.query_params.get("job") == "copilot":
             return _ok("serve ai", {"copilot": await anyio.to_thread.run_sync(ai.copilot_available, llm_cfg)})
-        return _ok("serve ai", {**await anyio.to_thread.run_sync(ai.services, llm_cfg, prof), "own": own})
+        got = await anyio.to_thread.run_sync(ai.services, llm_cfg, prof)
+        can = bool(asked) and await anyio.to_thread.run_sync(ai.can_choose, prof, profile_dirs())
+        return _ok("serve ai", {**got, "own": own, "here": here, "can_choose": can})
 
     @handle("serve ai choose")
     async def ai_choose_ep(request: Request) -> Response:
@@ -2284,16 +2310,21 @@ def build_app(cfg: Config) -> Starlette:
         if body.get("service") == "jobs" and set(body) == {"service", "jobs"}:
             await anyio.to_thread.run_sync(ai.choose_jobs, body["jobs"])
             return _ok("serve ai choose", {"service": "jobs"})
-        unknown = sorted(set(body) - {"service", "model"})
+        unknown = sorted(set(body) - {"service", "model", "profile"})
         if unknown:
             raise RushesError("usage", f"unknown field {unknown[0]!r}", fix='send "service" and, for a provider, "model"')
+        prof = checked_name(_text(body["profile"], "profile")) if "profile" in body else None  # never "for all" by mistake
         service, model = body.get("service"), body.get("model")
-        known = ("none", *ai.TEST_SERVICES)
+        known = ("none", *ai.TEST_SERVICES, *(("inherit",) if prof else ()))
         if service not in known:
             raise RushesError("usage", f"service {service!r}", fix=f'"service": one of {", ".join(known)}')
         if model is not None and (not isinstance(model, str) or len(model) > 200 or not model.isprintable()):
             raise RushesError("usage", "model is not a model name", fix="one line of text, at most 200 characters")
-        await anyio.to_thread.run_sync(ai.choose, service, (model or "").strip() or None)
+        model = (model or "").strip() or None
+        if prof:
+            off = await anyio.to_thread.run_sync(ai.choose_for, prof, profile_dirs(), service, model)
+            return _ok("serve ai choose", {"service": service, "profile": prof, "off_too": off})
+        await anyio.to_thread.run_sync(ai.choose, service, model)
         return _ok("serve ai choose", {"service": service})
 
     signing_in = threading.Lock()
@@ -2323,7 +2354,7 @@ def build_app(cfg: Config) -> Starlette:
         service = body.get("service")
         if service not in ai.TEST_SERVICES:
             raise RushesError("usage", f"service {service!r}", fix=f'"service": one of {", ".join(ai.TEST_SERVICES)}')
-        prof, llm_cfg, _own = await anyio.to_thread.run_sync(llm_section, body.get("profile"))
+        prof, llm_cfg, *_ = await anyio.to_thread.run_sync(llm_section, body.get("profile"))
         if not ai_testing.acquire(blocking=False):
             raise _Answer(429, "usage", "another test is running", "wait for it to finish, then test again")
         try:
@@ -2645,7 +2676,8 @@ def build_app(cfg: Config) -> Starlette:
             ms = (time.monotonic() - t0) * 1000
             mem = max((d["memory_gb"] or 0 for d in r["devices"]), default=0) or None
             msg = {
-                "ok": f"Answered in {ms:.0f} ms. No footage was sent.",
+                "ok": f"Answered in {ms:.0f} ms. No footage was sent."
+                + (" Its graphics card is not known yet." if r["checking"] else ""),
                 "busy": "It answers, but its GPU is busy now.",
                 "update": r["why"],
             }.get(r["state"], f"It does not answer ({r['why']}).")
@@ -3000,9 +3032,7 @@ def build_app(cfg: Config) -> Starlette:
 
     @handle("serve doctor")
     async def doctor_ep(request: Request) -> Response:
-        """`rushes doctor --json` for the first run (#44): ffmpeg, the encoder the render uses, the models and the
-        tools, each failure with its fix. Answered whole even when doctor fails (no ffmpeg): ``ok``, ``report`` (its
-        data), ``error`` and ``warnings``."""
+        """Return the CLI verdict without local paths or network diagnostics."""
         from ..cli import call  # noqa: PLC0415
 
         if not doctoring.acquire(blocking=False):
@@ -3011,7 +3041,14 @@ def build_app(cfg: Config) -> Starlette:
             env, _rc = await anyio.to_thread.run_sync(call, ["doctor"])
         finally:
             doctoring.release()
-        data = {"ok": env["ok"], "report": env["data"], "error": env["error"], "warnings": env["warnings"]}
+        error = env["error"]
+        report = None
+        if error and error["kind"] != "missing_tool":
+            error = RushesError(error["kind"], "The check failed.", fix="Run rushes doctor on the server.").as_dict()
+        else:
+            tools = env["data"]["caps"]["tools"]
+            report = {"caps": {"tools": {name: True if tools.get(name) else None for name in ("ffmpeg", "ffprobe")}}}
+        data = {"ok": env["ok"], "report": report, "error": error, "warnings": []}
         return _ok("serve doctor", data)
 
     # -------------------------------------------------------------------------------- UI
@@ -3638,7 +3675,7 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
             ing = jload(ingest)
             for role, key in (("main", "main"), ("cam", "cam"), ("audio", "audio_file")):
                 if ing.get(key):
-                    roles[Path(ing[key]).name] = role
+                    roles[(ing.get("originals") or {}).get(key, Path(ing[key]).name)] = role
             offsets = ing.get("offsets") or {}
             video_delays = ing.get("video_delays") or {}
         except ValueError:
@@ -3682,6 +3719,8 @@ def _state(od: Path) -> str:
         return "none"
     if any(v.get("status") == "failed" for v in stages.values()):
         return "failed"
+    if any(v.get("status") == "held" for v in stages.values()):
+        return "waiting"  # for its person: a sign-off or the storyboard
     return "done" if (f := _inside(od, "out/master.mp4")) and f.is_file() else "partial"
 
 
@@ -3768,14 +3807,13 @@ def _int(v: str | None, default: int, lo: int, hi: int, name: str) -> int:
     return x
 
 
-_PLACEHOLDER = """<!doctype html>
+_PLACEHOLDER = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Rushes</title>
 <meta name="color-scheme" content="dark light">
-<style>body{font:15px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem}code{font-size:90%}</style>
+<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem}}</style>
 </head><body>
-<h1>Rushes</h1>
-<p>The local API is running. The web UI is not built into this install.</p>
-<p>API: <a href="/api/takes">/api/takes</a>, <a href="/api/contract">/api/contract</a>.
-The spec is <code>docs/reference/serve-api.yaml</code>.</p>
+<h1>The studio pages are missing</h1>
+<p>The local API is running. Ask the server owner to
+<a href="{firstaid.INSTALL_PAGE}#from-git">build the studio pages</a> and restart Rushes.</p>
 </body></html>
 """

@@ -56,21 +56,37 @@
   :global(html[data-captions='page']) .toolbar { padding-right: calc(138px + var(--s-4)); }
   :global(html[data-material='mica']) .toolbar { background: transparent; }
   :global(html[data-inactive]) .c, :global(html[data-inactive]) .c.here { color: var(--c-faint); }
+  /* Review with a question open has one more button: the way back to the projects, also in the sidebar, gives its room */
+  @media (min-width: 1100px) and (max-width: 1599px) {
+    .toolbar:has(:global([data-command='review.sign'])) a.c, .toolbar:has(:global([data-command='review.sign'])) a.c + :global(svg) { display: none; }
+  }
+  @media (min-width: 1100px) and (max-width: 1399px) {
+    .toolbar:has(:global([data-command='review.sign'])) { column-gap: var(--s-4); }
+    .toolbar:has(:global([data-command='review.sign'])) .trail { gap: var(--s-3); }
+    .toolbar:has(:global([data-command='review.sign'])) :global(.cur .n) { display: none; }
+  }
+  @media (min-width: 1100px) and (max-width: 1279px) {
+    .toolbar:has(:global([data-command='review.sign'])) { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; height: auto; min-height: var(--w-toolbar); }
+    .toolbar:has(:global([data-command='review.sign'])) .centre { grid-row: 2; grid-column: 1 / -1; padding-bottom: var(--s-4); }
+    .toolbar:has(:global([data-command='review.sign'])) .trail { grid-column: 2; grid-row: 1; }
+  }
   @media (pointer: coarse) { .toolbar { height: auto; min-height: var(--w-toolbar); padding-top: var(--s-2); padding-bottom: var(--s-2); } }
   @media (max-width: 1099px) {
-    .toolbar { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; height: auto; min-height: var(--w-toolbar); }
-    .centre { grid-row: 2; grid-column: 1 / -1; padding-bottom: var(--s-4); }
+    /* no room for one row: where you are keeps a width that can be read, the buttons go under it when they no longer fit
+       beside it, and the views have a row of their own */
+    .toolbar { display: flex; flex-wrap: wrap; row-gap: var(--s-2); height: auto; min-height: var(--w-toolbar); }
+    .lead { flex: 1 1 400px; }
+    .trail { flex: none; max-width: 100%; margin-left: auto; }
+    .centre { order: 1; flex: 1 0 100%; padding-bottom: var(--s-4); }
     .centre > :global(*) { width: 100%; }
-    .trail { grid-column: 2; grid-row: 1; }
   }
   @media (max-width: 600px) {
     .toolbar { padding: max(var(--s-2), env(safe-area-inset-top)) max(var(--s-5), env(safe-area-inset-right)) 0 max(var(--s-5), env(safe-area-inset-left)); }
-    /* where you are takes the lines it needs, and larger text sends the buttons under it */
-    .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: var(--s-4); }
-    .lead { flex: 1 1 0; min-width: min(100%, min-content); }
-    .crumb { min-width: min-content; }
-    .c.here { min-width: min-content; white-space: normal; }
-    .trail { margin-left: auto; }
+    /* where you are takes two lines at most (the rest of a long name is in the menu, #1018), and larger text sends the
+       buttons under it */
+    .toolbar { column-gap: var(--s-4); }
+    .lead { flex: 1 1 calc(var(--h-touch) + 7em); }
+    .c.here { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; white-space: normal; }
     .side-toggle, .centre, .crumb .c:not(.here), .crumb > :global(svg) { display: none; }
     .nav-open { display: inline-flex; }
     :global(html[data-titlebar='overlay'][data-os='mac']:not([data-fullscreen])) .toolbar { padding-left: 84px; }

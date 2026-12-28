@@ -281,9 +281,9 @@ def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
 
 
 def test_doctor_bad_profile_is_a_warning_not_a_crash(capsys, monkeypatch):
-    monkeypatch.setattr(
-        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
-    )
+    ffmpeg = {"present": True, "encoders": ["libx264"], "working_encoders": {"libx264": True}}
+    caps = dict(CPU_ONLY, tools={"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}, ffmpeg=ffmpeg, python={})
+    monkeypatch.setattr(hardware, "detect", lambda **kw: caps)
     main(["doctor", "--json", "--profile", "no-such-profile"])
     env = json.loads(capsys.readouterr().out)
     assert env["ok"] is True and env["data"]["caps"]["cpu_count"] == 8
@@ -370,22 +370,22 @@ def test_a_wedged_vulkan_driver_never_blocks_detection_and_cpu_never_asks_it(mon
 
     asked, release = [], threading.Event()
 
-    def cmd(args, timeout=10):
-        asked.append(args[0])
-        if args[0] == "vulkaninfo":
-            release.wait(30)  # `subprocess.run` after its kill: waits for a process in state D
-        return ""
+    def held(command, **kw):
+        asked.append(command[0])
+        release.wait(30)  # the end of a killed process in state D never comes
+        raise OSError
 
-    bounded = hardware._cmd_bounded
-    monkeypatch.setattr(hardware, "_cmd", cmd)
-    monkeypatch.setattr(hardware, "_cmd_bounded", lambda args, timeout=10: bounded(args, 0))
+    monkeypatch.setattr(hardware.procs, "run_group", held)
+    monkeypatch.setattr(hardware, "CHECK_S", 0.0)
+    monkeypatch.setattr(hardware, "_VULKAN", hardware.Check("vulkaninfo", "--summary"))
     monkeypatch.setattr(hardware, "which", lambda name: "/x/vulkaninfo" if name == "vulkaninfo" else None)
     try:
         t0 = time.monotonic()
-        assert hardware.detect(probe_encoders=False)["vulkan"] is False
-        assert "vulkaninfo" in asked and time.monotonic() - t0 < 15
+        caps = hardware.detect(probe_encoders=False)
+        assert caps["vulkan"] is False and caps["not_known"] == ["vulkaninfo"]
+        assert asked == ["vulkaninfo"] and time.monotonic() - t0 < 15
         asked.clear()
-        assert hardware.detect(probe_encoders=False, accel="cpu")["vulkan"] is False and "vulkaninfo" not in asked
+        assert hardware.detect(probe_encoders=False, accel="cpu")["not_known"] == [] and not asked
     finally:
         release.set()
 

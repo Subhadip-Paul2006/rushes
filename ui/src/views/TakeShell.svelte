@@ -8,7 +8,7 @@
   import { commands } from '../lib/commands.svelte';
   import { forTheNextEdit } from '../lib/noticeSources.svelte';
   import { shell } from '../lib/shell.svelte';
-  import { autonomy, runRequestFor, updateRequestFor } from '../lib/autonomy.svelte';
+  import { autonomy, goesOnAsking, runRequestFor, updateRequestFor } from '../lib/autonomy.svelte';
   import { interrupted } from '../lib/runs';
   import { whileVisible } from '../lib/whileVisible';
   import { offerAnswer, summarize } from '../lib/runState';
@@ -180,7 +180,7 @@
   // Between a press and the first event of the build, what the page has is the end of the one before it (#1076).
   let asked = $state(false);
   const starting = $derived(s.active ? run.ended && (s.active.started ?? 0) > (run.lastT ?? Infinity) : asked);
-  const summary = $derived(summarize({ r: run, active: !!s.active, starting, checking: s.active?.state === 'checking', paused: !!paused, lastSecs: s.lastSecs, now, signoff: s.signoff, renderHeld: s.status?.stages.render?.status === 'held', stopped, videoSecs: s.duration }));
+  const summary = $derived(summarize({ r: run, active: !!s.active, starting, checking: s.active?.state === 'checking', paused: !!paused, lastSecs: s.lastSecs, now, signoff: s.signoff, renderHeld: s.status?.stages.render?.status === 'held', stopped, videoSecs: s.duration, video: !!row?.master }));
   const hasRun = $derived(!!run.run || !!s.status || run.ended);
   // #352: a run whose profile is not installed here shows, but nothing offers to run it again
   const readOnly = $derived(!!s.profileMissing);
@@ -194,9 +194,11 @@
   $effect(() => {
     if (app.caps.feedback) untrack(() => void s.loadFeedback());
   });
+  // half-typed words stay in this browser as they are typed
+  $effect(() => { void [s.draft, s.note, s.point, s.caption]; untrack(() => s.keepTyping()); });
   onMount(() => {
     s.open(); runs.open();
-    const timer = setInterval(() => (now = Date.now() / 1000), 30_000);
+    const timer = setInterval(() => { now = Date.now() / 1000; s.hold(true); }, 30_000);
     const unbind = commands.register([
       { id: 'view.run', title: 'Run view', group: 'Project', keys: '1', icon: 'gauge', menu: 'View', aliases: ['progress'], run: () => app.go({ view: 'run' }) },
       { id: 'view.review', title: 'Review view', group: 'Project', keys: '2', icon: 'eye', menu: 'View', aliases: ['decisions', 'notes'], run: () => app.go({ view: 'review' }) },
@@ -225,7 +227,9 @@
       await autonomy.ready(app.client);
       startedMode = autonomy.level;
       const set = [...(app.caps.stage_devices ? deviceSet(take) : []), ...(opts?.set ?? [])];  // the devices chosen per step (#93)
-      await app.client.run(take, { ...runRequestFor(profile, autonomy.level, app.caps.signoff, opts?.from || opts?.retryModel ? 'off' : copilot, app.caps.storyboard_approval), ...(opts && typeof opts.from === 'string' ? { from: opts.from } : {}), ...(set.length ? { set } : {}), ...(opts?.retryModel ? { retry_model: true } : {}) });
+      const mode = opts?.from || opts?.retryModel ? 'off' : copilot;
+      const run = runRequestFor(profile, autonomy.level, app.caps.signoff, mode, app.caps.storyboard_approval);
+      await app.client.run(take, { ...goesOnAsking(run, s.run.waitsFor, app.caps.signoff), ...(opts && typeof opts.from === 'string' ? { from: opts.from } : {}), ...(set.length ? { set } : {}), ...(opts?.retryModel ? { retry_model: true } : {}) });
       await s.refreshRun(); void runs.refresh(); void shell.refresh(); app.go({ view: 'run' });
     } catch (error) { app.error(error, 'Could not start the run'); }
     finally { busy = asked = false; }
@@ -316,11 +320,11 @@
   $effect(() => {
     const tone = own ? 'running' : summary.pill.tone === 'success' ? 'success' : summary.pill.tone === 'danger' ? 'danger' : summary.pill.tone === 'running' ? 'running' : 'neutral';
     if (s.loadError) { shell.status = null; return; }
-    shell.status = { text: pill.main, detail: pill.detail || undefined, tone, icon: statusIcon, note: s.conn !== 'live' && s.conn !== 'norun' && !s.loadError ? 'Reconnecting' : undefined };
+    shell.status = { text: (!own && summary.failure?.checks && summary.failure.said) || pill.main, detail: pill.detail || undefined, tone, icon: statusIcon, note: s.conn !== 'live' && s.conn !== 'norun' && !s.loadError ? 'Reconnecting' : undefined };
   });
 </script>
 
-<svelte:window onpointerdown={outside} />
+<svelte:window onpointerdown={outside} onbeforeunload={(e) => s.leaving(e)} onpagehide={() => s.hold(false)} onpageshow={() => s.hold(true)} />
 
 <Toolbar label="Project" crumbs={[{ label: 'Projects', href: '#/' }, { label: named.name, title: `${named.name} (take ${take}, profile ${profile})`, testid: 'project-name' }]}>
   {#snippet tail()}{#if named.untitled && row && !onBoard}<span class="untitled" title="Rushes names the project after the video's title once it has one">Untitled</span>{/if}<RunSwitcher {profile} {runs} />{/snippet}
@@ -346,6 +350,7 @@
       <button class="btn icon ghost" bind:this={moreButton} aria-label="More: cancel run, output folder, shortcuts" aria-haspopup="menu" aria-expanded={moreOpen} onclick={openMore}><Icon name="more" /></button>
       {#if moreOpen}
         <div class="menu popover" bind:this={menu} role="menu" tabindex="-1" onkeydown={menuKey}>
+          <p class="whole-name">{named.name}</p>
           <div class="mode-row"><ModeChip liveMode={modeLive ? runMode : null} inline /></div>
           {#if app.route.view === 'review'}
             <button role="menuitem" data-command="review.undo" disabled={!s.canUndoAny} onclick={() => void s.undoAny()}>Undo<span class="kbd">{undoKeys}</span></button>
@@ -378,7 +383,7 @@
     {#if s.loadError}
       <div class="panel missing"><EmptyState icon="warn" title={s.loadError.title}><p class="why">{s.loadError.text}</p><button class="btn primary" onclick={() => app.go({ view: 'takes', take: null })}>Back to projects</button></EmptyState></div>
     {:else if onBoard}<StoryboardView {s} {take} {profile} {readOnly} onbuild={() => startRun()} />
-    {:else if app.route.view === 'review'}<ReviewView {s} />
+    {:else if app.route.view === 'review'}<ReviewView {s} {startRun} />
     {:else if app.route.view === 'outputs'}<OutputsView {s} {runs} {readOnly} onbuild={() => startRun()} onrepeat={readOnly ? undefined : () => void startRun({ retryModel: true })} />
     {:else}
       <RunView oncontrol={() => canPause ? control(paused ? 'resume' : 'pause') : cancelRun()} controlling={busy} {s} {summary} {startRun} {readOnly} master={!!row?.master} />{/if}
@@ -419,7 +424,7 @@
     <button class="btn primary primary-control" aria-haspopup="dialog" onclick={openSheet}>Answer</button>
   {:else if summary.needsYou && !readOnly}
     {#if summary.needsYou.next === 'sign'}<button class="btn primary primary-control" disabled={busy} onclick={phoneAction}><Icon name="check" />Sign off</button>
-    {:else if summary.needsYou.next === 'build'}<button class="btn primary primary-control" disabled={busy} onclick={phoneAction}><Icon name="play" />Build</button>
+    {:else if summary.needsYou.next === 'build'}<button class="btn primary primary-control" disabled={busy} onclick={() => void startRun()}><Icon name="play" />{summary.needsYou.resumes ? 'Continue' : 'Build'}</button>
     {:else}<button class="btn primary primary-control" onclick={() => app.go({ view: 'storyboard' })}><Icon name="grid" />Storyboard</button>{/if}
   {:else if live && !paused && !s.loadError}<button class="btn" disabled={busy} onclick={() => canPause ? control('pause') : cancelRun()}><Icon name={canPause ? 'pause' : 'stop'} />{canPause ? 'Pause' : 'Cancel'}</button>
   {:else if summary.kind === 'paused'}<button class="btn primary primary-control" disabled={busy} onclick={() => control('resume')}><Icon name="play" />Resume</button>
@@ -451,6 +456,8 @@
   .status-pill.success { background: var(--c-success-tint); color: var(--c-success); }
   .status-pill.danger { background: var(--c-danger-tint); color: var(--c-danger); }
   .more-wrap { position: relative; }
+  /* the toolbar cuts a long name */
+  .whole-name { max-width: 280px; margin: 0; padding: var(--s-4) var(--s-5); color: var(--c-muted); font-size: var(--fs-sm); line-height: var(--lh-sm); overflow-wrap: anywhere; }
   .menu { position: absolute; z-index: 50; top: calc(100% + var(--s-3)); right: 0; width: 248px; padding: var(--s-2); }
   .menu button { display: flex; align-items: center; width: 100%; height: var(--h-sm); padding: 0 var(--s-4); border: 0; border-radius: var(--r-sm); background: transparent; color: var(--c-text); text-align: left; }
   .menu button:hover, .menu button:focus-visible { background: var(--c-hover); }

@@ -106,12 +106,47 @@ describe('run summaries', () => {
     ]);
     const summary = summarize({ ...baseInput(r), active: true });
     expect(summary.kind).toBe('failed');
-    expect(summary.pill.label).toBe('Failed a check');
+    expect(summary.pill.label).toBe('1 check failed');
     expect(summary.finishing).toBe(true);
     expect(summary.failure?.title).toBe('The final check failed');
     expect(summary.failure?.why).toContain('blur edge width');
     expect(summary.failure?.technical.message).toBe(message);
     expect(summary.failure?.remedy?.primary.label).toBe('Re-run with softer blur');
+  });
+
+  // #988: the headline, the panel beside the video (it shows `failure.said`) and the status bar take one sentence.
+  it.each([
+    { what: 'all checks passed', failed: 0, video: true, headline: 'Finished in 9.0s · 2 of 2 checks passed', bar: 'Done · checks passed' },
+    { what: 'one check failed, with a video', failed: 1, video: true, headline: 'The video is made, but 1 check failed', bar: '1 check failed' },
+    { what: 'checks failed, with a video', failed: 6, video: true, headline: 'The video is made, but 6 checks failed', bar: '6 checks failed' },
+    { what: 'checks failed, without a video', failed: 6, video: false, headline: '6 checks failed', bar: '6 checks failed' },
+  ])('$what: one sentence for the result', ({ failed, video, headline, bar }) => {
+    seq = 0;
+    const checks = Array.from({ length: failed }, (_, i) => ({ id: `check_${i}`, sentence: `Check ${i}.`, time: null, value: null, limit: null, fixable: true, profile_key: null, command: null }));
+    const r = fold([
+      start(['qa']), begin('qa'), event('gate', 'qa', { gate: 'a', ok: true, warn_only: false }), event('gate', 'qa', { gate: 'b', ok: !failed, warn_only: false }),
+      ...(failed ? [event('error', 'qa', { kind: 'gate_failed', message: 'gates failed', fix: '', failed_checks: checks }), end(false, 'qa')] : [done('qa'), end(true, null, { secs: 9 })]),
+    ]);
+    const summary = summarize({ ...baseInput(r), video });
+    expect(summary.headline).toBe(headline);
+    expect(summary.pill.label).toBe(bar);
+    if (failed) expect(summary.failure!.said).toBe(headline);
+    else expect(summary.failure).toBeNull();
+  });
+
+  it('a step that failed a check of its own keeps its own words, and nothing speaks of the final check', () => {
+    seq = 0;
+    const r = fold([start(['render', 'qa']), begin('render'), event('gate', 'render', { gate: 'g', ok: false, warn_only: false }), event('error', 'render', { kind: 'gate_failed', message: 'x', fix: '' }), end(false, 'render')]);
+    const summary = summarize({ ...baseInput(r), video: true });
+    expect(summary.pill.label).toBe('Failed');
+    expect(summary.headline).toBe(summary.failure!.title);
+  });
+
+  it('a stopped run says that it stopped, and nothing of a check or a video', () => {
+    seq = 0;
+    const r = fold([start(['cut', 'qa']), begin('cut')]);
+    const summary = summarize({ ...baseInput(r), stopped: { stage: 'cut', done: 0 }, video: true });
+    expect([summary.headline, summary.pill.label, summary.failure]).toEqual([expect.stringMatching(/^Stopped · /), 'Stopped', null]);
   });
 
   it('uses only structured explanations and gives older events a short fallback', () => {
@@ -312,4 +347,37 @@ it('reserves Answer for a pending decision outside a run or sign-off', () => {
     expect(offerAnswer(summary, true, true)).toBe(false);
   }
   expect(offerAnswer({ kind: 'needs-you', needsYou: { group: 'cut' } } as RunSummary, true, false)).toBe(false);
+});
+
+it('a run that waits for its person says so, and nothing failed', () => {
+  seq = 0;
+  const r = fold([start(['cut', 'matte', 'bokeh']), begin('cut'), done('cut', 2), begin('matte'), event('held', 'matte', { waits_for: 'signoff', group: 'cut', message: 'x', fix: '', secs: 0 }), event('run_end', null, { ok: false, failed: null, waits_for: 'signoff', group: 'cut' })]);
+  expect([r.waitsFor?.group, r.failed, r.stages.matte.status]).toEqual(['cut', null, 'waiting']);
+  const s = summarize({ r, active: false, paused: false, lastSecs: {}, now: 0, signoff: null, stopped: null });
+  expect([s.kind, s.headline, s.failure]).toEqual(['needs-you', 'Waiting for you to sign off the cut', null]);
+  const board = summarize({ r: { ...r, waitsFor: { waits_for: 'storyboard', message: '', fix: '' } }, active: false, paused: false, lastSecs: {}, now: 0, signoff: null, stopped: null });
+  expect(board.headline).toBe('Waiting for you to approve the storyboard');
+});
+
+describe('a question answered elsewhere', () => {
+  const waits = (group: 'cut' | 'look' | 'package') => fold([start(['cut', 'matte']), event('run_end', null, { ok: false, failed: null, waits_for: 'signoff', group })]);
+  const say = (group: 'cut' | 'look' | 'package', status: SignoffStatus) => summarize({ ...baseInput(waits(group)), signoff: status }).needsYou;
+  const early = (status: SignoffStatus): SignoffStatus => ({ ...status, groups: status.groups.map((g) => (g.group === 'cut' ? g : { ...g, missing: [g.group === 'look' ? 'camoverlay' : 'captions'], can_sign: false })) });
+
+  it('goes on when the cut is signed and the look is not made yet', () => {
+    expect(say('cut', early(signoff(['signed', 'unsigned', 'unsigned'])))).toMatchObject({ group: null, next: 'build', resumes: true, title: 'The cut is signed off' });
+  });
+  it('asks as before while it is open', () => {
+    expect(say('cut', early(signoff(['unsigned', 'unsigned', 'unsigned'])))).toMatchObject({ group: 'cut' });
+    expect(say('cut', early(signoff(['stale', 'unsigned', 'unsigned'])))).toMatchObject({ group: 'cut' });
+  });
+  it('offers nothing that cannot be signed', () => {
+    const status = signoff(['signed', 'unsigned', 'unsigned']);
+    status.groups[1] = { ...status.groups[1], missing: ['audio'], can_sign: false };
+    expect(say('look', status)).toMatchObject({ group: null, next: 'build', resumes: true, title: 'The look is not ready to sign off' });
+  });
+  it('asks for the next one when that can be signed, and for none when all are', () => {
+    expect(say('look', signoff(['signed', 'signed', 'unsigned']))).toMatchObject({ group: 'package' });
+    expect(say('look', signoff(['signed', 'signed', 'signed']))).toMatchObject({ group: null, next: 'build', title: 'Everything is signed off' });
+  });
 });

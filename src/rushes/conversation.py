@@ -63,7 +63,11 @@ def _answer(ctx: Any, text: str, messages: list, at: float | None, selected: str
     kept = standing.standing(ctx.take, ctx.outdir, pack, ctx.profile, messages)
     provider = Provider({**ctx.profile.section("llm"), "job": "notes", "talk": kept.talk})
     if not provider.enabled:
-        return "Choose a service in Settings to ask questions. You can still request simple edits."
+        where = "Choose a service in Settings"
+        source = ctx.profile.source.get("llm.provider")
+        if provider.cfg.get("provider") == "none" and source in {str(f) for f in ctx.profile.chain[:-1]}:
+            where = "AI is off for this profile. Choose a service for it in Profiles"
+        return f"{where} to ask questions. You can still request simple edits."
     rows = []
     for section in feedback.KINDS:
         for item in pack.get(section) or []:
@@ -205,8 +209,19 @@ def _undo(ctx: Any, reply: dict) -> None:
 
 
 def turn(
-    ctx: Any, mode: str, text: str, at: float | None, selected: str | None, undo: str | None, words: str | None = None
+    ctx: Any,
+    mode: str,
+    text: str,
+    at: float | None,
+    selected: str | None,
+    undo: str | None,
+    words: str | None = None,
+    *,
+    seen: dict | None = None,
+    meant: list[int] | None = None,
 ) -> dict:
+    """``meant``: the sentences a change named when it was said (`directions.named_in`), for one that waited for a run:
+    the video may have another last sentence, and other numbers, by now."""
     text = text.strip()
     if mode not in ("ask", "change", "undo") or not 0 < len(text) <= directions.MAX_TEXT:
         raise RushesError("usage", "Invalid message.", fix="Ask a short question or describe a change.")
@@ -242,11 +257,17 @@ def turn(
             _undo(ctx, target)
             reply["text"] = "Undone. Run again to update the video."
         elif selected and selected.startswith("board:"):
-            reply.update(status="unchanged", text="I can't change that yet. The storyboard has not changed.")
+            from .storyboard import words as plain  # noqa: PLC0415
+
+            fallback = selected == "board:" and (ctx.outdir / "work/edl.json").is_file()
+            result = plain.say(take, ctx.outdir, profile, words or text, seen=seen, fallback=fallback)
+            if result is None:  # Let the page estimate the cut change before sending it.
+                return {"elsewhere": True}
+            reply.update(result)
         elif not (ctx.outdir / "work/edl.json").is_file():
             reply.update(status="unchanged", text="I can't change that yet. There is no cut to edit.")
         else:
-            parsed = directions.parse_to_run(ctx, profile, text, at=at, selected=selected)
+            parsed = directions.parse_to_run(ctx, profile, text, at=at, selected=selected, meant=meant)
             note = {"text": text, "scope": "video", "t": float(at or 0)}
             pick = re.fullmatch(r"Script line ([1-9]\d{0,5}): use take ([1-9]\d{0,5})", text, re.I)
             unavailable = parsed.get("unavailable")
@@ -269,12 +290,17 @@ def turn(
             files = _files(ctx)
             before = {k: _read(p, k) for k, p in files.items()}
             scoped = thread._merge({}, parsed, note)
+            # what a language model read into the message is the model's choice, not the person's
+            author = origin.MODEL if parsed.get("via") == "model" else origin.who()
             if not pick and not unavailable and not refused:
-                feedback.save(take, ctx.outdir, thread._merge(before["feedback"], parsed, note), profile)
+                stays = directions.lasting(parsed)
+                with origin.acting(author):
+                    feedback.save(take, ctx.outdir, thread._merge(before["feedback"], stays, note), profile)
             if "status" not in reply:
-                result = feedback.apply_to_run(
-                    ctx, profile, direction=scoped, take_choice=(int(pick[1]), int(pick[2])) if pick else None
-                )
+                with origin.acting(author):
+                    result = feedback.apply_to_run(
+                        ctx, profile, direction=scoped, take_choice=(int(pick[1]), int(pick[2])) if pick else None
+                    )
                 if pick and result["edits_changed"]:
                     parsed["changes"].append({"say": text})
                 status, answer, said = thread._reply(parsed, result, note)

@@ -28,6 +28,7 @@ export function projectState(files: number, run: RunRow | undefined, status?: St
     return { kind: 'new', label: 'Not started', progress: null, action: { id: 'start', label: 'Continue' } };
   }
   if (run.status === 'done' && run.master) return { kind: 'done', label: 'Done', progress: null, action: { id: 'open', label: 'Open' } };
+  if (run.status === 'waiting') return { kind: 'review', label: 'Waiting for you', progress: null, action: { id: 'watch', label: 'Continue' } };
   if (run.status === 'failed') return { kind: 'stopped', label: 'Stopped', progress: null, action: { id: 'resume', label: 'Resume' } };
   if (run.draft) return { kind: 'review', label: 'Needs review', progress: null, action: { id: 'review', label: 'Review' } };
   return { kind: 'stopped', label: 'Part done', progress: null, action: { id: 'resume', label: 'Resume' } };
@@ -73,7 +74,7 @@ export function takeNameProblem(name: string): string {
 
 const PROFILE_NAMES: Record<string, string> = {
   'talking-head': 'Talking head',
-  'podcast-2cam': 'Two-camera podcast',
+  'podcast-2cam': 'Podcast',
   'screen-tutorial': 'Screen tutorial',
   shorts: 'Short vertical',
   'short-vertical': 'Short vertical',
@@ -138,7 +139,6 @@ export const REPO_URL = typeof __RUSHES_REPO_URL__ === 'string' ? __RUSHES_REPO_
 const PACKAGE_URL = 'https://pypi.org/project/rushes/';
 const doc = (path: string): string => (REPO_URL ? `${REPO_URL}/blob/main/docs/${path}` : PACKAGE_URL);
 export const DOCS_URL = REPO_URL ? `${REPO_URL}/tree/main/docs#readme` : PACKAGE_URL;
-export const SIGNOFF_DOCS_URL = doc('how-to/sign-off.md');
 export const FIRST_VIDEO_URL = doc('tutorials/first-video.md');
 export const WORKERS_DOCS_URL = doc('remote-workers.md');
 export const PAIRING_DOCS_URL = doc('how-to/two-computers.md');

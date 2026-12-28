@@ -148,7 +148,7 @@
   const filled = $derived(!!a.considering || !!a.resolved.length || !!a.uncertain.length || !!decisions.length || !!s.board?.now);
   const examples = $derived.by(() => {
     if (summary.needsYou || a.considering || answered) return [];
-    if (s.board) return ['Why this order?', 'Which part is weakest?'];
+    if (s.board) return ['About 2 minutes', 'Open with part 2'];
     if (lead && /blur|background/i.test(activity(lead.name))) return ['Why blur the background?', 'Use less blur'];
     if (a.decisions.some(d => d.stage === 'moves')) return ['Why did you zoom in?', 'Fewer zooms'];
     if (r.stages.captions) return ['How did you place the captions?', 'Bigger captions'];
@@ -331,7 +331,7 @@
   const modes = [
     ['hands-off', 'Hands-off', 'I decide everything, write down why, and skip sign-off.'],
     ['guided', 'Guided', 'I decide, and ask only what I cannot know.'],
-    ['hands-on', 'Hands-on', 'We decide together, one thing at a time. The final video waits for your sign-off.'],
+    ['hands-on', 'Hands-on', 'We decide together, one thing at a time. I wait for your sign-off after the cut and before the final video.'],
   ] as const;
 </script>
 

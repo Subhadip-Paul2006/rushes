@@ -287,7 +287,7 @@ function startRun(take, profile, argvList, filter) {
     evs = [{ ...start, stages: filter }, ...body, end];
   }
   if (!filter && SCENARIO) {
-    const cutStage = SCENARIO === 'failed' ? 'qa' : SCENARIO === 'hold' ? 'render' : null;
+    const cutStage = SCENARIO === 'failed' ? 'qa' : SCENARIO === 'hold' ? 'render' : SCENARIO === 'hold-cut' ? (cutSigned(take, profile) ? 'render' : 'picture') : null;
     if (cutStage) {
       const at = evs.findIndex((e) => e.stage === cutStage);
       const kept = at >= 0 ? evs.slice(0, at) : evs.filter((e) => e.type !== 'run_end');
@@ -308,8 +308,8 @@ function startRun(take, profile, argvList, filter) {
         ];
       } else {
         evs = [...kept,
-          { type: 'start', stage: 'render', layer: 'derived', index: Math.max(0, (evs[0]?.stages ?? []).indexOf('render')), of: evs[0]?.stages?.length ?? 0, t: base + .1 },
-          { type: 'held', stage: 'render', ...HELD, secs: 0, t: base + .2 },
+          { type: 'start', stage: cutStage, layer: 'derived', index: Math.max(0, (evs[0]?.stages ?? []).indexOf(cutStage)), of: evs[0]?.stages?.length ?? 0, t: base + .1 },
+          { type: 'held', stage: cutStage, ...HELD, secs: 0, t: base + .2 },
           { type: 'run_end', stage: null, ok: false, failed: null, secs: 1, ...HELD, t: base + .3 },
         ];
       }
@@ -330,11 +330,13 @@ function startRun(take, profile, argvList, filter) {
     const out = schedFields({ ...rest, run: id, seq: run._i, t: Date.now() / 1000 });
     if (out.type === 'run_start') { out.take = take; out.profile = profile; }
     if (out.type === 'run_end' && filter) out.failed = null;
+    if (out.type === 'held' && out.stage === 'render') passedCut.add(`${take}/${profile}`);
+    if (out.waits_for && SCENARIO === 'hold-cut') out.group = signoffData(take, profile).groups.find((g) => g.state !== 'signed')?.group ?? out.group;
     emit(s, out);
     run.last_event = out;
     run._i++;
     const next = run._evs[run._i];
-    if (!next) return finish(run, 'done', out.ok !== false);
+    if (!next) return finish(run, out.waits_for ? 'waiting' : 'done', out.ok !== false);
     // _hold (fixture agent events): seconds of wall time to stay on this event, so a choice can be seen and answered.
     const dt = typeof e._hold === 'number' ? e._hold : Math.max(0, Math.min(next.t - e.t, 3)) / SPEED;
     run._timer = setTimeout(step, dt * 1000);
@@ -348,6 +350,11 @@ function finish(run, state, ok) {
   if (state === 'done') pastOf(run.take).video = new Set(pastView(run.take).changes.filter((c) => c.state === 'on').map((c) => c.op));
   run.ended = Date.now() / 1000;
   run.exit_code = ok ? 0 : 1;
+  if (state === 'waiting') {
+    const { waits_for, group } = run.last_event;
+    run.envelope = { ...env('run', { waits_for, group }), ok: false };
+    return;
+  }
   run.envelope = env('run', { take: run.take, profile: run.profile }, ok ? null : err(state === 'cancelled' ? 'interrupted' : 'stage_failed', `run ${state}`, 'run it again'));
 }
 const view = (r) => Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith('_')));
@@ -367,13 +374,17 @@ function defaultSignoff(take, profile) {
   }
   return signoffs.get(k);
 }
+// --scenario hold-cut: a run asks for the cut before the slow steps, so look and package cannot be signed before the next one
+const passedCut = new Set();
+const cutSigned = (take, profile) => defaultSignoff(take, profile)[0].state === 'signed';
 function signoffData(take, profile, signed = null) {
   const groups = defaultSignoff(take, profile);
+  if (SCENARIO === 'hold-cut') groups.slice(1).forEach((g) => (g.missing = passedCut.has(`${take}/${profile}`) ? [] : g.stages.slice(-1)));
   if (SCENARIO === 'hold' && !groups.some((group) => group.state === 'signed')) {
     Object.assign(groups.find((group) => group.group === 'cut'), { state: 'signed', at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), missing: [] });
   }
-  groups.forEach((g, i) => (g.can_sign = groups.slice(0, i).every((x) => x.state === 'signed')));
-  return { path: path.join(runDir(take, profile), 'signoff.json'), enforced: SCENARIO === 'hold', signed, groups };
+  groups.forEach((g, i) => (g.can_sign = !g.missing.length && groups.slice(0, i).every((x) => x.state === 'signed')));
+  return { path: path.join(runDir(take, profile), 'signoff.json'), enforced: !!SCENARIO?.startsWith('hold'), signed, groups };
 }
 
 // ---------------------------------------------------------------- SCHED lanes (MOCK-ONLY until SCHED merges)
@@ -511,6 +522,7 @@ route('POST', '/api/profile/save', async (req, res) => {
   const slug = profileSlug(answers.name);
   if (BUILT_IN.includes(slug)) return fail(res, 409, 'profile save', 'locked', `'${slug}' is a built-in profile`, 'save it under another name');
   if (mockProfiles.has(slug) && !save.overwrite) return fail(res, 409, 'profile save', 'locked', `Profile '${slug}' already exists`, 'send "overwrite": true to replace it');
+  if (save.copyOf && profileChoices.get(save.copyOf)?.service === 'none') profileChoices.set(slug, { service: 'none', model: null });
   mockProfiles.set(slug, Object.keys(set.set).length ? withSet(draft.toml, set.set) : draft.toml);
   send(res, 200, env('profile save', { path: path.join(ROOT, '.config', 'rushes', 'profiles', `${slug}.toml`), name: slug }));
 });
@@ -571,12 +583,12 @@ route('GET', '/api/profiles', (req, res) => {
   const descriptions = {
     'talking-head': 'One person to camera with clean cuts and captions.',
     'screen-tutorial': 'Screen recording, voice and optional camera.',
-    'podcast-2cam': 'Switches between two camera angles (v0.1 stub).',
+    'podcast-2cam': 'Two people talking: the wide camera for the whole video, the sound of a separate recorder if there is one, the pauses of a real conversation',
     vlog: 'Tightens a personal, camera-led story.',
-    gameplay: 'Edits gameplay around the action (on the roadmap).',
+    gameplay: 'A recorded game with your voice: silent stretches taken out, captions, and your camera in a corner if you filmed it',
     'short-vertical': 'Creates a vertical edit for short-form video.',
   };
-  const facts = (name) => (new URL(req.url, 'http://x').searchParams.get('facts') === '1' ? { facts: { 'render.width': name === 'short-vertical' ? 1080 : 1920, 'render.height': name === 'short-vertical' ? 1920 : 1080, 'captions.max_chars': name === 'short-vertical' ? 18 : 32, 'captions.size': name === 'short-vertical' ? 0.056 : 0.078, 'captions.position': name === 'short-vertical' ? 0.708 : 0.879, 'captions.style': name === 'short-vertical' ? 'highlight' : 'clean', 'cut.max_pause': { gameplay: 0.4, 'short-vertical': 0.45, vlog: 0.6 }[name] ?? 0.9 } } : {});
+  const facts = (name) => (new URL(req.url, 'http://x').searchParams.get('facts') === '1' ? { facts: { 'render.width': name === 'short-vertical' ? 1080 : 1920, 'render.height': name === 'short-vertical' ? 1920 : 1080, 'picture.fit': /screen|gameplay/.test(name) ? 'pad' : 'crop', 'captions.max_chars': name === 'short-vertical' ? 18 : 32, 'captions.size': name === 'short-vertical' ? 0.056 : 0.078, 'captions.position': name === 'short-vertical' ? 0.708 : 0.879, 'captions.style': name === 'short-vertical' ? 'highlight' : 'clean', 'cut.max_pause': { gameplay: 0.4, 'short-vertical': 0.45, vlog: 0.6 }[name] ?? 0.9 } } : {});
   send(res, 200, env('profile list', [...base.map((name) => ({ name, description: descriptions[name] ?? '', ...facts(name) })), ...[...mockProfiles.keys()].map((name) => ({ name, description: abouts.get(name) ?? 'Saved profile' }))]));
 });
 function freeName(name, self) {
@@ -781,20 +793,23 @@ CAPS.ai_services = !argv.includes('--no-ai-services');
 const agent = (id, o) => ({ id, command: id, installed: true, version: '1.0.0', problem: null, login: 'unknown', adapter: false, sends: 'text and frames', ...o });
 let aiChoice = { service: argv.includes('--no-service') ? 'none' : 'local', model: null }; // what POST /api/ai/choose last wrote
 let aiJobs = { mode: '', frames: false, services: [], pins: {} };
+const profileChoices = new Map(); // a profile's own choice, as POST /api/ai/choose with "profile" saves it
 const AI_JOBS = [
   ['plan', 'Content plan', false, true], ['retakes', 'Best takes'], ['package', 'Titles and description'], ['shorts', 'Shorts picks'],
   ['copilot', 'Edit brief and direction', false, true], ['critic', 'Co-pilot draft critic', false, true],
   ['ideas', 'Cards and B-roll ideas'], ['concept', 'Thumbnail concepts', false, true], ['judge', 'Thumbnail judging', true, true], ['review', 'Draft review', true, true],
 ];
 function aiServices(profile) {
-  const on = (id) => aiChoice.service === id;
+  const choice = profileChoices.get(profile) ?? aiChoice;
+  const own = profileChoices.has(profile);
+  const on = (id) => choice.service === id;
   return {
-    profile, provider: on('local') ? 'auto' : aiChoice.service, own: profile === 'podcast-2cam',
+    profile, provider: on('local') ? 'auto' : choice.service, own, here: own, can_choose: mockProfiles.has(profile),
     none: { sends: 'nothing', in_use: on('none') },
     local: { url: 'http://127.0.0.1:11434/v1', model: 'demo-model', why: 'local endpoint answered at http://127.0.0.1:11434/v1', sends: 'text', in_use: on('local') },
     providers: [
       { id: 'anthropic', label: 'Anthropic API', sends: 'text', key_env: 'ANTHROPIC_API_KEY', key_set: false, installed: false, install: 'pip install "rushes[llm-anthropic]"', model: null, in_use: false },
-      { id: 'openai', label: 'OpenAI API', sends: 'text', key_env: 'OPENAI_API_KEY', key_set: true, installed: true, install: null, model: on('openai') ? aiChoice.model : null, in_use: on('openai') },
+      { id: 'openai', label: 'OpenAI API', sends: 'text', key_env: 'OPENAI_API_KEY', key_set: true, installed: true, install: null, model: on('openai') ? choice.model : null, in_use: on('openai') },
     ],
     agents: [
       agent('demo-agent', { login: 'signed-in', adapter: true }),
@@ -804,8 +819,8 @@ function aiServices(profile) {
     ],
     agent_terms_issue: 589,
     routing: {
-      ...aiJobs, available: ['local', 'cli:claude', 'cli:codex'],
-      jobs: AI_JOBS.map(([id, label, frames = false, hard = false]) => ({ id, label, hard, sends: frames ? ['text', 'frames'] : ['text'], default: id === 'review' ? 'off' : 'auto', services: frames ? ['local'] : ['local', 'cli:claude', 'cli:codex'] })),
+      ...aiJobs, available: ['local', 'cli:claude-code', 'cli:codex'],
+      jobs: AI_JOBS.map(([id, label, frames = false, hard = false]) => ({ id, label, hard, sends: frames ? ['text', 'frames'] : ['text'], default: id === 'review' ? 'off' : 'auto', services: frames ? ['local'] : ['local', 'cli:claude-code', 'cli:codex'] })),
     },
   };
 }
@@ -837,8 +852,16 @@ route('POST', '/api/ai/choose', async (req, res) => {
     aiJobs = j;
     return send(res, 200, env('serve ai choose', { service: 'jobs' }));
   }
-  if (!b || !['none', 'local', 'openai'].includes(b.service)) return fail(res, 400, 'serve ai choose', 'usage', `service ${JSON.stringify(b?.service)}`, 'none, local or openai');
+  if (b && 'profile' in b) {
+    if (!mockProfiles.has(b.profile)) return fail(res, 400, 'serve ai choose', 'usage', `${b.profile} comes with Rushes, so it holds no choice of its own`, 'duplicate it, save the copy, then choose');
+    if (b.service === 'inherit') { profileChoices.delete(b.profile); return send(res, 200, env('serve ai choose', { service: 'inherit', profile: b.profile, off_too: [] })); }
+  }
+  if (!b || !['none', 'local', 'openai', 'cli:demo-agent'].includes(b.service)) return fail(res, 400, 'serve ai choose', 'usage', `service ${JSON.stringify(b?.service)}`, 'none, local or openai');
   if (b.service === 'openai' && !b.model) return fail(res, 400, 'serve ai choose', 'usage', 'OpenAI API needs a model name', 'send the model you want to use');
+  if ('profile' in b) {
+    profileChoices.set(b.profile, { service: b.service, model: b.model ?? null });
+    return send(res, 200, env('serve ai choose', { service: b.service, profile: b.profile, off_too: [] }));
+  }
   aiChoice = { service: b.service, model: b.model ?? null };
   aiJobs = { mode: '', frames: false, services: [], pins: {} };
   send(res, 200, env('serve ai choose', { service: b.service }));
@@ -1767,6 +1790,7 @@ route('POST', '/api/takes/{take}/signoff/{group}', async (req, res, p) => {
   const i = groups.findIndex((g) => g.group === p.group);
   if (i < 0) return fail(res, 404, 'signoff', 'usage', 'unknown group', 'cut, look or package');
   if (!groups.slice(0, i).every((g) => g.state === 'signed')) return fail(res, 400, 'signoff', 'usage', `sign ${groups[i - 1].group} first`, `rushes signoff ${groups[i - 1].group} ${p.take}`);
+  if (groups[i].missing.length) return fail(res, 400, 'signoff', 'usage', `${p.group} covers stages that have not finished: ${groups[i].missing.join(', ')}`, `rushes run ${p.take}`);
   Object.assign(groups[i], { state: 'signed', at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), note: b.note ?? '', changed: [] });
   send(res, 200, env(`signoff ${p.group}`, signoffData(p.take, profile, p.group)));
 });

@@ -42,7 +42,7 @@ test('the built-in profiles are listed and are never changed in place', async ({
   const saves: Request[] = [];
   page.on('request', (r) => { if (r.url().includes('/api/profile/save')) saves.push(r); });
   await open(page);
-  await expect(list(page).getByRole('list', { name: 'Built in' }).getByRole('button')).toHaveText(['Talking head', 'Screen tutorial', 'Two-camera podcast', 'Vlog', 'Gameplay', 'Short vertical']);
+  await expect(list(page).getByRole('list', { name: 'Built in' }).getByRole('button')).toHaveText(['Talking head', 'Screen tutorial', 'Podcast', 'Vlog', 'Gameplay', 'Short vertical']);
   await expect(entry(page, 'talking-head').getByRole('button')).toHaveAttribute('aria-current', 'true');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Talking head');
   // nothing of a built-in profile can be moved, typed or saved: its one action makes a copy
@@ -275,7 +275,7 @@ test('the screen is reachable and usable from the keyboard', async ({ page }) =>
   await expect(entry(page, 'screen-tutorial').getByRole('button')).toBeFocused();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Screen tutorial');
   await page.keyboard.press('ArrowDown');
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Two-camera podcast');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Podcast');
   await page.keyboard.press('Home');
   await expect(entry(page, 'talking-head').getByRole('button')).toBeFocused();
   await page.keyboard.press('ArrowDown');
@@ -346,20 +346,37 @@ test('a profile without a service of its own says that the choice is for all pro
   });
   await open(page, 'podcast-2cam');
   await expect(style(page).getByText('which is for every profile that does not name its own service')).toBeVisible();
+  await expect(style(page).getByText('duplicate this one and save the copy')).toBeVisible();
   await expect(style(page).getByRole('button', { name: 'AI services for this profile' })).toHaveCount(0);
   await style(page).getByRole('button', { name: 'AI services for all profiles' }).click();
   await expect(page).toHaveURL(/#\/settings\/ai$/);
 });
 
-test('a profile says which AI service it uses, and opens the settings for it', async ({ page }) => {
-  await open(page, 'podcast-2cam');
-  await expect(style(page).getByTestId('profile-ai')).toContainText('Sends');
+test('a profile gets an AI service of its own, saved in it, and gives it back (#1031)', async ({ page }) => {
+  const id = 'family-videos';
+  await duplicate(page, 'vlog');
+  await saveAs(page, 'Family videos');
+  await expect(page).toHaveURL(new RegExp(`#/profiles/${id}$`));
+  await expect(style(page).getByTestId('profile-ai')).toContainText('Local model server');
   await style(page).getByRole('button', { name: 'AI services for this profile' }).click();
-  await expect(page).toHaveURL(/#\/settings\/ai$/);
-  await expect(page.locator('#current-title')).toHaveText('In use for Two-camera podcast');
-  await page.getByRole('link', { name: 'Open the profile' }).click();
-  await expect(page).toHaveURL(/#\/profiles\/podcast-2cam$/);
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Two-camera podcast');
+  await expect(page).toHaveURL(new RegExp(`#/profiles/${id}$`));
+  await expect(page.getByRole('tab', { name: 'AI' })).toHaveAttribute('aria-selected', 'true');
+  const pane = page.locator('#pf-stage');
+  await expect(pane.getByText('It follows the choice for all profiles.')).toBeVisible();
+  await expect(pane.locator('[data-service="local"] .whose')).toHaveText('This profile only');
+  await pane.getByRole('button', { name: 'Use this: No AI' }).click();
+  await expect(pane.getByText('Saved in this profile.')).toBeVisible();
+  await expect(style(page).getByTestId('profile-ai')).toContainText('No AI · Sends nothing');
+  await expect(style(page).getByText('Chosen in this profile.')).toBeVisible();
+  // the page for all profiles did not change, and says at its switches whom they are for
+  await page.goto('#/settings/ai');
+  await expect(page.locator('#current-title')).toHaveText('In use for all profiles');
+  await expect(page.locator('[data-service="local"]').getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+  for (const service of ['local', 'provider:openai']) await expect(page.locator(`[data-service="${service}"] .whose`)).toHaveText('All profiles');
+  await open(page, id);
+  await page.getByRole('tab', { name: 'AI' }).click();
+  await pane.getByRole('button', { name: 'Follow the settings' }).click();
+  await expect(style(page).getByTestId('profile-ai')).toContainText('Local model server');
 });
 
 test('duplicate starts with typed values from the selected profile', async ({ page }) => {

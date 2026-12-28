@@ -513,7 +513,7 @@ _CONCEPTS = [
         "scene": "a big blue ball on a plain hot orange background",
         "before": "",
         "person": "left",
-        "words": "honest fallback",
+        "words": "fallback stays honest",
     },
     {
         "idea": "raw frames become finished thumbnails",
@@ -522,11 +522,11 @@ _CONCEPTS = [
         "scene": "a finished glossy blue vase on a plain orange background",
         "before": "a rough grey clay vase on a plain orange background",
         "person": "none",
-        "words": "real frames",
+        "words": "frames stay real",
     },
 ]
 
-_CONCEPTS.append({**_CONCEPTS[0], "scene": "a clock on a bright red wall", "words": "distinct layouts"})
+_CONCEPTS.append({**_CONCEPTS[0], "scene": "a clock on a bright red wall", "words": "layouts stay distinct"})
 
 
 class _FixedScene:
@@ -587,6 +587,12 @@ def _staged_run(ctx_factory, tmp_path, monkeypatch, concepts, faces=None, text=N
     monkeypatch.setattr(thumbnail_stage, "detect_faces", faces or (lambda image: []))
     try:
         ctx = _stage_ctx(ctx_factory, tmp_path, face=True, **{"matte.engine": "matte/fake-staged", **values})
+        said = "Fallback stays honest. Frames stay real. Layouts stay distinct.".split()  # the words of `_CONCEPTS`
+        spoken = [
+            *read_artifact(ctx.w("words.json"), "words"),
+            *({"w": w, "t0": 5 + i / 3, "t1": 5.2 + i / 3} for i, w in enumerate(said)),
+        ]
+        write_artifact(ctx.w("words.json"), "words", spoken)
         if text is not None:
             write_artifact(ctx.take / "edits.json", "edits", {"thumbnail": {"text": text}})
         assert run_stage(ctx, load_stages()["thumbnails"])
@@ -761,15 +767,15 @@ def test_only_cleared_headline_sources(ctx_factory, tmp_path, monkeypatch, style
     monkeypatch.setattr(thumbnails, "write_concepts", concepts)
     monkeypatch.setattr(thumbnails, "write_creative", propose)
     thumbnails.thumbnails(ctx)
-    assert seen == ["distinct real frames and honest fallback layouts."] * (2 if style == "face" else 1)
+    assert seen == [""] * (2 if style == "face" else 1)
     assert "private phrase" not in read_artifact(ctx.o("thumbnails.json"), "thumbnails")[0]["text"].lower()
 
 
 @ffmpeg_only
 def test_staged_headline_is_rechecked_after_selection(ctx_factory, tmp_path, monkeypatch):
-    cards, _, _, _ = _staged_run(ctx_factory, tmp_path, monkeypatch, _CONCEPTS, **{"scan.words": ["^honest fallback$"]})
+    cards, _, _, _ = _staged_run(ctx_factory, tmp_path, monkeypatch, _CONCEPTS, **{"scan.words": ["^fallback stays honest$"]})
     assert any(card["layout"] == "scene" and not card["text"] for card in cards)
-    assert all(card["text"].lower() != "honest fallback" for card in cards)
+    assert all(card["text"].lower() != "fallback stays honest" for card in cards)
 
 
 @ffmpeg_only
@@ -787,6 +793,24 @@ def test_edited_headline(ctx_factory, tmp_path, style):
     assert cache_key(ctx, stage) != before
     thumbnails.thumbnails(ctx)
     assert read_artifact(ctx.o("thumbnails.json"), "thumbnails")[0]["text"] == "BRIGHT SKIES"
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("face", [True, False])
+@pytest.mark.parametrize("count", [1, 3])
+def test_a_fixed_headline_needs_no_title_and_no_words_on_screen(ctx_factory, tmp_path, count, face):
+    """#1209: the face style looked for a stand-in line in an empty list and stopped, with the headline given."""
+    from rushes.stages import thumbnails
+
+    ctx = _stage_ctx(ctx_factory, tmp_path, face=face, **{"thumbnails.count": count, "thumbnails.style": "face"})
+    ctx.o("meta.json").unlink(missing_ok=True)
+    write_artifact(ctx.take / "edits.json", "edits", {"thumbnail": {"text": "BRIGHT SKIES"}})
+    assert thumbnails._title(ctx) == ""  # noqa: SLF001
+    thumbnails.thumbnails(ctx)
+    cards = read_artifact(ctx.o("thumbnails.json"), "thumbnails")
+    # with the same words on each, one that would look like another is left out
+    assert 1 <= len(cards) <= count and {card["text"] for card in cards} == {"BRIGHT SKIES"}
+    assert all(Path(card["file"]).stat().st_size for card in cards)
 
 
 @ffmpeg_only
