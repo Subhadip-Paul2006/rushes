@@ -61,6 +61,9 @@ an `.srt` or `.vtt` file when just one recording has a sound track. You can incl
 **Nobody speaks in it** goes on without words. **Change** beside your words on the
 storyboard leads back to the page.
 
+The storyboard player and the small pictures beneath it use the same HDR conversion as the finished video.
+Once the picture step has run, both show the recording with the same overall exposure and colour as **Live**.
+
 **Try the example**, in the menu of the project list, adds the bundled CC0 sample take. The studio is light or dark like your
 system; pick one yourself under **Settings**, **Appearance**.
 
@@ -89,6 +92,15 @@ A new project starts **guided**, at the level you chose last, or at the one [you
 **Hands-off** runs straight through. **Guided** waits for your approval of the storyboard, and after that stops only when
 the profile sets `review.signoff`. **Hands-on** stops after the cut, then waits for look and package approval before rendering.
 When you continue a run that stopped for [sign-off](sign-off.md), only **Hands-off** skips the remaining approvals.
+
+## Finish in another editor
+
+In **Outputs**, select **Master** and open **Export…** (Ctrl+E or Command+E). Under **Finish in another editor**,
+choose **Premiere Pro**, **DaVinci Resolve**, **Final Cut Pro** or **Kdenlive**. You can tap a choice or move with
+the arrow keys and press Enter. Escape closes the menu.
+
+The progress notice follows the files as Rushes packs them. Choose **Download ZIP** or **Show in folder** when
+it finishes. [Unzip and open the timeline](nle-export.md#per-editor) with its media folder beside it.
 
 ## Name and delete projects
 
