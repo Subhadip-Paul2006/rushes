@@ -111,7 +111,7 @@ Other distributions: install `ffmpeg` (with libass), Python 3.11+ and `pipx` wit
 at step 3.
 
 If a command is still missing, run `command -v ffmpeg` to find FFmpeg or `pipx list` to check whether Rushes is installed.
-These additional troubleshooting checks were not verified on a clean Debian/Ubuntu installation for this contribution.
+Not yet tested on a clean Debian or Ubuntu install.
 
 ## Windows
 
@@ -154,6 +154,8 @@ tools: ffmpeg, ffprobe, whisper-cli (missing), auto-editor (missing), deep-filte
 Check that FFmpeg and ffprobe are available and the `ass` filter is present. The optional tools may be missing on a plain install;
 see [Lines you can ignore](#lines-you-can-ignore). GPU and encoder results vary by computer. Current versions and output can differ.
 
+Or use WSL2: install Ubuntu in WSL2 and follow [Linux](#linux) inside it.
+
 ### If PowerShell cannot find a command
 
 - **`ffmpeg` or `ffprobe`:** Close all terminal windows and start PowerShell again. Run
@@ -161,8 +163,6 @@ see [Lines you can ignore](#lines-you-can-ignore). GPU and encoder results vary 
   If it is installed, run `Get-Command ffmpeg, ffprobe` to see whether both commands are on PATH.
 - **`pipx` or `rushes`:** Run `py -m pipx ensurepath`, close the terminal and open a new PowerShell.
   Run `py -m pipx list`. If Rushes is absent, run `py -m pipx install --backend pip rushes`. Retry `rushes --version`.
-
-Or use WSL2: install Ubuntu in WSL2 and follow [Linux](#linux) inside it.
 
 ## macOS
 
