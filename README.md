@@ -69,7 +69,8 @@ about Venus and Jupiter. If the download fails, Rushes opens the built-in record
 
 ## Install
 
-[Linux, Windows and macOS, step by step](docs/how-to/install.md), with the container and the optional parts.
+[Linux, Windows and macOS, step by step](docs/how-to/install.md), with the container, optional parts,
+`rushes doctor` checks and [troubleshooting](docs/how-to/install.md#troubleshooting).
 
 A **desktop app** for Windows and Linux comes with Rushes 0.4 ([how to get it](docs/desktop.md)). The Mac app
 follows shortly; on a Mac the install above works now.
