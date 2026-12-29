@@ -2,6 +2,7 @@
 raw transcript. Property: for random takes, EDLs and trims, every caption word is a kept word, in take order, each
 kept word is shown once, and every cue's source range (w0..w1) holds exactly its words and no removed word."""
 
+import pysubs2
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -16,6 +17,7 @@ from rushes.stages.captions import (
     cue_records,
     cue_times,
     output_words,
+    remove_filler_commas,
     resolved_transcript_language,
     source_indices,
 )
@@ -188,20 +190,18 @@ def test_clean_verbatim_keeps_cue_timing_when_nothing_is_dropped():
     assert cue_times(cleaned) == cue_times(chunks)
 
 
-def test_caption_stage_uses_clean_text_for_ass_srt_vtt_and_shared_transcript(tmp_path):
-    import json
-
-    from rushes.artifacts import read_artifact, write_artifact
+@pytest.fixture
+def caption_take(tmp_path):
+    from rushes.artifacts import write_artifact
     from rushes.pipeline import Ctx
     from rushes.profiles import load
-    from rushes.stages.captions import captions
 
     take, out = tmp_path / "take", tmp_path / "out"
     take.mkdir()
     profile = load(
         "base",
         hardware="cpu",
-        overrides=["captions.place=off", "render.width=640", "render.height=360"],
+        overrides=["captions.place=off", "render.width=640", "render.height=360", "captions.clean_repeats=true"],
     )
     ctx = Ctx(take=take, outdir=out, profile=profile)
     words = [
@@ -257,13 +257,131 @@ def test_caption_stage_uses_clean_text_for_ass_srt_vtt_and_shared_transcript(tmp
             ],
         },
     )
+    return ctx
+
+
+def test_highlight_follows_voice_after_pause_only(caption_take):
+    import numpy as np
+    import soundfile as sf
+
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.captions import captions
+
+    ctx = caption_take
+    words = [
+        {"i": 0, "w": "Wait.", "t0": 0.0, "t1": 0.4},
+        {"i": 1, "w": "Go", "t0": 1.2, "t1": 1.5},
+        {"i": 2, "w": "now.", "t0": 1.5, "t1": 1.9},
+    ]
+    write_artifact(ctx.w("words.json"), "words", words)
+    originals = [ctx.w(name) for name in ("words.json", "edl.json")]
+    before = [p.read_bytes() for p in originals]
+    voice = np.zeros(32000)
+    voice[:6400] = voice[16000:30400] = 0.1
+    sf.write(ctx.w("voice.wav"), voice, 16000)
+
+    captions(ctx)
+
+    events = [e for e in pysubs2.load(str(ctx.w("captions.ass"))) if e.layer == 1]
+    assert [e.start for e in events] == pytest.approx([0, 1000, 1500], abs=10)
+    assert [p.read_bytes() for p in originals] == before
+    assert read_artifact(ctx.w("words_out.json"), "words_out")[1][0] == 1.2
+
+
+@pytest.mark.parametrize("mode", ["running", "emphasis"])
+def test_subtitle_tracks_follow_the_intro(caption_take, mode):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.captions import captions
+
+    ctx = caption_take
+    ctx.profile.values["captions.mode"] = mode
+    words = read_artifact(ctx.w("words.json"), "words")
+    for word, text in zip(words, "We saved 42 percent.".split()):
+        word["w"] = text
+    write_artifact(ctx.w("words.json"), "words", words)
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    for intro in (0, 2):
+        write_artifact(ctx.w("edl.json"), "edl", edl | {"master_offset_s": intro})
+        captions(ctx)
+        tracks = [pysubs2.load(str(ctx.o(f"captions.{ext}"))) for ext in ("srt", "vtt")]
+        if not intro:
+            times = [(e.start, e.end) for e in tracks[0]]
+            assert times
+            burned = ctx.w("captions.ass").read_bytes()
+        assert ctx.w("captions.ass").read_bytes() == burned
+        for track in tracks:
+            assert [(e.start, e.end) for e in track] == [(a + intro * 1000, b + intro * 1000) for a, b in times]
+
+
+def test_caption_stage_uses_clean_text_for_ass_srt_vtt_and_shared_transcript(caption_take):
+    import json
+
+    from rushes.artifacts import read_artifact
+    from rushes.stages.captions import captions
+
+    ctx = caption_take
     captions(ctx)
     expected = "And then look."
-    assert expected in ctx.w("captions.ass").read_text()
-    assert expected in ctx.o("captions.srt").read_text() and expected in ctx.o("captions.vtt").read_text()
+    assert {e.plaintext for e in pysubs2.load(str(ctx.w("captions.ass"))) if e.layer == 1} == {expected}
+    assert expected in ctx.o("captions.srt").read_text(encoding="utf-8") and expected in ctx.o("captions.vtt").read_text(
+        encoding="utf-8"
+    )
     assert [w[2] for w in read_artifact(ctx.w("words_out.json"), "words_out")] == ["And", "then", "look."]
-    [cue] = json.loads(ctx.w("captions.json").read_text())["cues"]
+    [cue] = json.loads(ctx.w("captions.json").read_text(encoding="utf-8"))["cues"]
     assert cue["text"] == expected and cue["t0"] == 0.3 and cue["word_t0"] == 0.3
+
+
+@pytest.mark.parametrize("opens_at", [None, 33], ids=["never", "one_size"])
+def test_a_character_without_a_usable_font_never_ends_the_captions(caption_take, monkeypatch, opens_at):
+    """The step ended with "invalid pixel size" on a Mac for an emoji, whose font there opens at a few sizes only."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from PIL import ImageFont
+
+    from rushes import coretext, fonts
+    from rushes.artifacts import write_artifact
+    from rushes.stages.captions import captions
+
+    real, broken, asked = ImageFont.truetype, Path("broken.ttf"), []
+
+    def truetype(font, size=10, *a, **k):
+        if Path(str(font)) != broken:
+            return real(font, size, *a, **k)
+        asked.append(size)
+        if size != opens_at:
+            raise OSError("invalid pixel size")
+        return SimpleNamespace(getmask=lambda c: b"none" if c == "\U0010ffff" else c.encode())
+
+    ctx = caption_take
+    words = [
+        {"i": 0, "w": "Well", "t0": 0.0, "t1": 0.4},
+        {"i": 1, "w": "done", "t0": 0.4, "t1": 0.8},
+        {"i": 2, "w": "🙂.", "t0": 0.8, "t1": 1.2},
+    ]
+    write_artifact(ctx.w("words.json"), "words", words)
+    caches = (fonts.covering_font, fonts.supports, fonts._probe)
+    with monkeypatch.context() as m:
+        m.setattr(ImageFont, "truetype", truetype)
+        m.setattr(fonts, "_candidates", lambda *_a: (broken,))
+        m.setattr(coretext, "width", lambda *_a: None)
+        for cache in caches:
+            cache.cache_clear()
+        captions(ctx)
+    for cache in caches:
+        cache.cache_clear()
+    assert asked
+    assert any("🙂" in e.plaintext for e in pysubs2.load(str(ctx.w("captions.ass"))))
+
+
+def test_a_caption_file_that_is_no_longer_wanted_goes_away(caption_take):
+    """`rushes publish` uploads the one that is there."""
+    from rushes.stages.captions import captions
+
+    captions(caption_take)
+    caption_take.profile.values |= {"captions.srt": False, "captions.vtt": False}
+    captions(caption_take)
+    assert not caption_take.o("captions.srt").exists() and not caption_take.o("captions.vtt").exists()
 
 
 @settings(max_examples=100, deadline=None)
@@ -329,6 +447,7 @@ def test_captions_show_only_the_edited_words_in_order(e):
     words, pieces, trimmed, fps, (max_chars, lines) = e
     ow = output_words(words, pieces, trimmed)
     src = source_indices(words, pieces, trimmed)
+    remove_filler_commas(ow, src, words, trimmed, [])
     kept = _kept_indices(words, pieces, trimmed)
     assert src == kept and len(ow) == len(kept)
     ps = from_dicts(pieces, fps)
@@ -406,3 +525,195 @@ def test_saved_override_with_the_legacy_shifted_anchor_still_applies():
     )
     preferred_recs = cue_records(preferred, corrected, 12, 1, spans=preferred_spans)
     assert preferred_recs[1]["text"].replace("\n", " ") == "Correct anchor"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("climate, uh, with our fossil fuel emissions", "Climate with our fossil fuel emissions."),
+        ("temperature, uh, over time", "Temperature over time."),
+        ("other temperature changes, uh, that the planet has seen", "Other temperature changes that the planet has seen."),
+        ("The last ice ages, uh, were only about", "The last ice ages were only about."),
+        ("people are being, uh, impacted very directly", "People are being impacted very directly."),
+        ("emissions, uh, for centuries now", "Emissions for centuries now."),
+        ("We saw, um, the change", "We saw the change."),
+        ("my parents, uh, the teachers", "My parents, the teachers."),
+        ("We saw, er, erm, the change", "We saw the change."),
+        (
+            "in heat waves, uh, in intense rainfall, uh, in sea level rise",
+            "In heat waves, in intense rainfall, in sea level rise.",
+        ),
+        ("It changed, uh, but we stayed", "It changed, but we stayed."),
+        ("It changed, uh, because we left", "It changed, because we left."),
+        ("Well, uh, the planet", "Well, the planet."),
+        ("Please, Alex, uh, have a seat", "Please, Alex, have a seat."),
+        ("Ages? uh, were they", "Ages? Were they."),
+        ("Ages. uh, were they", "Ages. Were they."),
+        ("The ages, uh, perhaps", "The ages, perhaps."),
+        ("When it rains, uh, the road floods", "When it rains, the road floods."),
+        ("And when it rains, uh, the road floods", "And when it rains, the road floods."),
+        ("In 2020, uh, the planet warmed", "In 2020, the planet warmed."),
+        ("At the end, uh, that was it", "At the end, that was it."),
+        ("Tell me, uh, do you see it", "Tell me, do you see it."),
+    ],
+)
+def test_only_phrase_internal_filler_commas_go(source, expected):
+    words = [{"w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(source.split())]
+    pieces = [vars(p) for p in frame_pieces([(0, 10)], 30)]
+    skipped = {i for i, w in enumerate(words) if bare(w["w"]) in {"uh", "um", "er", "erm"}}
+    ow = output_words(words, pieces, skipped)
+    remove_filler_commas(ow, source_indices(words, pieces, skipped), words, skipped, [])
+    assert " ".join(w[2] for w in ow) == expected
+    assert " ".join(w["w"] for w in words) == source
+
+
+@pytest.mark.parametrize(
+    ("language", "reason", "skip", "expected"),
+    [
+        ("en", "filler", [1, 2], "Ages were short."),
+        ("en", "false_start", [1, 2], "Ages, were short."),
+        ("de", "filler", [1, 2], "Ages, were short."),
+        ("en", "filler", [], "Ages, you know, were short."),
+    ],
+)
+def test_filler_trim_in_caption_tracks_and_shorts(caption_take, language, reason, skip, expected):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.captions import captions
+    from rushes.stages.shorts import _caption_words
+
+    ctx = caption_take
+    ctx.profile.values.update({"transcribe.language": language, "captions.clean_repeats": False})
+    words = [{"i": i, "w": w, "t0": i * 0.15, "t1": i * 0.15 + 0.14} for i, w in enumerate("ages, you know, were short.".split())]
+    write_artifact(ctx.w("words.json"), "words", words)
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    edl["trimmed_words"] = skip
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    trims = read_artifact(ctx.w("trims.json"), "trims")
+    trims["items"][0].update(reason=reason, w0=1, w1=2, words=["you", "know,"], action="cut" if skip else "keep")
+    write_artifact(ctx.w("trims.json"), "trims", trims)
+    captions(ctx)
+    assert {e.plaintext for e in pysubs2.load(str(ctx.w("captions.ass"))) if e.layer == 1} == {expected}
+    assert expected in ctx.o("captions.srt").read_text(encoding="utf-8")
+    assert expected in ctx.o("captions.vtt").read_text(encoding="utf-8")
+    assert " ".join(w[2] for w in _caption_words(ctx, 0, 2)) == expected
+    edit = "ages, were SHORT"
+    write_artifact(ctx.take / "edits.json", "edits", {"captions": [{"t": 0.0, "text": edit}]})
+    captions(ctx)
+    assert edit in ctx.o("captions.srt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("ending", ["...", "…", "...”"])
+@pytest.mark.parametrize("next_word", ["juicing", "Juicing"])
+def test_ellipsis_preserves_recogniser_case(ending, next_word):
+    from rushes.stages.captions import cue_sentence_breaks
+
+    text = f"We have been{ending} {next_word} the climate."
+    words = [{"w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(text.split())]
+    ow = output_words(words, [vars(p) for p in frame_pieces([(0, 3)], 30)])
+    assert " ".join(w[2] for w in ow) == text
+    assert not cue_sentence_breaks([ow])
+    assert chunk_words(ow, 42, 1) == [ow]
+
+
+@given(
+    st.lists(
+        st.sampled_from(["ages,", "being,", "the", "climate,", "been...", "over", "were", "impacted", "that", "uh,"]), min_size=2
+    ),
+)
+def test_filler_punctuation_preserves_words_and_times(tokens):
+    words = [{"w": w, "t0": i, "t1": i + 0.5} for i, w in enumerate(tokens)]
+    skipped = {i for i, token in enumerate(tokens) if token == "uh,"}
+    pieces = [vars(p) for p in frame_pieces([(0, len(tokens))], 30)]
+    ow = output_words(words, pieces, skipped)
+    remove_filler_commas(ow, source_indices(words, pieces, skipped), words, skipped, [])
+    assert [(a, b, bare(w)) for a, b, w in ow] == [(i, i + 0.5, bare(w)) for i, w in enumerate(tokens) if i not in skipped]
+
+
+def test_veto_survives_the_second_caption_cleanup(caption_take):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.captions import captions
+
+    ctx = caption_take
+    trims = read_artifact(ctx.w("trims.json"), "trims")
+    trims["items"][0]["why"] = "veto"
+    write_artifact(ctx.w("trims.json"), "trims", trims)
+    captions(ctx)
+    assert "And And then look." in ctx.o("captions.srt").read_text(encoding="utf-8")
+
+
+def test_restart_uses_first_attempt_even_after_a_short_cue():
+    from rushes.stages.captions import caption_stream
+
+    words = [
+        dict(i=i, w=text, t0=i * 0.25, t1=i * 0.25 + 0.2) for i, text in enumerate("It ended. In the, in the morning.".split())
+    ]
+    pieces = [vars(p) for p in frame_pieces([(0, 3)], 30)]
+    ow, idx, starts = caption_stream(words, {"pieces": pieces, "caption_dropped_words": [2, 3]}, [])
+    assert starts == {0.5} and idx == [0, 1, 4, 5, 6]
+    assert ow[2] == [0.5, 1.2, "In"]
+    rules = Reading(restart_frames=frozenset({15}))
+    first, second = cue_times(chunk_words(ow, rules=rules), rules, pictures=[0.6])
+    assert second[0] == 0.5 and second[1] >= 1.45
+    assert first[1] - first[0] >= 0.25 and first[1] < second[0]
+
+
+def test_sidecar_joins_reach_all_caption_tracks_and_description(caption_take):
+    import json
+
+    from rushes.stages.captions import captions
+    from rushes.stages.package import package
+    from rushes.stages.transcribe import transcribe
+
+    ctx = caption_take
+    ctx.profile.values.update({"package.llm": False, "transcribe.language": "fr"})
+    raw = [dict(w=w, t0=i * 0.25, t1=i * 0.25 + 0.2) for i, w in enumerate("L’ été dure 2 ,000 jours.".split())]
+    (ctx.take / "transcript.json").write_text(json.dumps(raw), encoding="utf-8")
+    transcribe(ctx)
+    captions(ctx)
+    package(ctx)
+    assert {e.plaintext for e in pysubs2.load(str(ctx.w("captions.ass"))) if e.layer == 1} == {"L’été dure 2,000 jours."}
+    for path in [
+        ctx.w("transcript.txt"),
+        ctx.o("captions.srt"),
+        ctx.o("captions.vtt"),
+        ctx.o("description.txt"),
+    ]:
+        assert "L’été dure 2,000 jours." in path.read_text(encoding="utf-8")
+
+
+def test_names_capitals_and_pauses_are_settled_in_every_caption_track(caption_take):
+    """#693, end to end through the stage: the title's name corrects "ice sat", and qa's sentence check still agrees."""
+    from types import SimpleNamespace
+
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.captions import captions
+    from rushes.stages.qa import caption_sentences_gate
+
+    ctx = caption_take
+    ctx.profile.values.update({"package.title": "What ICESat saw", "transcribe.language": "en"})
+    said = "we use the, ice sat data on All the ice."
+    words = [{"i": i, "w": w, "t0": i * 0.2, "t1": i * 0.2 + 0.15} for i, w in enumerate(said.split())]
+    write_artifact(ctx.w("words.json"), "words", words)
+    write_artifact(ctx.w("sentences.json"), "sentences", [{"id": 0, "w0": 0, "w1": 9, "t0": 0.0, "t1": 1.95, "text": said}])
+    captions(ctx)
+    expected = "We use the ICESat data on all the ice."
+
+    assert " ".join(e.plaintext for e in pysubs2.load(str(ctx.o("captions.srt")))) == expected
+    ow = read_artifact(ctx.w("words_out.json"), "words_out")
+    assert " ".join(w[2] for w in ow) == expected
+    cues = read_artifact(ctx.w("captions.json"), "captions")["cues"]
+    assert (cues[0]["w0"], cues[-1]["w1"]) == (0, 9)
+    r = SimpleNamespace(
+        art=lambda p, kind, d=None: read_artifact(ctx.outdir / p, kind) if (ctx.outdir / p).exists() else d,
+        edl=read_artifact(ctx.w("edl.json"), "edl"),
+        **{"ctx": ctx, "fps": 30.0, "words_out": ow, "gates": {}, "info": {}},
+    )
+    caption_sentences_gate(r)
+    assert r.gates["caption_sentences"] is True and r.info["caption_sentences"]["cues"] == len(cues)
+
+
+def test_a_word_left_out_of_a_caption_leaves_the_times_of_the_others():
+    words = [{"i": k, "w": w, "t0": k * 0.5, "t1": k * 0.5 + 0.3} for k, w in enumerate(["the", "weather", "is,", "is", "calm."])]
+    chunk = [[w["t0"], w["t1"], w["w"]] for w in words]
+    (got,), _ = apply_overrides([chunk], [0, 1, 2, 3, 4], words, [{"t": 0.0, "text": "The weather is calm."}])
+    assert got == [[0.0, 0.3, "The"], [0.5, 0.8, "weather"], [1.0, 1.3, "is"], [2.0, 2.3, "calm."]]

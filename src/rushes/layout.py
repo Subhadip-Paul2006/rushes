@@ -56,17 +56,19 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from functools import lru_cache
 from heapq import heappop, heappush
 
 import numpy as np
 
+from . import voice_lead as VL
 from .broll import Kept, kept_words, norm
 from .decision_id import decision_key, ms
 from .timeline import Piece
 
 MODES = ("auto", "screen", "face")
-TRANSITIONS = ("morph", "crossfade")
 VETO_TOL = 0.0015
 MAX_ZOOM = 2.0  # the chest-up crop never zooms further into the camera than this
 FACE_Y = 0.42  # the face centre sits this far down the full-frame face crop (when the camera is taller than needed)
@@ -184,6 +186,7 @@ class Result:
     considered: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     warnings: list[dict] = field(default_factory=list)  # qa notices: {what, ids}
+    switches: list[dict] = field(default_factory=list)  # the changes the voice leads or trails (rushes.voice_lead)
 
 
 def config(raw: dict | None) -> dict:
@@ -223,9 +226,27 @@ def units_of(words: list[dict], sentences: list[dict], pieces: list[Piece]) -> l
     return out
 
 
-def frame_units(units: list[Unit], pieces: list[Piece], runtime: float, fps: float) -> None:
+VOICE_FIRST = "the voice comes first where the picture changes between the speaker and the screen"
+
+
+def switch_row(b: Unit) -> dict:
+    """The id and the reason of the lead at the change to unit ``b`` that ``cut.split_edits`` asks for."""
+    return VL.overlay_row(["layout", ms(b.src0)], VOICE_FIRST)
+
+
+def frame_units(
+    units: list[Unit],
+    pieces: list[Piece],
+    runtime: float,
+    fps: float,
+    voice_lead: int = 0,
+    straight: Collection[str] = (),
+    late: Callable[[float], float] = VL.written,
+) -> None:
     """Give units back-to-back frames ``[f0, f1)`` over the whole runtime: each boundary is a cut join between the
-    two sentences (the one nearest the middle of the pause) or else the middle of the pause."""
+    two sentences (the one nearest the middle of the pause) or else the middle of the pause. With ``voice_lead``
+    (``cut.voice_lead_frames``) it is that many frames into the next sentence, or before the end of the last one.
+    ``late``: how long after its first word is written a sentence is heard (``voice_lead.late_voice``)."""
     total = round(runtime * fps)
     joins = sorted(p.out0 for p in pieces[1:])
     bounds = [0]
@@ -234,15 +255,22 @@ def frame_units(units: list[Unit], pieces: list[Piece], runtime: float, fps: flo
         mid = (lo + hi) / 2
         inside = [j for j in joins if lo - 1e-6 <= j <= hi + 1e-6]
         t = min(inside, key=lambda j: (abs(j - mid), j)) if inside else mid
-        bounds.append(min(total, max(bounds[-1], round(t * fps))))
+        at = None if straight and switch_row(b)["id"] in straight else VL.switch(a.out1, b.out0 + late(b.src0), voice_lead, fps)
+        bounds.append(min(total, max(bounds[-1], round(t * fps) if at is None else at)))
     bounds.append(total)
     for k, u in enumerate(units):
         u.f0, u.f1 = bounds[k], bounds[k + 1]
 
 
+@lru_cache(maxsize=4096)
+def _tokens(phrase: str) -> list[str]:
+    """The words of a cue as they are compared. The cues of a style are looked for in every sentence."""
+    return [t for t in (norm(x) for x in phrase.split()) if t]
+
+
 def _find(toks: list[str], phrase: str) -> int | None:
     """Index of the first token where ``phrase`` (normalised words) occurs as consecutive whole tokens."""
-    pt = [t for t in (norm(x) for x in phrase.split()) if t]
+    pt = _tokens(phrase)
     if not pt:
         return None
     for k in range(len(toks) - len(pt) + 1):
@@ -370,9 +398,17 @@ def solve(
     blocked: list[tuple[float, float, str]] | None = None,
     vetoes: list[dict] | None = None,
     pins: list[dict] | None = None,
+    voice_lead: int = 0,
+    fade_out_f: int = 0,
+    split: bool = False,
+    straight: Collection[str] = (),
+    late: Callable[[float], float] = VL.written,
 ) -> Result:
     """Plan the presenter's appearances (see the module rules). ``blocked``: output intervals ``(out0, out1, why)``
-    where the face may not show (a B-roll span, no camera or no face in it): a unit touching one is forbidden."""
+    where the face may not show (a B-roll span, no camera or no face in it): a unit touching one is forbidden.
+    ``voice_lead``: ``cut.voice_lead_frames``; with it a beat's crossfade out (``fade_out_f`` frames) starts on the
+    switch instead of ending there, so the picture does not change before the voice. ``split``: that lead comes from
+    ``cut.split_edits``, so every switch says why and has an id; ``straight``: the ids taken back."""
     c = config(cfg)
     res = Result(mode=c["mode"])
     total = round(float(runtime) * fps)
@@ -385,7 +421,7 @@ def solve(
                 {"what": "no face beat: no kept sentence (beats are whole sentences; is there a transcript?)", "ids": []}
             )
         return res
-    frame_units(units, pieces, runtime, fps)
+    frame_units(units, pieces, runtime, fps, voice_lead, straight, late)
     cue_units(units, c, float(runtime), chapters, fps, salience, activity)
     for u in units:
         a, b = u.f0 / fps, u.f1 / fps
@@ -434,7 +470,7 @@ def solve(
         segs = _runs(units, lambda u: u.forbidden is None)
     else:
         segs = auto_plan or _search(units, fps, c, total) or [(0, len(units), "screen")]
-    _emit(res, units, segs, fps, c, total, vetoes)
+    _emit(res, units, segs, fps, c, total, vetoes, voice_lead, fade_out_f, split, straight, late)
     if c["mode"] == "auto" and c["share"] > 0 and not res.appearances:
         res.warnings.append({"what": _why_none(units, c), "ids": []})
     return res
@@ -593,12 +629,6 @@ def _coarse_plans(
         return segs, face
 
     return [plan(int(k))[0] for k in order[:limit]]
-
-
-def _coarse_plan(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
-    """The first bucketed hint (compatibility wrapper for focused tests)."""
-    plans = _coarse_plans(units, fps, c, total, 1)
-    return plans[0] if plans else None
 
 
 def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
@@ -1331,16 +1361,32 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
     )
 
 
-def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total: int, vetoes: list[dict] | None) -> None:
+def _emit(
+    res: Result,
+    units: list[Unit],
+    segs: list,
+    fps: float,
+    c: dict,
+    total: int,
+    vetoes: list[dict] | None,
+    voice_lead: int = 0,
+    fade_out_f: int = 0,
+    split: bool = False,
+    straight: Collection[str] = (),
+    late: Callable[[float], float] = VL.written,
+) -> None:
     vs = [float(v["t"]) for v in vetoes or [] if v.get("hide", True) and v.get("t") is not None]
     timeline: list[dict] = []
     prev_screen_frames = 0
     for i, j, lay in segs:
-        f0 = 0 if i == 0 else units[i].f0
+        f0 = 0 if i == 0 else timeline[-1]["f1"]  # = units[i].f0, or later by the crossfade out of a beat
         f1 = total if j == len(units) else units[j - 1].f1
         seg_units = units[i:j]
         if lay == "face":
             src = round(seg_units[0].src0, 6)
+            vetoed = any(abs(t - src) < VETO_TOL for t in vs)
+            if voice_lead and not vetoed and j < len(units):
+                f1 = min(total, f1 + min(fade_out_f, (f1 - f0) // 2))  # half: the fade is at most a third of the beat
             app = {
                 "key": ["face", ms(src)],
                 "f0": f0,
@@ -1354,13 +1400,19 @@ def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total
             }
             app["id"] = decision_key("layout", app["key"])
             app["reason"], app["cues"] = _reason(seg_units, prev_screen_frames, c, fps)
-            if any(abs(t - src) < VETO_TOL for t in vs):
+            if vetoed:
                 res.dropped.append(app | {"dropped": f"vetoed in review ({app['id']})"})
                 lay = "screen"
             else:
                 res.appearances.append(app)
         if lay == "screen":
             prev_screen_frames = f1 - f0
+        if voice_lead and timeline and timeline[-1]["layout"] != lay:
+            a, b = units[i - 1], units[i]
+            told = switch_row(b) if split else {}
+            onset = b.out0 + late(b.src0)
+            if b.f0 == VL.switch(a.out1, onset, voice_lead, fps) and told.get("id") not in straight:
+                res.switches.append(VL.record(b.f0, voice_lead, onset, a.out1) | told)
         if timeline and timeline[-1]["layout"] == lay:
             timeline[-1]["f1"] = f1
         else:
@@ -1432,16 +1484,6 @@ def _record(a: dict, chosen: bool) -> dict:
         "confidence": 1.0,
         "decision_id": a["id"] if chosen else None,
     }
-
-
-def layout_at(timeline: list[dict], f: int) -> str:
-    """The layout of output frame ``f`` (``screen`` outside the timeline)."""
-    return next((s["layout"] for s in timeline if int(s["f0"]) <= f < int(s["f1"])), "screen")
-
-
-def face_ranges(doc: dict | None) -> list[tuple[int, int]]:
-    """Output frame ranges ``[f0, f1)`` of the face layout in a layout.json document (empty without one)."""
-    return [(int(s["f0"]), int(s["f1"])) for s in (doc or {}).get("timeline") or [] if s.get("layout") == "face"]
 
 
 def fill_crop(

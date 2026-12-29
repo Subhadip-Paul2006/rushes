@@ -2,15 +2,19 @@
 """rushes serve, GUI3 (#20): feedback show / save / apply, the outputs listing and out/ files, the kept live frames
 (frame history), the capabilities the studio reads, and the guard on every new route."""
 
+import io
 import json
 import os
+import time
+import zipfile
 
 import pytest
 
 pytest.importorskip("starlette")
 pytest.importorskip("httpx")
 
-from rushes.artifacts import read_artifact  # noqa: E402
+from rushes.artifacts import read_artifact, write_artifact  # noqa: E402
+from rushes.profiles import load  # noqa: E402
 from rushes.setkeys import is_safe_set_key  # noqa: E402
 
 from .test_feedback import _fixed_edit  # noqa: E402
@@ -38,7 +42,7 @@ def test_feedback_show_save_apply(reviewed):
     c = make_client(root)
     r = c.get("/api/takes/take1/feedback", headers=AUTH)
     assert r.status_code == 200 and r.json()["command"] == "feedback show"
-    assert r.json()["data"] == {"schema": "rushes.feedback/1", "decisions": [], "notes": []}
+    assert r.json()["data"] == {"schema": "rushes.feedback/1", "decisions": [], "notes": [], "rev": "none"}
     cap = p["captions"][0]
     doc = {
         "schema": "rushes.feedback/1",
@@ -50,14 +54,18 @@ def test_feedback_show_save_apply(reviewed):
     assert r.status_code == 200, r.text
     assert r.json()["command"] == "feedback save" and r.json()["data"]["path"] == str((root / "take1" / "feedback.json"))
     assert read_artifact(root / "take1" / "feedback.json", "feedback") == doc
-    assert c.get("/api/takes/take1/feedback", headers=AUTH).json()["data"] == doc
+    shown = c.get("/api/takes/take1/feedback", headers=AUTH).json()["data"]
+    assert shown.pop("rev") not in ("", "none") and shown == doc
     r = c.post("/api/takes/take1/feedback/apply?profile=talking-head", json={}, headers=AUTH)
     assert r.status_code == 200, r.text
     d = r.json()["data"]
     assert r.json()["command"] == "feedback apply" and d["edits_changed"]
-    assert d["profile_changes"] == {"captions.position": 0.8}
+    # the plain-words note "tighter" is applied too: cut.max_pause x0.8 of the profile's value
+    tight = round(load("talking-head").get("cut.max_pause") * 0.8, 4)
+    assert d["profile_changes"] == {"captions.position": 0.8, "cut.max_pause": tight}
+    assert [(n["intent"], n["status"]) for n in d["notes"]] == [("tighter", "applied")]
     ed = read_artifact(root / "take1" / "edits.json", "edits")
-    assert ed["profile"] == {"captions.position": 0.8}
+    assert ed["profile"] == {"captions.position": 0.8, "cut.max_pause": tight}
     assert ed["captions"] == [{"t": cap["src"], "text": "Hello there"}]
 
 
@@ -135,6 +143,74 @@ def test_feedback_routes_need_the_token_and_json(reviewed):
 
 
 # ------------------------------------------------------------------------------------------------ outputs
+
+
+EXPORT = "/api/takes/take1/export"
+
+
+def _export(c, fmt):
+    start = c.post(EXPORT, json={"format": fmt, "profile": "talking-head"}, headers=AUTH)
+    assert start.status_code == 202, start.text
+    url = f"{EXPORT}/{start.json()['data']['id']}"
+    assert c.get(url).status_code == 401
+    assert c.get(url + "?profile=other", headers=AUTH).status_code == 404
+    for _ in range(200):
+        result = c.get(url, headers=AUTH)
+        if result.status_code != 200 or result.json()["data"]["state"] == "done":
+            return result
+        assert result.json()["data"]["state"] == "running"
+        time.sleep(0.02)
+    pytest.fail("the export never finished")
+
+
+@pytest.mark.parametrize("fmt, timeline", [("premiere", "xml"), ("resolve", "otio"), ("fcp", "fcpxml"), ("kdenlive", "otio")])
+def test_export_download(root, fmt, timeline, monkeypatch):
+    run = root / RUN
+    _write_run(run, _fixed_edit())
+    src = root / "take1/take.mp4"
+    write_artifact(run / "work/ingest.json", "ingest", {"main": str(src), "duration": 44, "width": 640, "height": 360, "fps": 30})
+    c = make_client(root)
+    if fmt == "resolve":  # a drive without hard links
+
+        def no_links(*args, **kwargs):
+            raise OSError
+
+        monkeypatch.setattr(os, "link", no_links)
+    result = _export(c, fmt)
+    assert result.status_code == 200, result.text
+    assert result.json()["data"] == {"state": "done", "path": f"out/timeline-{fmt}.zip", "missing": 0}
+    url = f"/media/take1/talking-head/file/timeline-{fmt}.zip?download=1"
+    assert c.get(url).status_code == 401
+    download = c.get(url, headers=AUTH)
+    assert "attachment" in download.headers["content-disposition"]
+    with zipfile.ZipFile(io.BytesIO(download.content)) as z:
+        assert f"timeline.{timeline}" in z.namelist() and z.read("media/take.mp4") == src.read_bytes()
+
+
+def test_export_refuses_bad_requests_and_unsafe_media(root, tmp_path):
+    c = make_client(root)
+    body = {"format": "premiere"}
+    assert c.post(EXPORT, json=body).status_code == 401
+    for bad in ({"format": "../a"}, {"format": []}, body | {"zip": "elsewhere"}, body | {"profile": "../p"}):
+        assert c.post(EXPORT, json=bad, headers=AUTH).status_code == 400
+    assert "no cut" in c.post(EXPORT, json=body, headers=AUTH).json()["error"]["message"]
+    run = root / RUN
+    _write_run(run, _fixed_edit())
+    outside = tmp_path / "other.mp4"
+    outside.write_bytes(b"outside")
+    write_artifact(
+        run / "work/ingest.json", "ingest", {"main": str(outside), "duration": 44, "width": 640, "height": 360, "fps": 30}
+    )
+    assert "outside" in _export(c, "premiere").json()["error"]["message"]
+    out = run / "out"
+    out.mkdir(exist_ok=True)
+    (out / "timeline-premiere.zip").symlink_to(outside)
+    assert c.post(EXPORT, json=body, headers=AUTH).status_code == 404
+    assert outside.read_bytes() == b"outside"
+    (out / "timeline-premiere.zip").unlink()
+    (root / "take1/edits.json").write_text(json.dumps({"redact": [{"x": 0, "y": 0, "w": 1, "h": 1, "t0": 0, "t1": 1}]}))
+    assert "restricted" in _export(c, "premiere").json()["error"]["message"]
+    assert not (run / "out/timeline-premiere.zip").exists()
 
 
 def test_outputs_listing_and_files(root, tmp_path):
@@ -314,7 +390,8 @@ def test_open_beneath_refuses_links_and_non_files(tmp_path):
     (tmp_path / "d" / "f").write_text("x")
     os.symlink("f", tmp_path / "d" / "l")
     os.symlink("d", tmp_path / "dl")
-    os.mkfifo(tmp_path / "d" / "fifo")
+    if hasattr(os, "mkfifo"):  # none on Windows, where the name is then missing
+        os.mkfifo(tmp_path / "d" / "fifo")
     fd = open_beneath(tmp_path, "d/f")
     assert os.read(fd, 5) == b"x"
     os.close(fd)
@@ -388,6 +465,39 @@ def test_apply_waits_for_a_run_this_server_started(reviewed, monkeypatch):
     assert not (root / "take1" / "edits.json").exists()
 
 
+def test_feedback_parse_turns_a_direction_into_a_proposed_change(reviewed):
+    """POST .../feedback/parse is `rushes feedback parse` (#453): understood, a change in plain words; not understood,
+    a message that says it was not applied. Nothing is written either way."""
+    root, p = reviewed
+    c = make_client(root)
+    g = p["graphics"][0]
+    r = c.post("/api/takes/take1/feedback/parse?profile=talking-head", json={"text": "Remove this.", "id": g["id"]}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    d = r.json()["data"]
+    assert r.json()["command"] == "feedback parse" and d["understood"] and d["changes"][0]["decision"]["action"] == "reject"
+    r = c.post("/api/takes/take1/feedback/parse", json={"text": "-make it pop", "at": 1.0, "propose": True}, headers=AUTH)
+    d = r.json()["data"]
+    assert r.status_code == 200 and not d["understood"] and "NOT applied" in d["message"]
+    assert not (root / "take1" / "feedback.json").exists() and not (root / "take1" / "edits.json").exists()
+    r = c.post("/api/takes/take1/feedback/parse", json={"text": 3}, headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"]["kind"] == "usage"
+
+
+def test_feedback_parse_refuses_hostile_input(reviewed):
+    """A non-finite or negative playhead, a text past the cap, and a body past the small-body cap are usage errors,
+    never a 500 and never echoed back or handed to a model."""
+    root, _ = reviewed
+    c = make_client(root)
+    u = "/api/takes/take1/feedback/parse?profile=talking-head"
+    for raw in (b'{"text": "remove this", "at": NaN}', b'{"text": "remove this", "at": Infinity}', b'{"text": "x", "at": -1}'):
+        r = c.post(u, content=raw, headers={**AUTH, "content-type": "application/json"})
+        assert r.status_code == 400 and r.json()["error"]["kind"] == "usage", r.text
+    r = c.post(u, json={"text": "x" * 3000, "at": 1.0}, headers=AUTH)
+    assert r.status_code == 400 and "characters" in r.json()["error"]["message"] and "xxxx" not in r.text
+    r = c.post(u, json={"text": "x " * (1 << 20), "at": 1.0}, headers=AUTH)
+    assert r.status_code == 413
+
+
 def test_file_responses_close_their_descriptor_on_every_path(root):
     """Range errors, HEAD and full sends: no descriptor is left open (one per request would exhaust the server)."""
     out = root / RUN / "out"
@@ -423,6 +533,14 @@ def test_file_ranges(root):
     assert r.status_code == 206 and r.content == b"789"
     r = c.get(u, headers={**AUTH, "Range": "bytes=10-12"})
     assert r.status_code == 416 and r.headers["content-range"] == "bytes */10"
+    r = c.get(u, headers={**AUTH, "Range": "bytes=-2, 1-3"})
+    mark = r.headers["content-type"].removeprefix("multipart/byteranges; boundary=")
+    part = f"--{mark}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes "
+    body = f"{part}1-3/10\r\n\r\n123\r\n{part}8-9/10\r\n\r\n89\r\n--{mark}--"
+    assert r.status_code == 206 and r.content == body.encode() and int(r.headers["content-length"]) == len(body)
+    for whole in ("bytes=0-4,3-6", "bytes=0-1,x", "bytes=" + ",".join(f"{i}-{i}" for i in range(17))):
+        r = c.get(u, headers={**AUTH, "Range": whole})
+        assert r.status_code == 200 and r.content == b"0123456789"
     r = c.get(u, headers=AUTH)
     assert r.status_code == 200 and r.content == b"0123456789" and r.headers["accept-ranges"] == "bytes" and r.headers["etag"]
     assert c.head(u, headers=AUTH).headers["content-length"] == "10"
@@ -515,14 +633,14 @@ def test_open_beneath_without_openat_checks_after_opening(tmp_path, monkeypatch)
     os.close(fd)
     with pytest.raises(G.Refused):
         G.open_beneath(tmp_path, "d/l")
-    real_open = os.open
+    real_open = G.open_shared
 
-    def swap_open(path, flags, *a, **k):  # the file becomes a link to the secret just before the open
-        if str(path).endswith("/d/f"):
-            os.unlink(path)
-            os.symlink(secret, path)
-        return real_open(path, flags, *a, **k)
+    def swap_open(path):  # the file becomes a link to the secret just before the open
+        assert path == tmp_path / "d" / "f"
+        os.unlink(path)
+        os.symlink(secret, path)
+        return real_open(path)
 
-    monkeypatch.setattr(G.os, "open", swap_open)
+    monkeypatch.setattr(G, "open_shared", swap_open)
     with pytest.raises(G.Refused):
         G.open_beneath(tmp_path, "d/f")

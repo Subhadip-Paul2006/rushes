@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -91,7 +93,7 @@ def test_sting_edges_stop_spans_and_prevent_merging_across_the_gap():
         Piece("main", 0.0, 5.0, 0.0, 5.0, 0, 150),
         Piece("main", 5.0, 10.0, 6.5, 11.5, 195, 345),
     ]
-    inserts = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 1.0, "max_s": 4.0}}
+    inserts = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 1.0, "max_s": 4.0, "repeat": True}}
     got = B.plan(
         words,
         sents,
@@ -100,7 +102,7 @@ def test_sting_edges_stop_spans_and_prevent_merging_across_the_gap():
         11.5,
         FPS,
         inserts,
-        {"merge_gap_s": 2.0, "min_gap_s": 0.0, "max_per_min": 10, "join_guard_s": 0.0, "lead_s": 0.0},
+        {"merge_gap_s": 2.0, "min_gap_s": 0.0, "max_per_min": 10, "join_guard_s": 0.0, "lead_s": 0.0, "min_on_screen_s": 0.0},
     )
     assert [(s["f0"], s["f1"]) for s in got.spans] == [(120, 150), (198, 228)]
     assert all(not (s["f0"] < 150 and s["f1"] > 150) for s in got.spans)
@@ -110,7 +112,7 @@ def test_sting_edges_stop_spans_and_prevent_merging_across_the_gap():
 def test_max_per_min():
     words = _words(" ".join((["warming"] + ["x"] * 25) * 4), step=0.5)
     s = _sents(words, [len(words) - 1])
-    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 4.0}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 4.0, "repeat": True}}
     p = _plan(words, s, [(0.0, 60.0)], ins, min_gap_s=1.0, max_per_min=2)
     assert len(p.spans) == 2 and any("max_per_min" in d["reason"] for d in p.dropped)
 
@@ -118,7 +120,7 @@ def test_max_per_min():
 def test_veto_removes_exactly_that_span_and_keeps_every_other_id():
     words = _words(" ".join((["warming"] + ["x"] * 59) * 3), step=0.5)  # a mention every 30 s
     s = _sents(words, [len(words) - 1])
-    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 6.0}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 6.0, "repeat": True}}
     pieces = frame_pieces([(0.0, 90.0)], FPS)
     base = B.plan(words, s, pieces, [], 90.0, FPS, ins, {"min_gap_s": 5.0, "max_per_min": 4})
     assert len(base.spans) == 3
@@ -148,7 +150,7 @@ def test_continue_playback_carries_the_clip_position():
     assert [x["clip_f0"] for x in p.spans] == [0, 120, 240]
     p2 = B.plan(words, s, pieces, [], 90.0, FPS, ins, {"min_gap_s": 5.0, "max_per_min": 4}, clip_frames={"w": 200})
     assert [x["clip_f0"] for x in p2.spans] == [0, 120, 0]  # past the clip's end: from the start again
-    ins["w"]["playback"] = "restart"
+    ins["w"] |= {"playback": "restart", "repeat": True}  # from the start each time, shown more than once as asked
     p3 = B.plan(words, s, pieces, [], 90.0, FPS, ins, {"min_gap_s": 5.0, "max_per_min": 4}, clip_frames={"w": 300})
     assert [x["clip_f0"] for x in p3.spans] == [0, 0, 0]
 
@@ -182,14 +184,15 @@ def test_span_invariants(cuts, hits, min_s, extra, gap, per_min):
         t += 3.0 + c
     pieces = frame_pieces(spans, FPS)
     runtime = pieces[-1].out1
-    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": min_s, "max_s": min_s + extra}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": min_s, "max_s": min_s + extra, "repeat": True}}
     cfg = {"min_gap_s": gap, "max_per_min": per_min, "join_guard_s": 0.3}
     p = B.plan(words, sents, pieces, [], runtime, FPS, ins, cfg)
     joins = [q.out0 for q in pieces[1:]]
     prev = None
     for k, sp in enumerate(p.spans):
         n = sp["f1"] - sp["f0"]
-        assert round(min_s * FPS) <= n <= round((min_s + extra) * FPS) + 1
+        floor = max(min_s, 2.5)  # the insert's min_s or broll.min_on_screen_s, the stricter (#407)
+        assert round(floor * FPS) <= n <= round(max(min_s + extra, floor) * FPS) + 1
         assert 0 <= sp["f0"] and sp["f1"] <= round(runtime * FPS)
         assert all(abs(sp["out0"] - j) >= 0.3 - 1 / FPS for j in joins), (sp, joins)
         if prev is not None:
@@ -212,7 +215,8 @@ def test_bokeh_skips_only_pieces_hidden_by_the_opaque_part_of_a_span():
 
 
 def _mv_plan(covered=None):  # noqa: ANN001, ANN202
-    """Three back-to-back pieces of 360 frames in one sentence: push-in, punch-in (cut 360), push-in (cut 720)."""
+    """Three back-to-back pieces of 360 frames: wide, punch-in (cut 360), push-in (cut 720). The first piece says
+    nothing salient: a push-in no longer leads into a punch-in (hard punches are at most 1.06x, pushes start there)."""
     from rushes.picture import moves as M
 
     pieces = [
@@ -225,7 +229,8 @@ def _mv_plan(covered=None):  # noqa: ANN001, ANN202
     cfg = {"style": "subtle", "max_per_min": 0.0, "max_upscale": 0.0, "over_headroom": "cap", "headroom": 2.0, "vetoes": []}
     cfg |= {"min_gap_s": 0}
     sents = [{"id": k, "t0": k * 13.0 + 0.1, "t1": k * 13.0 + 11.9, "text": "so we can see"} for k in range(3)]
-    sal = [{"id": k, "score": 0.9, "reason": "key_point", "cues": [], "source": "rules"} for k in range(3)]
+    sal = [{"id": k, "score": 0.9 if k else 0.0, "reason": "key_point" if k else "none", "cues": [], "source": "rules"}
+           for k in range(3)]  # fmt: skip
     p = M.plan(pieces, words, faces, 30.0, cfg | ({"covered": covered} if covered is not None else {}),
                sentences=sents, salience=sal)  # fmt: skip
     return p, M.gates(p.doc())[0]
@@ -237,7 +242,7 @@ def _sig(p):  # noqa: ANN001, ANN202
 
 def test_moves_fixture_places_a_punch_in_on_the_first_cut():
     base, gates = _mv_plan()
-    assert [m["kind"] for m in base.moves] == ["push-in", "punch-in", "push-in"]
+    assert [m["kind"] for m in base.moves] == ["punch-in", "push-in"]
     assert all(c["exempt"] is None for c in base.cuts) and gates["moves_jump_cuts"]
 
 
@@ -311,9 +316,13 @@ def test_example_nasa_interview_profile_loads_and_validates():
     assert p.values["ingest.main"] == "cam*" and p.values["camoverlay.enabled"] is True
     ins = p.values["broll.inserts"]["gistemp"]
     assert ins["layout"] == "screen+cam" and "temperature anomal" in ins["phrases"]
-    assert p.values["graphics.links"]["temperature anomalies"]["label"] == "GISTEMP data"
-    assert p.values["graphics.lower_third"]["template"] == ""
+    assert p.values["moves.max_per_min"] >= 6 and p.values["picture.eq"]  # interview polish: punch-ins and a grade
     assert "NASA does not endorse Rushes" in p.values["package.description"]
+    # the toolbox: a B-roll library and montage, music and SFX; no cards, and captions in the built-in style
+    assert p.values["broll.library"] and {"heat", "rain", "sealevel"} <= set(p.values["broll.inserts"])
+    assert p.values["sound.sfx"] == "subtle" and p.values["sound.music"] == "auto"
+    assert p.values["captions.lines"] == 1 and p.values["captions.highlight"] == "spoken"
+    assert p.values["graphics.enabled"] is False and p.values["chapters.strip"] is False
 
 
 def test_captions_see_no_aroll_face_under_a_broll_span():
@@ -405,12 +414,24 @@ def test_a_cumulative_animation_shows_its_end_by_default():
 
 def test_a_year_spoken_in_the_span_sets_the_window_end():
     ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
-    sp = _one(ins, "the warming since the 1950s is clear . " + " ".join(["x"] * 30) + " .")
+    sp = _one(ins, "the warming in the 1950s is clear . " + " ".join(["x"] * 30) + " .")
     n = sp["f1"] - sp["f0"]
     end = round((1959 - 1880) / (2023 - 1880) * 900)
     assert sp["clip_f0"] == end - n and sp["window"]["mode"] == "year" and "1950s" in sp["window"]["reason"]
     late = _one(ins, "the warming up to 2023 is clear . " + " ".join(["x"] * 30) + " .")
     assert late["clip_f0"] == 900 - (late["f1"] - late["f0"])
+
+
+def test_since_a_year_runs_to_the_end_of_the_clip():
+    """It is about that year and all that came after it: the clip does not stop at the year."""
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
+    for text in (
+        "the warming since 1890 is clear",
+        "the warming since the 1950s is clear",
+        "the warming since 1950 is clear since 1950",
+    ):
+        sp = _one(ins, f"{text} . " + " ".join(["x"] * 30) + " .")
+        assert sp["clip_f1"] == 900 and sp["clip_f0"] == 900 - (sp["f1"] - sp["f0"]) and "2023" in sp["window"]["reason"]
 
 
 def test_a_time_hint_wins_and_window_start_keeps_playback():
@@ -435,9 +456,9 @@ def test_window_and_length_choices_keep_the_span_id():
     assert a["id"] == b["id"] and a["key"] == b["key"]
 
 
-def test_a_data_visual_eases_in_and_out_over_about_a_second():
+def test_a_data_visual_eases_in_and_out_over_a_few_frames():
     sp = _one({**DATA, "max_s": 8.0})
-    assert sp["transition_s"] == 1.0 and sp["ease"] == "smooth"
+    assert sp["transition_s"] == 0.2 and sp["ease"] == "smooth"  # a 1 s dissolve was a muddy double exposure
     foot = _one({**DATA, "kind": "footage", "max_s": 8.0})
     assert foot["transition_s"] is None and foot["ease"] == "linear"  # footage: broll.transition_s, linear
     assert _one({**DATA, "max_s": 8.0, "transition_s": 0.8})["transition_s"] == 0.8
@@ -474,11 +495,11 @@ def test_a_late_mention_reads_its_limits_in_output_time():
 
 def test_an_early_year_bounds_the_window_and_holds_there():
     ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
-    sp = _one(ins, "the warming since 1890 is clear . " + " ".join(["x"] * 30) + " .")
+    sp = _one(ins, "the warming in 1890 is clear . " + " ".join(["x"] * 30) + " .")
     stop = round((1890 - 1880) / (2023 - 1880) * 900)
     assert sp["clip_f0"] == 0 and sp["clip_f1"] == stop and sp["window"]["clip_f1"] == stop
     assert "holds" in sp["window"]["reason"]
-    slow = _one({**ins, "overrun": "slow"}, "the warming since 1890 is clear . " + " ".join(["x"] * 30) + " .")
+    slow = _one({**ins, "overrun": "slow"}, "the warming in 1890 is clear . " + " ".join(["x"] * 30) + " .")
     assert slow["speed"] == B.MIN_SPEED and slow["clip_f1"] == stop
 
 
@@ -534,7 +555,7 @@ def _rendered_alpha(rate: str, f0: int, n: int, fade: float, ease: str | None) -
     k0 = f0 - round(o["out0"] * fps)  # compose: the overlay's frame 0 on its out0, window from the span's start
     g = (
         f"color=c=white:s=32x18:r={rate},format=yuv420p,{cfr_filter(fps)},trim=start_pts={k0}:end_pts={k0 + n},"
-        f"{output_pts(rate, f0)},format=yuva420p{fade_filters(o)},alphaextract,format=gray"
+        f"{output_pts(rate, f0)},format=yuva444p{fade_filters(o)},alphaextract,format=gray"
     )
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", g, "-frames:v", str(n), "-f", "rawvideo", "-"],
@@ -571,8 +592,278 @@ def test_opaque_frames_are_fully_opaque_in_the_render(rate, ease, f0, fade):
 
 def test_a_year_said_twice_is_one_year_not_a_range():
     ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
-    sp = _one(ins, "the warming since 1950 is clear since 1950 . " + " ".join(["x"] * 30) + " .")
+    sp = _one(ins, "the warming in 1950 is clear in 1950 . " + " ".join(["x"] * 30) + " .")
     stop = round((1950 - 1880) / (2023 - 1880) * 900)
     n = sp["f1"] - sp["f0"]
     assert sp["clip_f1"] == stop and sp["clip_f0"] == max(0, stop - n)
     assert sp["clip_f1"] - sp["clip_f0"] > 1
+
+
+# ------------------------------------------------------------------------------------------------- broll.library
+def _vid(p: Path, size: int = 10) -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"\0" * size)
+    return p
+
+
+def test_broll_library_supplies_inserts_the_take_lacks(ctx_factory, tmp_path):
+    from rushes.stages.ingest import broll_files, library_videos
+
+    lib = tmp_path / "lib"
+    heat = _vid(lib / "heat-jellyfish.mp4")
+    _vid(lib / "notes.txt")
+    inserts = {"heat": {"file": "heat-*", "phrases": ["heat waves"]}, "map": {"file": "screen-*", "phrases": ["map"]}}
+    ctx = ctx_factory(**{"broll.enabled": True, "broll.library": str(lib), "broll.inserts": inserts})
+    screen = _vid(ctx.take / "screen-map.mp4")
+    cam = _vid(ctx.take / "cam.mp4", 100)
+    got = broll_files(ctx, [cam, screen])
+    assert got == {"heat": heat, "map": screen}
+    assert library_videos(ctx) == [heat]  # videos only: the notes are never media
+
+
+def test_broll_take_file_wins_over_the_library(ctx_factory, tmp_path):
+    from rushes.stages.ingest import broll_files
+
+    lib = tmp_path / "lib"
+    _vid(lib / "screen-old.mp4", 1000)
+    inserts = {"map": {"file": "screen-*", "phrases": ["map"]}}
+    ctx = ctx_factory(**{"broll.enabled": True, "broll.library": str(lib), "broll.inserts": inserts})
+    screen = _vid(ctx.take / "screen-map.mp4")
+    assert broll_files(ctx, [screen]) == {"map": screen}
+
+
+def test_broll_library_relative_to_the_take_and_missing_is_empty(ctx_factory):
+    from rushes.stages.ingest import library_videos
+
+    ctx = ctx_factory(**{"broll.enabled": True, "broll.library": "../shared", "broll.inserts": {}})
+    assert library_videos(ctx) == []  # no such folder: nothing, never an error
+    clip = _vid(ctx.take.parent / "shared" / "sea-level.mp4")
+    assert library_videos(ctx) == [clip.resolve()]
+    assert library_videos(ctx_factory(**{"broll.enabled": True, "broll.library": ""})) == []
+
+
+def test_ingest_inputs_hash_the_library_clips_an_insert_uses(ctx_factory, tmp_path):
+    from rushes.stages.ingest import _inputs
+
+    lib = tmp_path / "lib"
+    used = _vid(lib / "rain.mp4")
+    unused = _vid(lib / "other.mp4")
+    inserts = {"rain": {"file": "rain*", "phrases": ["rainfall"]}}
+    ctx = ctx_factory(**{"broll.enabled": True, "broll.library": str(lib), "broll.inserts": inserts})
+    _vid(ctx.take / "cam.mp4", 100)
+    got = _inputs(ctx)
+    assert used in got and unused not in got
+
+
+MONTAGE = {
+    "heat": {"kind": "footage", "phrases": ["heat"], "min_s": 1.0, "max_s": 1.0},
+    "rain": {"kind": "footage", "phrases": ["rain"], "min_s": 1.0, "max_s": 1.0},
+}
+
+
+def _montage(gap_words: int):  # noqa: ANN202
+    """'heat' spans 1.0 s from its word; 'rain' starts ``gap_words`` words (0.4 s each) after the first span would
+    have reached it: a 1.2 s start for one filler word, so the A-roll between them is a few frames."""
+    w = _words("heat " + " ".join(["so"] * (2 + gap_words)) + " rain and more words to end the thought here now .")
+    return _plan(
+        w, _sents(w, [len(w) - 1]), [(0.0, 12.0)], MONTAGE, min_gap_s=0.0, lead_s=0.0, join_guard_s=0.0, min_on_screen_s=0.0
+    )
+
+
+def test_montage_spans_butt_join_with_no_frame_of_the_speaker_between():
+    p = _montage(0)
+    a, b = p.spans
+    assert 0 < b["f0"] - round(1.0 * FPS) < round(B.FLASH_S * FPS)  # the planned gap was a flash of the A-roll
+    assert a["f1"] == b["f0"] and a["out1"] == b["out0"]
+    assert a["join_out"] == b["id"] and b["join_in"] == a["id"]
+    assert "butt-join" in a["reason"]
+    assert B.flashes(p.spans, FPS) == []
+
+
+def test_a_half_second_return_to_the_speaker_is_joined_too():
+    """Half a second of the speaker with a fade on each side is gone before the eye settles on it."""
+    a, b = _montage(1).spans
+    assert a["f1"] == b["f0"] and a["join_out"] == b["id"]
+    assert B.flashes([{"id": "a", "f0": 0, "f1": 30}, {"id": "b", "f0": 45, "f1": 90}], FPS)[0]["frames"] == 15
+
+
+def test_a_real_pause_of_the_speaker_between_shots_is_kept():
+    p = _montage(3)  # 1.2 s more: well over FLASH_S
+    a, b = p.spans
+    assert b["f0"] - a["f1"] >= round(B.FLASH_S * FPS)
+    assert "join_out" not in a and "join_in" not in b and B.flashes(p.spans, FPS) == []
+
+
+def test_broll_gate_flags_a_sliver_of_a_roll_or_a_faded_butt_join():
+    from rushes.stages.broll import broll_gates
+
+    sp = lambda i, f0, f1, **k: {"id": f"broll:{i:010x}", "f0": f0, "f1": f1, **k}  # noqa: E731
+    ok, _ = broll_gates({"fps": 30.0, "spans": [sp(1, 0, 30, fade_out=0.0), sp(2, 30, 60, fade_in=0.0), sp(3, 120, 150)]})
+    assert ok == {"broll_no_flash": True}
+    bad, info = broll_gates({"fps": 30.0, "spans": [sp(1, 0, 30), sp(2, 32, 60)]})
+    assert bad == {"broll_no_flash": False} and info["broll_flashes"][0]["frames"] == 2
+    faded, info = broll_gates({"fps": 30.0, "spans": [sp(1, 0, 30, fade=0.2), sp(2, 30, 60, fade=0.2)]})
+    assert faded == {"broll_no_flash": False} and info["broll_flashes"][0]["frames"] == 0
+    assert broll_gates({"fps": 30.0, "spans": [sp(1, 0, 30)]}) == ({}, {})
+
+
+def fade_filters_(o: dict) -> str:
+    from rushes.render.compose import fade_filters
+
+    return fade_filters(o)
+
+
+def _fade_args(o: dict) -> list[tuple[str, float, float]]:
+    import re
+
+    return [(k, float(st), float(d)) for k, st, d in re.findall(r"fade=t=(\w+):st=([-\d.]+):d=([\d.]+)", fade_filters_(o))]
+
+
+@pytest.mark.parametrize("ease", [None, "smooth"])
+def test_fade_of_a_span_that_starts_before_the_window_has_no_fade_in(ease):
+    """A Short shifts spans into its own time, so ``out0`` can be negative; ffmpeg rejects a negative fade start."""
+    o = {"out0": -1.066667, "out1": 0.533333, "fade": {"in": 0.12, "out": 0.12, **({"ease": ease} if ease else {})}}
+    f = fade_filters_(o)
+    assert "t=in" not in f
+    assert "t=out" in f
+    assert all(st >= 0 for _k, st, _d in _fade_args(o))
+    if not ease:
+        assert _fade_args(o) == [("out", pytest.approx(0.413333), pytest.approx(0.12))]
+
+
+def test_fade_clips_to_the_visible_extent_and_skips_empty_fades():
+    # a span ending 0.05 s into the window: the fade-out shrinks to what is shown and starts at 0
+    ((k, st, d),) = _fade_args({"out0": -3.0, "out1": 0.05, "fade": {"in": 0.12, "out": 0.12}})
+    assert (k, st) == ("out", pytest.approx(0.0)) and d == pytest.approx(0.05)
+    # a span that ended before the window has nothing to fade
+    assert fade_filters_({"out0": -3.0, "out1": -1.0, "fade": {"in": 0.12, "out": 0.12}}) == ""
+    # a span starting inside the window: both fades stay as asked
+    assert [x[0] for x in _fade_args({"out0": 1.0, "out1": 3.0, "fade": {"in": 0.12, "out": 0.12}})] == ["in", "out"]
+
+
+def test_fade_of_a_span_that_ends_after_the_window_is_valid():
+    """The span runs on past the Short's end: its fade-in stays, and every fade starts at or after zero."""
+    args = _fade_args({"out0": 4.0, "out1": 90.0, "fade": {"in": 0.12, "out": 0.12}})
+    assert args[0] == ("in", pytest.approx(4.0), pytest.approx(0.12))
+    assert all(st >= 0 and d > 0 for _k, st, d in args)
+
+
+@pytest.mark.parametrize(("out0", "out1"), [(-1.066667, 0.533333), (-2.0, 0.05), (3.0, 40.0)])
+def test_ffmpeg_accepts_fades_of_a_clipped_span(out0, out1):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    f = fade_filters_({"out0": out0, "out1": out1, "fade": {"in": 0.12, "out": 0.12}})
+    src = f"color=c=white:s=32x18:r=60,format=yuva420p{f}"
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", src, "-frames:v", "8", "-f", "null", "-"], capture_output=True, text=True
+    )
+    assert r.returncode == 0, r.stderr
+
+
+# ------------------------------------------------------------- #694: never against the words, once per video
+ICE = {"kind": "footage", "phrases": ["the ice"], "min_s": 3.0, "max_s": 6.0, "shows": ["Greenland", "Arctic"]}
+REST = " ".join(["x"] * 30) + " ."
+
+
+def test_a_clip_is_refused_where_the_words_name_a_place_it_does_not_show():
+    w, s = _story("the ice melts fastest in the alps and antarctica now .", [REST])
+    p = _plan(w, s, [(0.0, 30.0)], {"ice": ICE})
+    assert p.spans == []
+    [d] = p.dropped
+    assert "contradicts" in d["reason"] and "Alps" in d["reason"] and "Greenland" in d["reason"]
+    # the same words over a clip that shows what is named, or one with nothing on record, place it
+    assert len(_plan(w, s, [(0.0, 30.0)], {"ice": {**ICE, "shows": ["Alps", "Antarctica"]}}).spans) == 1
+    assert len(_plan(w, s, [(0.0, 30.0)], {"ice": {**ICE, "shows": []}}).spans) == 1
+    # naming a place the clip shows next to another one is no contradiction
+    w2, s2 = _story("the ice of greenland melts faster than antarctic ice .", [REST])
+    assert len(_plan(w2, s2, [(0.0, 30.0)], {"ice": ICE}).spans) == 1
+
+
+def test_a_data_visual_stops_before_a_sentence_about_something_it_does_not_show():
+    chart = {"phrases": ["sea ice"], "min_s": 4.0, "max_s": 20.0, "min_read_s": 6.0, "shows": ["sea ice", "Arctic"]}
+    grace = {"kind": "footage", "phrases": ["never said"], "shows": ["GRACE", "ice sheet"]}
+    w, s = _story("the sea ice keeps shrinking .", ["it was low .", "then the ice sheets weighed by grace lose mass .", REST])
+    turn = next(x for x in w if x["w"] == "then")
+    # it cannot be read before the words move on to what it does not show: left out, never kept over them
+    p = _plan(w, s, [(0.0, 40.0)], {"chart": chart, "grace": grace})
+    assert p.spans == []
+    assert "too quick to read" in p.dropped[0]["reason"] and "GRACE" in p.dropped[0]["reason"]
+    # a shorter read fits before the turn: it ends there
+    [sp] = _plan(w, s, [(0.0, 40.0)], {"chart": {**chart, "min_read_s": 2.0}, "grace": grace}).spans
+    assert sp["out1"] <= turn["t0"] + 1e-6, (sp["out1"], turn["t0"])
+    # what that sentence names off record: it runs on into it, as before
+    [free] = _plan(w, s, [(0.0, 40.0)], {"chart": chart}).spans
+    assert free["out1"] > turn["t0"]
+
+
+def test_a_clip_shows_once_per_video_unless_repeat_is_asked():
+    words = _words(" ".join((["warming"] + ["x"] * 59) * 3), step=0.5)  # a mention every 30 s
+    s = _sents(words, [len(words) - 1])
+    one = {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 6.0}
+    cfg = {"min_gap_s": 5.0, "max_per_min": 4}
+    once = _plan(words, s, [(0.0, 90.0)], {"w": one}, **cfg)
+    assert len(once.spans) == 1
+    assert sum("already shown" in d["reason"] for d in once.dropped) == 2
+    assert len(_plan(words, s, [(0.0, 90.0)], {"w": {**one, "repeat": True}}, **cfg).spans) == 3
+    assert len(_plan(words, s, [(0.0, 90.0)], {"w": {**one, "playback": "continue"}}, **cfg).spans) == 3  # resumes: asked
+    # two inserts of one clip file are one clip
+    w2 = _words(" ".join(["warming"] + ["x"] * 59 + ["jupiter"] + ["x"] * 59), step=0.5)
+    s2 = _sents(w2, [len(w2) - 1])
+    two = {"a": one, "b": {**one, "phrases": ["jupiter"]}}
+    pieces = frame_pieces([(0.0, 60.0)], FPS)
+    apart = B.plan(w2, s2, pieces, [], 60.0, FPS, two, cfg)
+    assert [x["insert"] for x in apart.spans] == ["a", "b"]
+    same = B.plan(w2, s2, pieces, [], 60.0, FPS, two, cfg, clip_ids={"a": "jupiter.mp4", "b": "jupiter.mp4"})
+    assert len(same.spans) == 1 and any("already shown" in d["reason"] for d in same.dropped)
+
+
+def test_bare_stretches_use_kept_speech_and_the_final_output_gaps():
+    words = _words("Arctic sea ice", 4) + _words("Alpine glacier retreat", 53)
+    for i, w in enumerate(words):
+        w["i"] = i
+    pieces = frame_pieces([(20.0, 180.0)], FPS)
+    kept = B.kept_words(words, pieces)
+    spans = [{"f0": 77 * FPS, "f1": 81 * FPS}, {"f0": 141 * FPS, "f1": 145 * FPS}]
+    suggestions = B.gap_suggestions(kept, spans, 160, FPS)
+    assert [(s["out0"], s["out1"]) for s in suggestions] == [(0, 77), (81, 141)]
+    assert suggestions[0]["query"] == "Alpine glacier retreat"
+    assert suggestions[0]["at"] == 33
+    assert suggestions[1]["kind"] == "crop" and suggestions[1]["at"] == 111
+    assert B.gap_suggestions(kept, [], 59.9, FPS) == []
+
+
+def test_gap_suggestions_include_the_tail_without_reusing_a_clip():
+    words = _words("temperature anomalies", 2) + _words("Antarctic ice sheets", 45)
+    for i, w in enumerate(words):
+        w["i"] = i
+    result = _plan(words, _sents(words, [1, 4]), [(0, 85)])
+    assert len(result.spans) == 1
+    (suggestion,) = result.suggestions
+    assert suggestion["out0"] == result.spans[0]["out1"]
+    assert suggestion["out1"] == 85 and suggestion["query"] == "Antarctic ice sheets"
+    assert suggestion["kind"] == "search"
+
+
+def test_no_insert_inventory_still_suggests_footage_without_placing_it(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.broll import broll, broll_input
+
+    from .test_graphics import _ctx
+
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
+    ctx = _ctx(ctx_factory, runtime=77, words=_words("Mountain glaciers", 38), **{"broll.inserts": {}, "broll.enabled": True})
+    broll(ctx)
+    doc = read_artifact(ctx.w("broll.json"), "broll")
+    assert not doc["spans"] and not broll_input(ctx)
+    assert doc["suggestions"][0]["query"] == "Mountain glaciers"
+
+
+def test_suggested_time_matches_the_full_query_in_each_bare_minute():
+    words = _words("ice, and then ice shelf collapse", 30)
+    plan = B.plan(words, [], frame_pieces([(0, 120)], FPS), [], 120, FPS, {})
+    first, second = plan.suggestions
+    assert first["query"] == "ice shelf collapse" and first["at"] == words[3]["t0"]
+    assert second["kind"] == "crop"

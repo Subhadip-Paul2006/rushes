@@ -1,66 +1,55 @@
 # Rushes documentation
 
-The docs follow the [Diátaxis](https://diataxis.fr/) layout: a tutorial to learn, how-to guides for tasks, reference
-to look things up, explanations for the reasons.
+Rushes edits recordings on your own computer: raw recording in, finished video out. You can see why every cut was made,
+and change any of them. It runs without a graphics card and is faster with one.
 
-## Tutorial
+Rushes is free and open source. [Choose how to use it](explanation/surfaces.md).
 
-| Page | What |
+Pick the row that fits you now.
+
+| You want to | Go to |
 |---|---|
-| [tutorials/first-video.md](tutorials/first-video.md) | The sample take from raw footage to a checked master, then one change and a re-run |
+| **Learn** Rushes by making a video | [Tutorials](tutorials/README.md): start with [your first video](tutorials/first-video.md) |
+| **Do** something you have in mind | [How-to guides](how-to/README.md): one page per task |
+| **Look up** a command, a setting or a file | [Reference](reference/README.md) |
+| **Understand** how and why it works | [Explanation](explanation/README.md) |
 
-## How-to guides
+## Often needed
 
-| Page | What |
+| Page | What is in it |
 |---|---|
-| [how-to/install.md](how-to/install.md) | Install Rushes on Windows, Debian/Ubuntu, or macOS and check the result with `rushes doctor` |
-| [how-to/gui.md](how-to/gui.md) | Open the studio in your browser (`rushes serve`), also from another computer on your LAN |
-| [how-to/first-run-profile.md](how-to/first-run-profile.md) | Build a first profile by answering questions or inspecting a local reference video |
-| [how-to/background-blur.md](how-to/background-blur.md) | Blur the room behind a speaker and even out skin (matte, skin, bokeh) |
-| [how-to/camera-overlay.md](how-to/camera-overlay.md) | Put your camera over a screen recording, clear of the action, captions and cards |
-| [how-to/broll-interview.md](how-to/broll-interview.md) | Keep the interview audio while B-roll fills the frame and the speaker moves to a corner |
-| [how-to/graphics.md](how-to/graphics.md) | Lower third, link cards, chapter and end cards, in your brand |
-| [how-to/draft.md](how-to/draft.md) | Review a fast 480p/720p draft (placeholder graphics, final captions) before the full render |
-| [how-to/write-an-engine.md](how-to/write-an-engine.md) | Add an engine: in process (permissive) or as an opt-in plugin executable |
-| [remote-workers.md](remote-workers.md) | Run heavy engines on another machine's GPU over the LAN |
-| [agents.md](agents.md) | Drive Rushes from an AI agent |
-| [review.md](review.md) | Check an edit with `rushes review` (filmstrip + waveform at each cut, gate table) |
-| [how-to/sign-off.md](how-to/sign-off.md) | Sign off cut, look and package before the final render (`rushes signoff`) |
-| [how-to/feedback.md](how-to/feedback.md) | Give feedback on a draft by decision id (`feedback.json`, `rushes feedback apply`) |
-| [how-to/reproduce-examples.md](how-to/reproduce-examples.md) | Fetch a public example by hash, compare a run by tolerance, and build its layer reel |
+| [Install](how-to/install.md) | Linux, macOS and Windows, step by step, with `rushes doctor` checks |
+| [The studio](how-to/gui.md) | Open Rushes in your browser |
+| [Starter styles](styles/README.md) | Ten finished styles to begin with |
+| [Every command](reference/cli.md) | Commands, options, error kinds and exit codes |
+| [Every setting](profile-reference.md) | What a profile can hold |
+| [Every stage](stages/README.md) | What each step of an edit does, with its settings and its guide |
+| [Hardware](hardware.md) and [models](models.md) | What runs on your computer, and what to download |
 
-## Reference
+## For the kind of video you make
 
-| Page | What |
+| Page | What you get |
 |---|---|
-| [reference/](reference/README.md) | Index of the generated reference pages |
-| [reference/cli.md](reference/cli.md) | Every command and flag, error kinds and exit codes (generated) |
-| [reference/events.md](reference/events.md) | The progress event stream of `rushes run`: types, fields, framing |
-| [profile-reference.md](profile-reference.md) | Every profile key (generated from the schema) |
-| [stages/](stages/README.md) | One page per stage: why this tool, alternatives, keys, inputs/outputs, gates, GPU backends |
-| [components/](components/README.md) | Every third-party component (generated from `components/registry.yaml`) |
-| [hardware.md](hardware.md) | CPU baseline, GPU acceleration per stage, extras to install |
-| [models.md](models.md) | Model weights: listing, fetching, hashes, licences |
+| [Screen recording](use-cases/screen-recording-tutorial.md) | A lesson with captions and your camera in a corner |
+| [Podcast clip](use-cases/podcast-clip.md) | A conversation cleaned up, levelled and captioned |
+| [Shorts from a long video](use-cases/shorts-from-long-video.md) | Upright clips, and how the moments are chosen |
+| [Your own graphics card](use-cases/local-gpu.md) | What runs where, and what leaves the computer |
 
-## Explanation
+All four are listed in [use cases](use-cases/README.md).
 
-| Page | What |
+## The project
+
+| Page | What is in it |
 |---|---|
-| [architecture.md](architecture.md) | Layers, the stage contract, the files every stage writes |
-| [explanation/caching.md](explanation/caching.md) | How Rushes decides what to re-run: stage keys, the range cache, remote workers |
-| [explanation/matting.md](explanation/matting.md) | Mattes on video: engines, temporal filtering, how stability and halo are judged |
-| [explanation/matting-benchmark.md](explanation/matting-benchmark.md) | A real `rushes bench matte` run: speed, memory, stability and halo per engine |
-| [explanation/agent-sessions.md](explanation/agent-sessions.md) | Spike: your own agent CLI driving Rushes through `rushes mcp` and the `agent` port |
-| [explanation/comparison.md](explanation/comparison.md) | Rushes next to Descript, CapCut, OpusClip and auto-editor: what each does, and what each does better |
-| [profiles.md](profiles.md) | The profile concept: one file per video type, `extends`, brand, platform and hardware layers |
+| [Get involved](get-involved.md) | Where to start helping |
+| [Roadmap to 1.0](ROADMAP.md) | What 1.0 promises and what is missing; the open issues are in [the full roadmap](../ROADMAP.md) |
+| [Changelog](../CHANGELOG.md) | Every change, per release |
+| [Security](../SECURITY.md) | What can use the network, and how to report a problem |
+| [Governance](../GOVERNANCE.md) and [name and logo](../TRADEMARKS.md) | Who decides, and how the name may be used |
+| [Glossary](design/GLOSSARY.md) | The project's words |
+| [Design records](design/README.md) | What was planned and decided. They tell the history; the pages above tell how it is today |
 
-## Project
-
-| Page | What |
-|---|---|
-| [../ROADMAP.md](../ROADMAP.md) | What ships in each release and what comes next |
-| [../CHANGELOG.md](../CHANGELOG.md) | Every change, per release |
-| [design/DESIGN.md](design/DESIGN.md) | The design for v0.2 to v1.0: principles, architecture, every stage, budgets, risks |
-| [design/PLAN.md](design/PLAN.md) | The phased implementation plan with tasks and acceptance tests |
-| [design/GLOSSARY.md](design/GLOSSARY.md) | The project's vocabulary |
-| [design/adr/](design/adr/README.md) | Architecture decision records |
+These pages are checked against the code: `scripts/docs_check.py` compares the commands, options, names of
+settings, files and defaults in tables and in plain forms such as "the default is 5". Every pull request checks links
+to files, headings and line numbers in this repository. The link check in CI does not contact outside sites. To check those links too,
+run `python scripts/docs_check.py --urls`.

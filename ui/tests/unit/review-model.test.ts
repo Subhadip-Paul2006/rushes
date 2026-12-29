@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import pack from '../../mock/fixtures/root/sample-take/_rushes/talking-head/work/draft/review.json';
-import {
-  addNote, currentIndex, decisions, emptyFeedback, fromFeedback, nextToSign, outdated, removeNote, signoffView,
-  tally, toFeedback, vote,
-} from '../../src/lib/reviewModel';
+import { addNote, currentIndex, decisions, emptyFeedback, fromFeedback, nextToSign, outdated, removeNote, signoffView, tally, toFeedback, vote, openRejects } from '../../src/lib/reviewModel';
 import type { ReviewPack, SignoffGroup } from '../../src/lib/types';
 
 const P = pack as unknown as ReviewPack;
@@ -19,12 +16,40 @@ describe('decision list', () => {
     for (let i = 1; i < list.length; i++) expect(list[i].t0).toBeGreaterThanOrEqual(list[i - 1].t0);
   });
 
+  it('lists pieces and removed parts without words, with their place in the recording and their reason', () => {
+    const [a, b] = P.cuts;
+    const bare = { ...a, sids: [], text: undefined, sentences: undefined, reason: 'Chosen for its movement: 84 of 100' };
+    const gone = { ...P.removed[0], id: 'removed:00000000ff', sid: undefined, text: '', reasons: ['edits.json'], src0: 1, src1: 2 };
+    const got = decisions({ ...P, cuts: [bare, { ...b, sids: [], text: undefined }], removed: [gone] } as unknown as ReviewPack);
+    const by = (id: string) => got.find((d) => d.id === id)!;
+    expect(by(a.id)).toMatchObject({ text: 'Chosen for its movement: 84 of 100', votable: true, shot: { t0: a.src0, t1: a.src1 }, t0: a.out0 });
+    expect(by(b.id).text).toBe('A piece without words');
+    expect(by(gone.id)).toMatchObject({ text: 'A part without words · you cut it', votable: true, shot: { t0: 1, t1: 2 } });
+    expect(list.every((d) => !d.shot)).toBe(true); // a piece with words needs no picture
+  });
+
   it('places a removed sentence where it was cut out', () => {
     const r = P.removed[0];
     const d = list.find((x) => x.id === r.id)!;
     const after = [...P.cuts].sort((a, b) => a.out0 - b.out0).find((c) => c.src0 >= r.src1 - 1e-6);
     expect(d.t0).toBe(after ? after.out0 : P.runtime);
     expect(d.t1).toBe(d.t0);
+  });
+
+  it('a reject for a decision that is gone is not offered again', () => {
+    const [d] = list;
+    const fb = { ...fromFeedback(null), votes: { [d.id]: { action: 'reject' as const, rev: d.rev }, gone: { action: 'reject' as const, rev: 'x' } } };
+    expect(openRejects(fb, list)).toBe(1);
+    expect(openRejects(fb, list.slice(1))).toBe(0);
+  });
+
+  it('of two removed lines at one cut, the one that was clicked is the current one', () => {
+    const r = list.find((d) => d.kind === 'removed')!;
+    const two = [r, { ...r, id: 'other' }];
+    const at = r.t0 + 0.001;
+    expect(two[currentIndex(two, at, undefined, r.id)].id).toBe(r.id);
+    expect(two[currentIndex(two, at, undefined, 'other')].id).toBe('other');
+    expect(currentIndex(two, at + 10, undefined, r.id)).toBe(-1);
   });
 
   it('the playhead picks the innermost decision that contains it', () => {
@@ -96,7 +121,7 @@ describe('trims and camera moves (W1, MV1)', () => {
     ...(pack as unknown as ReviewPack),
     trims: [
       { id: 'trim:0123456789', rev: 'aaaaaaaa', n: 1, stale: false, reason: 'filler', text: 'um', action: 'cut', why: null, src0: 1.0, src1: 1.3 },
-      { id: 'trim:9876543210', rev: 'bbbbbbbb', n: 2, stale: false, reason: 'repeat', text: 'the the', action: 'kept', why: 'emphasis', src0: 99, src1: 99.4 },
+      { id: 'trim:9876543210', rev: 'bbbbbbbb', n: 2, stale: false, reason: 'repeat', text: 'the the', action: 'keep', why: 'tight', src0: 99, src1: 99.4 },
       { id: 'trim:bad', rev: 'cccccccc', n: 3, stale: false, src0: 'x' },
     ],
     moves: [{ id: 'move:5c1e0a9b2d', rev: 'dddddddd', n: 1, stale: false, kind: 'punch-in', out0: 12.4, out1: 13.4, scale0: 1, scale1: 1.12, reason: 'covers the jump cut' }],
@@ -106,12 +131,13 @@ describe('trims and camera moves (W1, MV1)', () => {
     const tr = list.filter((d) => d.kind === 'trim');
     expect(tr.map((d) => d.id)).toEqual(['trim:0123456789', 'trim:9876543210']);
     expect(tr[0].t0).toBeCloseTo(0.7, 5); // the first piece starts at src 0.3, out 0
-    expect(tr[0].text).toBe('Cut filler: “um”');
-    expect(tr[1].text).toBe('Kept repeat: “the the” (emphasis)');
+    expect(tr[0].text).toBe('Cut “um”');
+    expect(tr[1].text).toBe('Kept repeated “the the”: too close to the next word to cut cleanly');
     expect(tr.every((d) => !d.votable)).toBe(true);
     const mv = list.find((d) => d.kind === 'move')!;
-    expect(mv).toMatchObject({ t0: 12.4, t1: 13.4, label: 'Camera punch in', votable: true });
-    expect(mv.text).toBe('1.00→1.12x · covers the jump cut');
+    expect(mv).toMatchObject({ t0: 12.4, t1: 13.4, label: 'Camera zoom', votable: true });
+    expect(mv.text).toBe('Zoom 100% to 112%');
+    expect(mv.reason).toBe('covers the jump cut');
   });
   it('a move vote is valid feedback; trims never count as open', () => {
     const fb = vote(emptyFeedback(), list.find((d) => d.kind === 'move')!, 'reject');

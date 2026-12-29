@@ -12,12 +12,17 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 
+from .cache import replace_shared
 from .contract import RushesError
-from .util import user_cache_dir
+from .util import retry_download, user_cache_dir
 
-EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
+EXAMPLES_DIR = Path(__file__).resolve().parent / "data" / "examples"
+if not EXAMPLES_DIR.is_dir():
+    EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 CHUNK = 1 << 20
 TIMEOUT_S = 60
 Progress = Callable[[str, int, int], None]
@@ -110,7 +115,7 @@ def load_manifest(slug: str) -> Manifest:
         raise RushesError("usage", f"invalid example slug {slug!r}", fix="use a lowercase name from `rushes examples list`")
     path = EXAMPLES_DIR / slug / "media.toml"
     try:
-        raw = tomllib.loads(path.read_text())
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise RushesError("usage", f"unknown example {slug!r}", fix="rushes examples list") from None
     except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -187,7 +192,11 @@ def _safe_destination(path: Path) -> Path:
 
 class _PublicRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
-        _public_url(newurl, "redirect URL")
+        # GitHub signs its own temporary release links. Check the destination, but never store that query in a manifest.
+        target = urllib.parse.urlsplit(newurl)
+        source = urllib.parse.urlsplit(req.full_url)
+        release = source.hostname == "github.com" and target.netloc == "release-assets.githubusercontent.com"
+        _public_url(target._replace(query="").geturl() if release else newurl, "redirect URL")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -201,7 +210,8 @@ def _download(url: str, file: File, dest: Path, progress: Progress | None) -> No
             urllib.request.build_opener(_PublicRedirects).open(request, timeout=TIMEOUT_S) as response,
         ):
             digest, count = hashlib.sha256(), 0
-            while chunk := response.read(CHUNK):
+            # A slow connection should still report progress and notice a stop promptly.
+            while chunk := response.read(64 << 10 if progress else CHUNK):
                 count += len(chunk)
                 digest.update(chunk)
                 out.write(chunk)
@@ -222,19 +232,19 @@ def _download(url: str, file: File, dest: Path, progress: Progress | None) -> No
                 f"{file.name} sha256 {got} does not match media.toml {file.sha256}; nothing stored",
                 fix="check the source; never update a hash without reviewing the file and its licence",
             )
-        os.replace(part, dest)
+        replace_shared(part, dest)
     except RushesError:
         raise
     except urllib.error.HTTPError as exc:
         raise RushesError("stage_failed", f"{file.name}: download failed (HTTP {exc.code})", fix="retry later") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, HTTPException, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", None) or getattr(exc, "strerror", None) or type(exc).__name__
         raise RushesError("stage_failed", f"{file.name}: download failed ({reason})", fix="check the network and retry") from None
     finally:
         part.unlink(missing_ok=True)
 
 
-def fetch(slug: str, progress: Progress | None = None) -> Path:
+def fetch(slug: str, progress: Progress | None = None, *, retry: bool = True) -> Path:
     """Explicitly download an example to the user cache, with mirror fallback and atomic verified files."""
     manifest = load_manifest(slug)
     folder = _safe_destination(cache_dir(slug))
@@ -249,7 +259,11 @@ def fetch(slug: str, progress: Progress | None = None) -> Path:
             if not url:
                 continue
             try:
-                _download(url, file, dest, progress)
+                download = partial(_download, url, file, dest, progress)
+                if retry:
+                    retry_download(download, file.name)
+                else:
+                    download()  # the studio can immediately offer its bundled example
                 break
             except RushesError as exc:
                 errors.append(exc)

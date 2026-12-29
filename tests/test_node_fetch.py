@@ -12,6 +12,7 @@ import os
 import re
 import tarfile
 import threading
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -210,6 +211,28 @@ def test_fetch_node_zip_for_windows(server, data_home):
 
 
 @posix_only
+def test_fetch_node_waits_while_windows_holds_the_new_folder(server, data_home, monkeypatch):
+    from rushes import folders
+
+    monkeypatch.setattr(folders, "_on_windows", lambda: True)
+    monkeypatch.setattr(folders, "_sleep", lambda s: None)
+    real, dest, calls = os.rename, tools.private_node_dir(VERSION), []
+
+    def rename(src, dst):
+        if Path(dst) == dest:
+            calls.append(src)
+            if len(calls) < 3:
+                raise PermissionError(13, "Access is denied")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", rename)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("node-top/node.exe", b"MZ")
+    exe = tools.fetch_node(pin=_pin(server, buf.getvalue(), "win-x64", name="node.zip"), plat="win-x64")
+    assert len(calls) == 3 and exe.is_file() and [p.name for p in dest.parent.iterdir()] == [dest.name]
+
+
 def test_fetch_node_replaces_an_incomplete_leftover_folder(server, data_home):
     left = data_home / "node" / VERSION
     (left / "lib").mkdir(parents=True)
@@ -293,7 +316,7 @@ def test_graphics_status_without_any_node(data_home, monkeypatch):
 @posix_only
 def test_doctor_reports_graphics_off_with_the_fix(data_home, old_system_node, monkeypatch, capsys):
     caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, ffmpeg={"present": False}, node="v20.19.2", device_hints=[])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["graphics"]["on"] is False and "Node 20 is too old" in env["data"]["graphics"]["reason"]
@@ -362,3 +385,34 @@ def test_install_with_a_good_node_never_fetches(no_node, monkeypatch, capsys):
     monkeypatch.setattr(tools, "find_node", lambda d=None: ("/usr/bin/node", ""))
     assert main(["tools", "install", "hyperframes", "--json"]) == 0
     assert no_node == ["install"]
+
+
+# ------------------------------------------------------------------------- the tool name defaults to hyperframes
+def test_tools_tool_name_defaults_to_hyperframes(monkeypatch):
+    from rushes.cli import _Parser, build_parser  # noqa: PLC0415
+
+    monkeypatch.setattr(_Parser, "json_mode", False)  # an earlier --json call may have left it on
+
+    for action in ("status", "install"):
+        assert build_parser().parse_args(["tools", action]).tool == "hyperframes"
+        assert build_parser().parse_args(["tools", action, "hyperframes"]).tool == "hyperframes"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["tools", "status", "nope"])
+
+
+def test_tools_status_without_the_tool_name(monkeypatch, capsys):
+    st = {"ok": False, "reason": "not installed", "dir": "/hf", "node": None, "chrome": None, "pin": tools.HYPERFRAMES_PIN}
+    monkeypatch.setattr(tools, "hyperframes_status", lambda: dict(st))
+    assert main(["tools", "status", "--json"]) == 0
+    short = json.loads(capsys.readouterr().out)
+    assert main(["tools", "status", "hyperframes", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == short and short["data"] == st
+    assert main(["tools", "status"]) == 0
+    assert f"hyperframes {tools.HYPERFRAMES_PIN}: not ready: not installed" in capsys.readouterr().out
+
+
+def test_tools_install_without_the_tool_name(no_node, monkeypatch, capsys):
+    monkeypatch.setattr(tools, "find_node", lambda d=None: ("/usr/bin/node", ""))
+    assert main(["tools", "install", "--json"]) == 0
+    assert no_node == ["install"]
+    assert json.loads(capsys.readouterr().out)["data"]["dir"] == "/hf"

@@ -11,18 +11,46 @@ round every segmentation blur). The bokeh stage therefore blurs a **plate** that
   push-pull fill of the frame's own background when there is no plate, e.g. a moving camera), blended over a soft seam.
 
 Arrays: float32 frames (H, W, C) in any one unit, alphas float (H, W) in [0, 1]. numpy, scipy and Pillow only.
+
+Invariants:
+- A softened recovery mask may only read verified background. Test: tests/test_bokeh.py::test_recovered_gap_never_blurs_subject_colour_into_plate
+- Exclude subject colour from the clean plate even where the subject never moves. Test: tests/test_bokeh.py::test_no_subject_colour_in_plate
+- One clean plate only serves a shot whose background keeps its light; a step in the background level (an exposure jump, damaged or black frames) means per-frame fill. Test: tests/test_bokeh.py::test_lighting_steps_are_found_from_the_background_levels
+- One clean plate only serves a shot whose sampled frames show its background wherever they show background; a plate that holds part of the subject (a matte that missed it while it stood still) means per-frame fill. Test: tests/test_bokeh.py::test_the_background_layer_never_shows_the_subject_where_he_is_not
+- Recover visible background in a soft matte gap without changing the opaque subject. Test: tests/test_bokeh.py::test_unseen_plate_fill_does_not_make_a_seam_across_a_bright_background_gap
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy import ndimage as ndi
 
-__all__ = ["HOLE_ALPHA", "clean_plate", "edge_background", "fill_background", "grow_for", "hole_mask", "push_pull", "resize"]
+from ..compute import thread_count
+
+__all__ = [
+    "HOLE_ALPHA",
+    "clean_plate",
+    "edge_background",
+    "fill_background",
+    "frame_agrees",
+    "grow_for",
+    "lighting_steady",
+    "hole_mask",
+    "plate_agrees",
+    "push_pull",
+    "recover_unseen_background",
+    "resize",
+]
 
 HOLE_ALPHA = 0.02  # alpha above this is subject (its colour would show in the plate)
+BAND_ROWS = 32  # rows per thread job of the plate's median
+LIGHT_SPREAD = 0.08  # background levels of one shot may differ by at most this share of their median
+GHOST_DIFF = 0.08  # a visible background pixel this far (share of full level) from the plate is not the plate's
+GHOST_SHARE = 0.001  # more such pixels than this share of the frame: the plate holds something the frame does not
+GHOST_SIZE = 0.02  # ... in patches at least this share of the frame width across (a chair arm that shifts is thinner)
 GROW_SHARE = 0.004  # the hole grows by this share of the frame width (4 px at 960 wide), at least 2 px
 
 
@@ -90,7 +118,32 @@ def push_pull(img: np.ndarray, weight: np.ndarray, levels: int = 12, confidence:
     return out.astype(np.float32)
 
 
-def clean_plate(frames: Iterable[np.ndarray], alphas: Iterable[np.ndarray], grow_px: int | None = None) -> np.ndarray:
+def _hidden_median(F: np.ndarray, hide: np.ndarray) -> np.ndarray:
+    """The median over the frames of ``F`` (N, H, W, C) that ``hide`` (N, H, W) leaves in; every pixel keeps one at
+    least. The values are those of ``np.nanmedian``, which takes ten seconds on one core for a 4K shot's samples: this
+    sorts bands of rows on every core."""
+    out = np.empty(F.shape[1:], F.dtype)
+
+    def band(y: int) -> None:
+        rows = slice(y, y + BAND_ROWS)
+        s = np.where(hide[:, rows, :, None], np.inf, F[:, rows])
+        s.sort(axis=0)
+        n = (~hide[:, rows]).sum(0)[None, ..., None]
+        lo, hi = (np.take_along_axis(s, i, axis=0)[0] for i in ((n - 1) // 2, n // 2))
+        out[rows] = (lo + hi) / F.dtype.type(2)
+
+    with ThreadPoolExecutor(thread_count(), thread_name_prefix="rushes-plate") as pool:
+        list(pool.map(band, range(0, F.shape[1], BAND_ROWS)))
+    return out
+
+
+def clean_plate(
+    frames: Iterable[np.ndarray],
+    alphas: Iterable[np.ndarray],
+    grow_px: int | None = None,
+    *,
+    return_unseen: bool = False,
+):  # noqa: ANN201
     """The shot's background without the subject (H, W, C), from frames and their alphas (same size).
 
     Temporal median where the subject moved (each pixel over the frames on which it was outside the subject's hole;
@@ -101,16 +154,135 @@ def clean_plate(frames: Iterable[np.ndarray], alphas: Iterable[np.ndarray], grow
     if len(A) != len(F) or not len(F):
         raise ValueError(f"clean_plate needs as many alphas as frames ({len(A)} vs {len(F)}), at least one")
     grow = grow_for(F.shape[2]) if grow_px is None else int(grow_px)
-    holes = np.stack([hole_mask(a, grow) for a in A])
+    with ThreadPoolExecutor(thread_count(), thread_name_prefix="rushes-plate") as pool:
+        holes = np.stack(list(pool.map(lambda a: hole_mask(a, grow), A)))
     seen = (~holes).sum(0)
     need = 2 if len(F) >= 4 else 1
     # a pixel never seen keeps its own values (no all-NaN column, so no warning: stages overlap, ADR 0020, and the
     # process-wide warning filters are never swapped); it is not valid below and is filled by push-pull
     hide = holes & (seen > 0)[None]
-    med = np.nanmedian(np.where(hide[..., None], np.nan, F), axis=0)
+    med = _hidden_median(F, hide)
     valid = seen >= need
     med = np.where(valid[..., None], med, 0.0).astype(np.float32)
-    return push_pull(med, valid.astype(np.float32))
+    plate = push_pull(med, valid.astype(np.float32))
+    return (plate, ~valid) if return_unseen else plate
+
+
+def lighting_steady(
+    frames: Iterable[np.ndarray], alphas: Iterable[np.ndarray], grow_px: int | None = None, spread: float = LIGHT_SPREAD
+) -> bool:
+    """Whether the background of the sampled frames keeps one light, so one clean plate can serve them all.
+
+    The level of a frame is the mean luma of the pixels outside the subject's hole. A shot whose level steps or
+    ramps (an exposure jump, a light switched on, black or damaged frames) has a plate that mixes the lightings: the
+    dominant one everywhere and the other where the subject uncovered the background, which shows as a ghost of the
+    subject. Levels spread over more than ``spread`` of their median are not steady."""
+
+    def level(sample: tuple[np.ndarray, np.ndarray]) -> float | None:
+        f, a = (np.asarray(v, np.float32) for v in sample)
+        out = ~hole_mask(a, grow_for(f.shape[1]) if grow_px is None else int(grow_px))
+        return float((f[out].mean(-1) if f.ndim == 3 else f[out]).mean()) if out.any() else None
+
+    with ThreadPoolExecutor(thread_count(), thread_name_prefix="rushes-plate") as pool:
+        levels = [v for v in pool.map(level, zip(frames, alphas, strict=True)) if v is not None]
+    if len(levels) < 2:
+        return True
+    med = max(float(np.median(levels)), 1e-3)
+    return (max(levels) - min(levels)) <= spread * med
+
+
+def plate_agrees(
+    frames: Iterable[np.ndarray],
+    alphas: Iterable[np.ndarray],
+    plate: np.ndarray,
+    grow_px: int | None = None,
+    *,
+    white: float = 1.0,
+) -> bool:
+    """Whether every sampled frame's visible background (outside the subject's hole) is the plate's, so the plate holds
+    nothing of the subject.
+
+    The plate is a median: where the matte missed part of a subject that stood still on most samples, that part is in
+    the plate, and once the subject moves away it shows there as a duplicate of it. The frame then shows background
+    where the plate shows the subject. A sample disagrees when more than `GHOST_SHARE` of the frame differs from
+    the plate by more than `GHOST_DIFF` of ``white`` (the unit's full level) in some channel, counting only patches at
+    least `GHOST_SIZE` of the frame width across: a seated speaker nudges the chair all the time, and those slivers
+    are no duplicate of them."""
+
+    def agrees(sample: tuple[np.ndarray, np.ndarray]) -> bool:
+        f, a = sample
+        grow = grow_for(f.shape[1]) if grow_px is None else int(grow_px)
+        return frame_agrees(f, a, plate, grow, white)
+
+    with ThreadPoolExecutor(thread_count(), thread_name_prefix="rushes-plate") as pool:
+        return all(pool.map(agrees, zip(frames, alphas, strict=True)))
+
+
+def frame_agrees(frame: np.ndarray, alpha: np.ndarray, plate: np.ndarray, grow: int, white: float = 1.0) -> bool:
+    """Apply the same ghost check to an individual frame on a composite worker."""
+    diff = np.abs(np.asarray(frame, np.float32) - np.asarray(plate, np.float32))
+    far = (diff.max(-1) if diff.ndim == 3 else diff) > GHOST_DIFF * white
+    far &= ~hole_mask(np.asarray(alpha, np.float32), grow)
+    side = max(3, round(GHOST_SIZE * plate.shape[1])) | 1
+    return far.mean() <= GHOST_SHARE or _patches(far, side).mean() <= GHOST_SHARE
+
+
+def _patches(on: np.ndarray, side: int) -> np.ndarray:
+    """``ndi.binary_opening(on, np.ones((side, side)))`` for an odd ``side``, one axis at a time: the same mask, with
+    work per pixel that does not grow with ``side``."""
+    kept = ndi.minimum_filter(on.astype(np.uint8), side, mode="constant")
+    return ndi.maximum_filter(kept, side, mode="constant") > 0
+
+
+def recover_unseen_background(
+    frame: np.ndarray,
+    alpha: np.ndarray,
+    plate: np.ndarray,
+    unseen: np.ndarray,
+    grow_px: int | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Put visible background back into an unseen part of a clean plate.
+
+    A plate pixel hidden by the subject in every sample is a push-pull guess. Sometimes a narrow real background gap
+    carries a soft matte lobe on every sample, so the plate calls it hidden and the guess has the wrong brightness.
+    Recover only soft-band pixels below alpha 0.5 whose RGB colour occurs in definite visible background nearby.
+    A Gaussian transition followed by the lens blur avoids exposing the hard edge of the plate's seen/unseen map.
+    A subject-coloured edge does not match that background envelope and keeps the clean plate, so it cannot make a
+    halo; a narrow real gap remains recoverable even when it is close to solid subject on both sides.
+    """
+    I = np.asarray(frame, np.float32)
+    a = np.asarray(alpha, np.float32)
+    p = np.asarray(plate, np.float32)
+    missing = np.asarray(unseen, bool)
+    if a.shape != missing.shape or I.shape[:2] != a.shape or p.shape != I.shape:
+        raise ValueError("recover_unseen_background needs matching frame, alpha, plate and unseen shapes")
+    grow = grow_for(I.shape[1]) if grow_px is None else int(grow_px)
+    candidate = missing & (a >= HOLE_ALPHA) & (a < 0.5)
+    if not candidate.any():
+        return p, False
+    visible = a < HOLE_ALPHA
+    reach = max(6, round(24 * I.shape[1] / 1920))
+    size = (2 * reach + 1, 2 * reach + 1, 1)
+    # only the candidates' surroundings: a filter's value there reads no pixel farther away than ``reach``
+    ys, xs = (np.flatnonzero(candidate.any(ax)) for ax in (1, 0))
+    box = tuple(slice(max(0, int(k[0]) - reach), int(k[-1]) + reach + 1) for k in (ys, xs))
+    I_box, seen = I[box], visible[box][..., None]
+    lo = ndi.minimum_filter(np.where(seen, I_box, np.inf), size)
+    hi = ndi.maximum_filter(np.where(seen, I_box, -np.inf), size)
+    safe = candidate.copy()
+    safe[box] &= np.all((I_box >= lo - 0.05) & (I_box <= hi + 0.05), axis=-1)
+    if not safe.any():
+        return p, False
+    sigma = max(1.0, grow / 2.0)
+    weight = ndi.gaussian_filter(safe.astype(np.float32), sigma, mode="nearest")
+    support = ndi.gaussian_filter(missing.astype(np.float32), sigma, mode="nearest")
+    # Normalise at the hard seen/unseen boundary: when every missing pixel in the kernel is safe, use the current
+    # background fully instead of mixing the bad fill back into the edge. The lens blur supplies the visible seam.
+    weight = np.divide(weight, support, out=np.zeros_like(weight), where=support > 1e-4)
+    # Smoothing spreads confidence across the subject edge. Never sample the frame there.
+    weight[~safe] = 0.0
+    weight = np.clip(weight, 0.0, 1.0)[..., None]
+    return (weight * I + (1.0 - weight) * p).astype(np.float32), True
 
 
 def fill_background(

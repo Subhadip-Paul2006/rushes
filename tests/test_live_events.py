@@ -9,9 +9,11 @@ import pytest
 from PIL import Image
 
 from rushes.contract import RushesError
-from rushes.events import FRAME_EVERY_S, LIVE_WIDTH, Events, check_sequence, validate
+from rushes.events import FRAME_EVERY_S, LIVE_SAFE, LIVE_WIDTH, Events, check_sequence, model_ready, tick, validate
 
 from .conftest import has_ffmpeg
+
+live = pytest.mark.skipif(not LIVE_SAFE, reason="no live frames on Windows: a link in the run folder could lead them out of it")
 
 
 @pytest.fixture
@@ -29,6 +31,37 @@ def _events(sink):
     return [json.loads(x) for x in sink.getvalue().splitlines()]
 
 
+def test_remote_model_startup_is_not_counted_in_progress_rate_or_eta(run):
+    ev, sink, _, clock = run
+    ev.stage_start("matte", "picture")
+    with ev.piece(piece=0, pieces=1, before=0, frames=100, total=100):
+        clock[0] += 30  # child startup and model load
+        model_ready()
+        tick(1, force=True)
+        clock[0] += 2
+        tick(21, force=True)
+    progress = [event for event in _events(sink) if event["type"] == "progress"]
+    assert progress[-1]["fps"] == 10  # 20 frames in 2 s after the first batch
+    assert progress[-1]["eta_s"] == pytest.approx(7.9, abs=0.1)
+
+
+def test_a_stage_the_profile_leaves_off_ends_with_a_valid_skip_and_its_note(run):
+    ev, sink, _, clock = run
+    ev.stage_start("matte", "picture")
+    clock[0] += 0.5  # an off stage still writes its empty record: its secs are not zero
+    ev.done("skip", note="profile: matte.enabled = false")
+    ev.stage_start("render", "derived")
+    ev.done("miss")
+    ev.end_run(True, None)
+    events = _events(sink)
+    for e in events:
+        validate(e)
+    assert check_sequence(events) == []
+    done = [(e["stage"], e["cache"], e.get("note"), e["secs"]) for e in events if e["type"] == "done"]
+    assert done == [("matte", "skip", "profile: matte.enabled = false", 0.5), ("render", "miss", None, 0.0)]
+
+
+@live
 def test_frame_writes_atomic_throttled_jpeg(run):
     ev, sink, out, clock = run
     ev.frame(np.zeros((360, 640, 3), np.uint8))  # outside a stage: nothing
@@ -54,6 +87,7 @@ def test_frame_writes_atomic_throttled_jpeg(run):
     ]
 
 
+@live
 def test_frames_are_kept_for_the_scrub_and_a_new_run_starts_over(run, monkeypatch):
     import rushes.events as E
 
@@ -88,6 +122,7 @@ def test_frame_failure_never_fails_the_run(run, tmp_path):
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+@live
 def test_frame_from_video_with_matte(run, tmp_path):
     ev, sink, out, _ = run
     vid, alpha = tmp_path / "v.mp4", tmp_path / "a.mkv"
@@ -198,6 +233,7 @@ def test_notice_event_validates_and_sits_inside_its_stage(run):
         validate({k: v for k, v in n.items() if k != "message"})
 
 
+@live
 def test_kept_frames_never_follow_a_stage_folder_link(run, tmp_path):
     """work/live/<stage> as a link (to a photo folder, say): the link is replaced by the run's own folder; nothing
     behind it is deleted or written."""
@@ -218,6 +254,7 @@ def test_kept_frames_never_follow_a_stage_folder_link(run, tmp_path):
     ev.done("miss")
 
 
+@live
 def test_kept_frame_replaces_a_link_without_following_it(run, tmp_path):
     ev, sink, out, clock = run
     target = tmp_path / "t.jpg"
@@ -235,6 +272,7 @@ def test_kept_frame_replaces_a_link_without_following_it(run, tmp_path):
     ev.done("miss")
 
 
+@live
 def test_live_frames_never_go_through_a_linked_live_or_work_folder(run, tmp_path):
     """work/live (or work) as a link: nothing is written or deleted behind it; a linked work/live is replaced by the
     run's own folder, a linked work/ turns live frames off (logged), and the run goes on."""
@@ -277,6 +315,7 @@ def test_no_live_frames_where_folders_cannot_be_walked_safely(run, monkeypatch):
     assert not (out / "work" / "live").exists() and not [e for e in _events(sink) if e["type"] == "frame"]
 
 
+@live
 def test_frame_from_a_video_never_blocks_the_caller(run, tmp_path, monkeypatch):
     """A stage's data path (e.g. a remote worker's stream) calls frame(); a slow read-back must not hold it."""
     import threading
@@ -299,3 +338,21 @@ def test_frame_from_a_video_never_blocks_the_caller(run, tmp_path, monkeypatch):
     gate.set()
     ev.wait_live()
     assert (out / "work" / "live" / "matte.jpg").exists()
+
+
+@live
+def test_frame_event_says_whether_captions_are_burned_in(run):
+    ev, sink, out, clock = run
+    ev.stage_start("matte", "picture")
+    ev.frame(np.zeros((36, 64, 3), np.uint8))
+    clock[0] += FRAME_EVERY_S
+    ev.frame(np.zeros((36, 64, 3), np.uint8), captioned=True)
+    clock[0] += FRAME_EVERY_S
+    ev.frame(np.zeros((36, 64, 3), np.uint8), captioned=False)
+    ev.done("miss")
+    ev.end_run(True, None)
+    frames = [e for e in _events(sink) if e["type"] == "frame"]
+    assert ["captioned" in f for f in frames] == [False, True, True]
+    assert [f.get("captioned") for f in frames] == [None, True, False]
+    for f in frames:
+        validate(f)

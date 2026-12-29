@@ -33,9 +33,20 @@ def live(ctx: "Ctx", owner: str) -> bool:
     """True when ``owner``'s overlays belong to this config: the stage is not in ``stages.skip`` and not switched off
     (``<owner>.enabled = false``; the chapter strip uses ``chapters.strip``). A run that starts after it
     (``--from render``, ``--only render``) never re-runs, so never clears, a stage that was turned off: its old file
-    stays on disk but is not composited, keyed or avoided."""
+    stays on disk but is not composited, keyed or avoided. What the approved storyboard shows is drawn even where the
+    profile itself adds nothing of the kind."""
     enabled = ctx.p("chapters.strip", False) if owner == "chapterstrip" else ctx.p(f"{owner}.enabled", True)
-    return owner not in (ctx.p("stages.skip") or []) and enabled is not False
+    if owner == "scenes" and not enabled and (f := _file(ctx, owner)).is_file():  # one written by hand is drawn all the same
+        enabled = any(o.get("reason") == "by hand" for o in _read(f))
+    if owner == "spokentype":
+        enabled = str((ctx.p("graphics.type") or {}).get("where", "off")) != "off"
+    return owner not in (ctx.p("stages.skip") or []) and (enabled is not False or asked(ctx, owner))
+
+
+def asked(ctx: "Ctx", owner: str) -> bool:
+    """Whether the approved storyboard shows something ``owner`` draws (``work/pins/<owner>.json``)."""
+    f = ctx.w("pins") / f"{owner}.json"
+    return f.is_file() and any(a["key"] != "only" for a in read_artifact(f, "pins")["asks"])
 
 
 def files(ctx: "Ctx") -> list[Path]:
@@ -88,14 +99,23 @@ def register(
     reason: str | None = None,
     params: dict | None = None,
     ease: str | None = None,
+    broll: str | None = None,
+    pop: tuple[float, float] | None = None,
+    text_px: float | None = None,
+    credit: dict | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
     still is told apart by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
     ``content`` is the visible element inside ``box`` when the box also holds transparent room (a camera card's soft
-    shadow); qa's safe zone holds ``content``, while caption avoidance and overlap keep using the whole ``box``.
+    shadow); qa's safe zone holds ``content``. Caption avoidance and overlap use the whole ``box`` except for a camera
+    cut-out, whose visible crop is the collision boundary while its shadow may pass behind captions.
     ``style`` is the element's look (a camera's ``rounded``, ``circle`` or ``cutout``); qa lets a ``cutout`` camera stand
-    on the bottom edge.
+    on the bottom edge. ``broll`` names the B-roll overlay this one belongs to (a camera card over a ``screen+cam`` span):
+    qa holds it to that B-roll's opacity while the B-roll fades. ``pop`` is the clip's own eased entrance and exit
+    (``(in, out)`` seconds, `rushes.picture.camoverlay.visibility`), so qa knows its opacity from the plan.
+    ``text_px`` is the smallest text the overlay draws, in output pixels (qa's ``overlay_text_size`` gate).
+    ``credit`` is ``{insert, text}`` of a line that credits one found picture (`rushes.credit.unfound`).
 
     Read-modify-write of the stage's own file: one stage registers at a time."""
     owner = ctx.stage
@@ -129,6 +149,14 @@ def register(
         }
     if ease and ease != "linear" and "fade" in extra:
         extra["fade"]["ease"] = ease  # smoothstep instead of a straight line
+    if broll is not None:
+        extra["broll"] = str(broll)
+    if pop and (pop[0] > 0 or pop[1] > 0):
+        extra["pop"] = {"in": max(0.0, float(pop[0])), "out": max(0.0, float(pop[1]))}
+    if text_px is not None:
+        extra["text_px"] = float(text_px)
+    if credit is not None:
+        extra["credit"] = dict(credit)
     if corner is not None:
         extra["corner"] = str(corner)
     if reason is not None:

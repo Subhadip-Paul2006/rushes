@@ -1,0 +1,241 @@
+"""The desktop workflows: what is signed, where the secrets are, and what is published (docs/desktop.md)."""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import desktop_signing as signing  # noqa: E402
+
+from .test_desktop_scripts import KEY, _minisign  # noqa: E402
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+RELEASE = (WORKFLOWS / "desktop-release.yml").read_text(encoding="utf-8")
+JOBS = yaml.safe_load(RELEASE)["jobs"]
+EVERYTHING = {f"HAS_{n}": "true" for names in signing.GROUPS.values() for n in names}
+
+
+def test_without_secrets_everything_is_skipped_and_nothing_is_wrong():
+    absent = dict.fromkeys(EVERYTHING, "false")
+    for env in ({}, absent):
+        assert signing.plan(env, "") == ({"apple": False, "windows": False, "updates": False}, [])
+
+
+def test_with_every_secret_everything_is_signed():
+    signs, problems = signing.plan(EVERYTHING, "a public key")
+    assert problems == [] and all(signs.values())
+
+
+@pytest.mark.parametrize("group", signing.GROUPS)
+def test_half_a_setup_is_an_error(group):
+    name = signing.GROUPS[group][-1]
+    signs, problems = signing.plan({**EVERYTHING, f"HAS_{name}": "false"}, "a public key")
+    assert not signs[group]
+    assert any(name in p for p in problems)
+
+
+def test_the_two_halves_of_the_update_key_belong_together():
+    assert any("pubkey" in p for p in signing.plan(EVERYTHING, "")[1])
+    # a fork or a branch has the public key of this repository and no private one: it builds and does not publish
+    assert signing.plan({}, "a public key") == ({"apple": False, "windows": False, "updates": False}, [])
+
+
+def test_the_update_key_alone_is_a_complete_setup():
+    only = {k: v for k, v in EVERYTHING.items() if "TAURI" in k}
+    assert signing.plan(only, "a public key") == ({"apple": False, "windows": False, "updates": True}, [])
+
+
+def test_the_workflow_and_the_docs_name_the_same_secrets():
+    names = {n for group in signing.GROUPS.values() for n in group}
+    assert set(re.findall(r"secrets\.(\w+)", RELEASE)) == names
+    assert set(re.findall(r"HAS_(\w+):", RELEASE)) == names
+    docs = (ROOT / "docs" / "desktop.md").read_text(encoding="utf-8")
+    assert [n for n in sorted(names) if f"`{n}`" not in docs] == []
+
+
+def test_no_other_desktop_workflow_has_a_secret():
+    for name in ("desktop-ci.yml", "desktop-rollout.yml"):
+        assert "secrets." not in (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+def test_only_a_tag_with_the_update_key_is_published():
+    for job in ("publish", "publish-mac"):  # no always() or !cancelled(): a failed need stops both
+        assert JOBS[job]["if"] == "github.ref_type == 'tag' && needs.plan.outputs.updates == 'true'"
+    writers = [j for j, job in JOBS.items() if job["permissions"].get("contents") == "write"]
+    assert writers == ["publish", "publish-mac"]
+    # the secrets are in an environment that only tags use
+    for job in ("plan", "app", "mac"):
+        assert JOBS[job]["environment"] == "${{ github.ref_type == 'tag' && 'desktop-signing' || '' }}"
+
+
+def test_the_app_is_built_from_the_releases_own_wheel():
+    wheel = next(s for s in JOBS["wheel"]["steps"] if s.get("name") == "The release's own wheel")
+    assert "gh release download" in wheel["run"] and "sha256sum --check" in wheel["run"]
+    assert any("desktop_stage.py --wheel dist/" in s.get("run", "") for s in JOBS["app"]["steps"])
+    ours = {i["triple"] for job in ("app", "mac") for i in JOBS[job]["strategy"]["matrix"]["include"]}
+    import desktop_manifest  # noqa: PLC0415
+
+    assert ours == set(desktop_manifest.PLATFORMS), "latest.json needs a file for each platform"
+
+
+def test_every_installer_is_installed_and_started_before_it_is_released():
+    steps = [s.get("name") for s in JOBS["app"]["steps"]]
+    assert (
+        steps.index("Install it as people do")
+        < steps.index("The first start shows the studio")
+        < steps.index("The names people download")
+    )
+    start = next(s for s in JOBS["app"]["steps"] if s.get("name") == "The first start shows the studio")
+    assert "scripts/desktop_smoke.py" in start["run"] and "if" not in start and "continue-on-error" not in start
+    assert "app" in JOBS["publish"]["needs"] and JOBS["mac"]["steps"] == JOBS["app"]["steps"]
+
+
+def test_the_release_does_not_wait_for_a_mac():
+    systems = {job: {i["os"] for i in JOBS[job]["strategy"]["matrix"]["include"]} for job in ("app", "mac")}
+    assert systems == {"app": {"ubuntu-22.04", "windows-latest"}, "mac": {"macos-15"}}
+    assert JOBS["publish"]["needs"] == ["plan", "app"], "Linux and Windows are required, the Mac is not"
+    assert set(JOBS["publish-mac"]["needs"]) == {"plan", "app", "mac", "publish"}
+    assert JOBS["publish-mac"]["steps"] == JOBS["publish"]["steps"]
+
+
+MANIFEST = (
+    "import json,sys\nopen('args','w').write(' '.join(sys.argv[1:]))\n"
+    "open('out/latest.json','w').write(json.dumps({'rollout':{'percent':10},'platforms':{}}))\n"
+)
+
+
+def _publish(tmp_path, have: dict[str, str], ours: dict[str, str], before: str = "", manifest: str = MANIFEST):
+    """Run the shell steps of `publish` against a release with the files ``have``; returns what was uploaded, in order."""
+    out, bin_ = tmp_path / "out", tmp_path / "bin"
+    out.mkdir()
+    bin_.mkdir()
+    (tmp_path / "scripts").mkdir()
+    for name, text in ours.items():
+        (out / name).write_text(text)
+    # stand-ins: gh keeps a list of uploads, the manifest script writes down its arguments, Tauri "signs"
+    assets = "".join(f"{n} sha256:{hashlib.sha256(t.encode()).hexdigest()}\n" for n, t in have.items())
+    (tmp_path / "assets").write_text(assets)
+    (tmp_path / "old.json").write_text(before)
+    (bin_ / "gh").write_text(
+        '#!/bin/bash\ncase "$2" in view) cat assets;; upload) echo "${4##*/}" >> uploads;;'
+        ' download) cp old.json "${@: -1}";; *) exit 9;; esac\n'
+    )
+    (bin_ / "node").write_text('#!/bin/bash\necho c2ln > "${@: -1}.sig"\n')
+    for tool in bin_.iterdir():
+        tool.chmod(0o755)
+    (tmp_path / "scripts" / "desktop_manifest.py").write_text(manifest)
+    env = {
+        "PATH": f"{bin_}:{os.environ['PATH']}",
+        "TAG": "v1.2.3",
+        "PERCENT": "10",
+        "GITHUB_REPOSITORY": "a/b",
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }
+    steps = [s for s in JOBS["publish"]["steps"] if s.get("id") == "before" or "steps.before" in s.get("if", "")]
+    for step in steps:
+        if "if" in step and "go=true" not in (tmp_path / "output").read_text():
+            continue
+        if "run" in step:
+            subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    uploads = tmp_path / "uploads"
+    return uploads.read_text().split() if uploads.exists() else []
+
+
+WINDOWS_LINUX = {"Rushes-linux-x86_64.AppImage": "l", "Rushes-linux-x86_64.deb": "d", "Rushes-windows-x64.msi": "w"}
+bash = pytest.mark.skipif(sys.platform != "linux", reason="the steps run on Linux")
+
+
+@bash
+def test_without_the_mac_the_checksums_and_the_upload_work(tmp_path):
+    done = _publish(tmp_path, {"rushes-1.2.3.tar.gz": "x"}, WINDOWS_LINUX)
+    assert done[-1] == "latest.json" and set(WINDOWS_LINUX) < set(done)
+    sums = (tmp_path / "out" / "SHA256SUMS-desktop.txt").read_text().splitlines()
+    assert [line.split()[1] for line in sums] == sorted(WINDOWS_LINUX)
+    assert "--before" not in (tmp_path / "args").read_text()
+
+
+@bash
+def test_the_mac_later_adds_its_file_and_leaves_the_others(tmp_path):
+    there = {**WINDOWS_LINUX, "SHA256SUMS-desktop.txt": "old", "latest.json": "{}"}
+    done = _publish(tmp_path, there, {**WINDOWS_LINUX, "Rushes-macos-arm64.dmg": "m"}, "{}")
+    assert done == [
+        "Rushes-macos-arm64.dmg",
+        "SHA256SUMS-desktop.txt",
+        "SHA256SUMS-desktop.txt.minisig",
+        "latest.json",
+    ]
+    assert "Rushes-macos-arm64.dmg" in (tmp_path / "out" / "SHA256SUMS-desktop.txt").read_text()
+    assert "--before before.json" in (tmp_path / "args").read_text()
+
+
+@bash
+def test_a_run_without_the_mac_leaves_a_release_that_has_it_alone(tmp_path):
+    assert _publish(tmp_path, {**WINDOWS_LINUX, "Rushes-macos-arm64.dmg": "m"}, WINDOWS_LINUX) == []
+    assert "nothing changed" in (tmp_path / "summary").read_text()
+
+
+def test_staging_has_tomllib_on_the_linux_builder():
+    ci = (WORKFLOWS / "desktop-ci.yml").read_text(encoding="utf-8")
+    for workflow in (ci, RELEASE):
+        assert "uv run --no-project --python 3.13 python scripts/desktop_stage.py" in workflow
+
+
+def _again(results: dict[str, str]) -> set[str]:
+    """What GitHub starts for "re-run failed jobs": those that failed or were cancelled, and every job that needs them."""
+    todo = {job for job, result in results.items() if result in ("failure", "cancelled")}
+    while more := {j for j, job in JOBS.items() if j not in todo and todo & set(_needs(job))}:
+        todo |= more
+    return todo
+
+
+def _needs(job: dict) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
+
+
+def test_another_try_for_the_mac_starts_nothing_that_is_out_already():
+    first = dict.fromkeys(("plan", "wheel", "app", "publish"), "success") | {"mac": "cancelled"}
+    assert _again(first) == {"mac", "window", "publish-mac", "again"}  # `window` is skipped on a tag
+    assert "pypi" not in yaml.dump(JOBS).lower()
+
+
+def test_a_run_without_a_machine_asks_for_another_try():
+    job = JOBS["again"]
+    assert job["if"].startswith("always() && contains(needs.*.result, 'cancelled') && ")
+    assert "github.ref_type == 'tag' || github.ref == 'refs/heads/main'" in job["if"]
+    assert set(job["needs"]) == set(JOBS) - {"plan", "wheel", "again"}, "the last job of the run"
+    assert job["permissions"] == {"actions": "write"} and "environment" not in job
+    text = (ROOT / ".github" / "workflows" / "no-runner-retry.yml").read_text(encoding="utf-8")
+    inputs = yaml.safe_load(text)[True]["workflow_dispatch"]["inputs"]
+    assert set(re.findall(r"-f (\w+)=", job["steps"][0]["run"])) == set(inputs)
+
+
+@bash
+@pytest.mark.parametrize("share", [0, 50, 100])
+def test_the_second_publishing_job_adds_the_mac_and_nothing_else(tmp_path, share):
+    """The steps as they are, with the real manifest script, on a release that has Linux and Windows since the first try."""
+    assert JOBS["publish-mac"]["steps"] == JOBS["publish"]["steps"]
+    signed = _minisign(KEY, True)
+    first = WINDOWS_LINUX | {f"Rushes-{n}.sig": signed for n in ("linux-x86_64.AppImage", "windows-x64.msi")}
+    mac = {"Rushes-macos-arm64.dmg": "m", "Rushes-macos-arm64.app.tar.gz": "t", "Rushes-macos-arm64.app.tar.gz.sig": signed}
+    conf = tmp_path / "desktop" / "src-tauri" / "tauri.conf.json"
+    conf.parent.mkdir(parents=True)
+    conf.write_text(json.dumps({"plugins": {"updater": {"pubkey": _minisign(KEY, False)}}}))
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.3] - x\n\nNew.\n")
+    before = json.dumps({"version": "1.2.3", "rollout": {"percent": share}, "platforms": {}})
+    there = {**first, "SHA256SUMS-desktop.txt": "old", "latest.json": before}
+    script = (ROOT / "scripts" / "desktop_manifest.py").read_text(encoding="utf-8")
+    done = _publish(tmp_path, there, first | mac, before, script)
+    assert set(done) == set(mac) | {"SHA256SUMS-desktop.txt", "SHA256SUMS-desktop.txt.minisig", "latest.json"}
+    now = json.loads((tmp_path / "latest.json").read_text())
+    assert now["rollout"] == {"percent": share} and len(now["platforms"]) == 3

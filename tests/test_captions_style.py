@@ -1,11 +1,11 @@
-"""#48: the default caption style reads over any background (bold, soft outline and shadow; an optional translucent
-box), stays understated (white text, no karaoke colours) and the placement box accounts for the heavier weight."""
+"""Bold running captions with a crisp outline and optional box or keyword marks."""
 
 import tomllib
 
 import pytest
 
 from rushes import profiles as P
+from rushes.render.compose import ass_filter
 from rushes.stages.captions import build_subs
 
 from .conftest import has_ffmpeg
@@ -21,16 +21,16 @@ def _subs(**kw):
     return build_subs([ws], {"captions": cap, "brand": {}}, 1920, 1080)
 
 
-def test_default_style_is_bold_with_soft_outline_and_shadow():
+def test_default_style_is_bold_with_crisp_outline():
     cap = _base_captions()
     assert cap["bold"] is True and cap["box"] == 0.0
-    assert cap["size"] >= 0.05 and cap["outline"] >= 0.05 and cap["shadow"] > 0
+    assert cap["size"] >= 0.05 and 0 < cap["outline"] <= 0.05 and cap["shadow"] == 0
     subs = _subs()
     st = subs.styles["Cap"]
     assert st.bold and st.borderstyle == 1
-    assert st.outline >= 2.5 and st.shadow >= 2.5  # px at 1080p: a real edge, not a hairline
+    assert st.outline == 4.2 and st.shadow == 0 and st.outlinecolor.a == 0
     assert (st.primarycolor.r, st.primarycolor.g, st.primarycolor.b) == (255, 255, 255)
-    assert all("\\blur" in ev.text for ev in subs)  # the outline and shadow are soft, never a hard sticker edge
+    assert all("\\blur" not in ev.text for ev in subs)
 
 
 def test_box_option_is_a_translucent_box():
@@ -83,7 +83,7 @@ def test_default_style_keeps_a_dark_edge_over_a_white_frame(tmp_path):
     subs.save(str(ass))
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=1920x1080:r=25:d=2", "-ss", "1.0"]
-        + ["-vf", f"ass={ass}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        + ["-vf", ass_filter(ass, None), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
         capture_output=True,
         check=True,
     ).stdout
@@ -93,3 +93,49 @@ def test_default_style_keeps_a_dark_edge_over_a_white_frame(tmp_path):
     ys, xs = np.nonzero(img < 250)
     x, _y, w, _h = cue_box({"lines": ["But it turns out."]}, cap["position"], cap, 1920, 1080)
     assert xs.min() >= x * 1920 - 8 and xs.max() <= (x + w) * 1920 + 8  # the estimate covers the rendered text
+
+
+# ------------------------------------------------------------------------------------------------- accent words
+ACC = "{\\1c&H004DD3FF&}"  # the emphasis yellow #FFD34D in ASS (BGR) when no brand accent is set
+
+
+def _said(text: str) -> list[list]:
+    return [[i * 0.4, i * 0.4 + 0.3, w] for i, w in enumerate(text.split())]
+
+
+def _accent_text(text: str, **kw) -> str:
+    cap = _base_captions() | {"place": "off", "max_chars": 60, "highlight": "keywords"} | kw
+    return build_subs([_said(text)], {"captions": cap, "brand": {}}, 1920, 1080).events[0].text
+
+
+def test_keyword_marks_are_empty_by_default():
+    assert "\\1c" not in _accent_text("over 2 degrees since the 19th century")
+
+
+def test_accent_numbers_colours_digits_and_number_words():
+    t = _accent_text("over two degrees, about 10 more", accent_numbers=True)
+    assert f"{ACC}two" in t and f"{ACC}10" in t
+    assert f"{ACC}over" not in t and f"{ACC}degrees," not in t and f"{ACC}more" not in t
+
+
+def test_accent_words_colour_whole_phrases_case_insensitively():
+    t = _accent_text("a fifth of an Ice Age, in reverse", accent_words=["a fifth", "ice age"])
+    for w in ("a", "fifth", "Ice", "Age,"):
+        assert f"{ACC}{w}" in t
+    assert f"{ACC}of" not in t and f"{ACC}reverse" not in t
+
+
+def test_accent_uses_the_brand_accent_and_one_event_per_cue():
+    cap = _base_captions() | {"place": "off", "highlight": "keywords", "accent_numbers": True}
+    subs = build_subs([_said("about 10 degrees")], {"captions": cap, "brand": {"accent_color": "#00FF00"}}, 1920, 1080)
+    assert len(subs.events) == 1 and "{\\1c&H0000FF00&}10" in subs.events[0].text
+
+
+def test_cue_records_name_the_accented_words():
+    from rushes.stages.captions import cue_records
+
+    chunks = [_said("about 10 degrees"), _said("in reverse")]
+    cap = {"accent_numbers": True, "accent_words": []}
+    recs = cue_records(chunks, [], 60, 2, accent=cap)
+    assert recs[0]["accents"] == [1] and "accents" not in recs[1]
+    assert all("accents" not in r for r in cue_records(chunks, [], 60, 2))  # off: the records are as before

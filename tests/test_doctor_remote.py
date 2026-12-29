@@ -4,6 +4,7 @@ reasons when it is not used, never the token or URL credentials (clean-install f
 from __future__ import annotations
 
 import json
+import sys
 import threading
 
 import pytest
@@ -29,7 +30,7 @@ class Running:
         self.health_calls = 0
         real = worker.health
 
-        def counted() -> dict:
+        def counted(wait_s=None) -> dict:  # noqa: ANN001, ARG001 - always the whole answer
             self.health_calls += 1
             return real()
 
@@ -63,7 +64,7 @@ def worker_factory(tmp_path):
 @pytest.fixture
 def cpu_box(monkeypatch):
     caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, ffmpeg={"present": False}, node="", device_hints=[])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     for k in ("RUSHES_REMOTE_URL", "RUSHES_REMOTE_TOKEN", "RUSHES_REMOTE_TOKEN_FILE", "RUSHES_REMOTE_WAKE"):
         monkeypatch.delenv(k, raising=False)
 
@@ -188,7 +189,7 @@ def test_doctor_unreachable_worker_never_prints_credentials_and_never_wakes(matt
     woke = tmp_path / "woke"
     monkeypatch.setenv("RUSHES_REMOTE_URL", "http://alice:s3cret-pass@127.0.0.1:9/rushes?key=k3y#frag")
     monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
-    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"touch {woke}")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"\"{sys.executable}\" -c \"open(r'{woke}', 'w')\"")
     monkeypatch.setenv("RUSHES_REMOTE_WAKE_TIMEOUT", "0.3")
     monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "200")
     main(["doctor", "--json"])

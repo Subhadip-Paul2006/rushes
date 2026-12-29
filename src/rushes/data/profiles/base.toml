@@ -20,27 +20,46 @@ codec = "h264"
 quality = 20
 max_memory_gb = 0
 remote = "auto"
+missing = "fallback"
+reserve = "run"
 remote_families = []
 remote_busy = "wait"
 remote_wait_max = 1800
 remote_cold_start_s = 90
+
+[hardware.where]
+transcribe = "auto"
+analyze = "auto"
+matte = "auto"
+skin = "auto"
+bokeh = "auto"
+thumbnails = "auto"
+render = "auto"
 
 [plugins]
 allow = []
 
 [cache]
 range_max_gb = 20
+take_ranges_max_gb = 5
 
 [models]
 auto_fetch_core = false
 
 [ingest]
 main = ""
+clips = ""                   # several recordings to join in name order, e.g. "line*"
 cam = ""
 cam_as_main_when_alone = false
 audio = ""
 audio_track = "auto"
 sync = "xcorr"
+
+[rushes.main]
+video_delay_ms = "auto"
+
+[rushes.cam]
+video_delay_ms = "auto"
 
 [analyze]
 fps = 5
@@ -50,8 +69,12 @@ workers = 0
 [transcribe]
 engine = "auto"
 model = "small"
+english_only = true  # English takes load small.en (tiny/base/small/medium)
 whisper_cpp_model = ""
 language = "en"
+sign_names = true  # use repeated camera signs for English names with rushes[ocr]
+vocabulary = []  # names and terms sent to the recogniser (with lint.proper spellings)
+batched = "auto"  # faster-whisper batched decoding over padded speech clips: auto = CUDA only
 sentence_gap = 1.6
 verbatim = "auto"
 align = "auto"
@@ -70,6 +93,8 @@ editor_phrases = [
   "\\bredo (that|this)\\b",
 ]
 cut_fragments = false
+script = ""                  # a text file in the take folder, one line each: keep one take per line
+script_pick = "last"         # or best
 llm = false
 
 [plan]
@@ -79,17 +104,45 @@ chapter_min_gap = 10.0
 min_chapters = 3
 llm = true  # the model tier proposes when one exists (llm.provider = auto: a local server only if one answers)
 
+[scenes]
+enabled = false
+most = 3
+apart_s = 20.0
+style = "paper"     # paper | ink: pictures of the things from the image service of [generate]; icons: line icons
+llm = false
+paper = "#f4efe4"
+ink = "#1b1813"
+accent = ""
+fonts = "clean"
+
 [chapters]
 strip = false
 strip_corner = "top-left"
+strip_screen_corner = "bottom-left"
+strip_duration = 3.5
 strip_style = "pill"
 
 [cut]
 engine = "words"
+target_s = 60.0              # highlights engine: the length of the edit
+shot_min_s = 2.0
+shot_max_s = 6.0
+on_beat = "auto"             # highlights engine: cuts on the beat of the music when the edit has no speech
+include = []                 # highlights engine: [[start, end], ...] seconds that are always in the edit
+selector = "off"             # earned-value: drop sentences that do not pay for their screen time (opt-in)
+selector_density = 0.015
+selector_target_s = 0.0      # earned-value: about this long (s); 0 = no target
+cold_open = "off"            # auto: copy the strongest line from later in the take to the head; or a phrase from it
+cold_open_max_s = 12.0
+split_edits = "off"          # J-cuts and L-cuts: subtle or strong; the sound leads or trails the picture a little at a cut
+straight_joins = []          # ids of joins that stay straight all the same
+voice_lead_frames = 0        # the voice starts this many frames before a new picture (b-roll, card, layout); negative: trails
 max_pause = 0.9              # a natural rhythm, not maximum tightness: shorter pauses stay as spoken
+loud_moments = true          # words engine: a wait in which something much louder than the voice happens stays in
+loud_max_s = 8.0             # and at most this long, from where the sound rises
 pre_roll = 0.35
 post_roll = 0.45
-lead_in = 0.8                # a beat of room before the first word; the video never starts on the first breath
+lead_in = 0.25               # a beat of room before the first word; the video never starts on the first breath
 tail = 0.7                   # and after the last word
 lead_pad = true              # no room before the first word in the source: hold its first picture for the rest of the beat
 key_pause = 1.1              # after a key point a pause up to this stays whole
@@ -105,6 +158,7 @@ repeats = "keep"
 false_starts = "keep"
 filler_words = []
 max_false_start_words = 5
+max_restart_words = 8
 min_trim = 0.12
 min_gap = 0.2
 
@@ -114,6 +168,8 @@ secrets = true
 pii = true
 words = []
 ocr = false
+ocr_step = 3.0
+ocr_scene = 0.04
 redact = true
 redact_pad = 0.01
 on_hit = "fail"
@@ -127,10 +183,14 @@ fit = "pad"
 denoise = "off"
 lut = ""
 eq = ""
+exposure = "auto"
+match_max_stops = 0.9
+exposure_strength = 1.0
 plugins = []
 
 [camoverlay]
 enabled = false
+consistent = true
 style = "rounded"
 corner = "auto"
 size = 0.22
@@ -142,6 +202,7 @@ min_dwell = 4.0
 hide_busy = 0.25
 morph_s = 0.35
 shadow = true
+keep_foreground = "auto"
 
 [audio]
 target_lufs = "platform"     # the first listed platform's loudness_reference_lufs (youtube: -14)
@@ -151,11 +212,16 @@ denoise = "auto"
 compress = true
 deess = false
 music = ""
+music_start_s = -1.0
+music_end = "fade"
 music_duck_db = 18.0
+music_generate = ""
+music_generate_s = 60.0
 chain = "voice"
 eq = []
 deplosive = true
 expander = true
+breaths_db = 0.0             # lower breaths, clicks and bumps in word gaps; spoken formats turn it on at 9 dB
 deesser = true
 level_lra = 0.0              # timed phrase gain riding; spoken formats turn it on at 4 LU
 air_db = 0.0                 # optional 10 kHz shelf; 1-2 dB when wanted
@@ -182,28 +248,42 @@ music_where = "all"
 bookend_max_s = 20.0
 music_under_db = 20.0
 music_gap_db = 12.0
+music_start = -1.0           # where in its track the music starts (s); -1 = automatic
 beat_align = false
 ambience = "none"
 ambience_db = -58.0
+peak_dip_db = 0.0            # dip the music bed before the top-salience moment; music profiles set 8 dB
 sfx = "off"
 sfx_on = ["graphics"]
+sfx_family = "off"
+sfx_density = "sparse"
 sfx_max_per_min = 1
 sfx_mute = []
+sfx_source = "auto"
+sfx_character = "neutral"
 
 [matte]
 enabled = false
 engine = "matte/birefnet"
+stride = "auto"
 refine = "off"
 
 [matte.params]
 model = "auto"
+precision = "auto"
+cuda_algo = "exhaustive"
+trt = false
 temporal = 0.6
 
 [skin]
 enabled = false
-strength = 0.5
+rushes = "auto"
+strength = 0.3
+feather = 0.015
 redness = 0.7
 protect_beard = false
+work_height = 0      # lines; 0 = the source size. 1080: a 4K source is retouched at 1080 lines, applied at 4K
+device = "auto"
 
 [bokeh]
 enabled = false
@@ -217,14 +297,37 @@ engine = "depth/flat"
 
 [broll]
 enabled = true
+library = ""
 max_per_min = 2.0
 min_gap_s = 15.0
 lead_s = 0.2
 merge_gap_s = 2.0
 join_guard_s = 0.3
-transition_s = 0.4
+min_on_screen_s = 2.5
+transition_s = 0.2
+fit = "auto"
+push_in = 1.06
+static_motion = 10.0
+max_static_s = 3.0
+focus_fill = 0.7
+focus_max_scale = 3.0
+focus_speed = 0.8
+focus_min_phone_px = 180.0
+screen = "flat"
+screen_max_tilt_deg = 8.0
 
 [broll.inserts]
+
+[transitions]
+style = "dissolve"
+min_match = 0.45
+match_frames = 12
+# the house default per join kind: { style = "none" | "dissolve", duration_s }; {} = the older key
+# B-roll also supports dip, whip, zoom and slide. An omitted style inherits transitions.style.
+broll_in = {}
+broll_out = {}
+layout = {}
+bumper = {}
 
 [layout]
 enabled = false
@@ -251,8 +354,20 @@ demo = ["here", "click", "you can see", "as you can see", "over here", "right he
 cta = ["subscribe", "thanks for watching", "thank you for watching", "let me know", "in the comments", "see you", "next video", "in the description", "hit the bell", "leave a comment"]
 visual = ["according to", "quote", "for example", "step one", "number one", "percent", "the chart", "the graph"]
 
+[screen]
+source = "auto"
+reframe = "auto"
+max_zoom = 2.5
+max_upscale = 1.3  # high-DPI sources only: a small capped upscale past the max_zoom cap reads better than a sparse view
+crop_chrome = "auto"
+
 [moves]
 style = "subtle"
+cover_screen_cuts = true
+flow = true
+min_cut_step = 0.12
+close_up = 1.0  # 1 = off; 1.15 to 1.35 = a held close-up on a key point at a cut
+idle_s = 0.0
 max_per_min = 0.0
 min_gap_s = 0.0
 min_salience = 0.0
@@ -269,43 +384,69 @@ sources = []
 
 [graphics]
 enabled = false
-engine = "graphics/hyperframes"
+engine = "auto"  # Cinetic where it is installed, else HyperFrames
 style = "clean"
-lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
-link_cards = true
-chapter_cards = true
+lower_third = { template = "", at = "first_sentence", title = "", subtitle = "" }
+link_cards = false
+chapter_cards = false
+phrase_cards = false
+type = { entrance = "words", accent = "none" }
 subscribe = false
 end_card = { template = "", title = "", subtitle = "" }
+credit = { text = "", place = "bottom", size = 30.0, when = "with_source", main = false, found = false }
+end_screen = { layout = "none", side = "auto", hold = 12.0, title = "", subtitle = "", background = "auto" }
+backdrop = "plain"
+avoid_text = true
+title_card = { template = "", title = "", subtitle = "", hold = 0.0 }
 min_gap = 20.0
 hold = 5.0
+logo_dir = ""
+logo_hold = 3.0
 
 [graphics.links]
+
+[graphics.logos]
+
+[graphics.callouts]
+
+[graphics.quotes]
 
 [captions]
 mode = "running"
 burn = true
-clean_repeats = true
+clean_repeats = false
 style = "clean"
+highlight = "spoken"
+keyword_colour = ""  # highlight = both: the keywords' colour; empty = a light tint opposite the accent
+animate = "none"     # how a cue enters: none / fade / pop / bounce / rise
+case = "as_spoken"   # burned-in letter case: as_spoken / upper / lower (cue files stay as spoken)
+show = "cue"         # cue = the phrase; word = only the spoken word, one at a time
 max_chars = 32
 lines = 1
-size = 0.05          # v0.3: heavier and a touch larger, readable over bright windows (was 0.045, regular weight)
-position = 0.915
-outline = 0.05       # soft (blurred) dark outline, a share of the font size (was 0.035)
+size = 0.078
+position = 0.879
+outline = 0.05       # crisp stroke as a share of the font size
 bold = true
-shadow = 0.06        # soft drop shadow depth, a share of the font size
+shadow = 0.0
 box = 0.0            # translucent box behind each line: its opacity, 0 = none
 srt = true
 vtt = true
-max_cps = 17.0
-min_duration = 0.83
+max_cps = 28.0
+min_duration = 0.5
 max_duration = 7.0
-min_gap_frames = 2
+min_gap_frames = 0
 pause_split = 0.5
-max_late = 0.25
-place = "auto"
+max_late = 0.0
+place = "band"       # captions keep one position; everything else keeps out of the caption band
+over_faces = false   # true: captions may cover a face at this position; the check only warns
 candidates = [0.82, 0.7, 0.16]
 busy = 0.06
-halo_above = 150
+halo_above = 255     # lower to opt into a halo
+scrim = "off"
+scrim_busy = 0.12    # strong-edge share in the cue box above which auto draws the scrim (a speaker band: ~0.05)
+scrim_opacity = 0.55
+accent_numbers = false
+accent_words = []
 emphasis_build = false
 emphasis_overlays = false
 emphasis_max_per_min = 2.0
@@ -314,13 +455,29 @@ emphasis_min_gap = 20.0
 [intro]
 place = "after_hook"
 
+[montage]
+source = ""         # off: a folder of clips and stills, or "runs" (the take's earlier outputs)
+max_tiles = 64
+resolve_to = ""     # an SVG or PNG mask the wall resolves into; empty = none
+tilt = false
+seed = 0
+
 [render]
 width = 1920
 height = 1080
 fps = 0.0
+upscale = false     # a smaller source renders at its own size (no upscaling); true keeps width x height
 audio_bitrate = "384k"
 intro = ""
 outro = ""
+bumper_transition_s = 0.3
+watermark = false             # a brand mark in a corner of the video (never over the stings)
+watermark_image = ""          # empty = the brand logo
+watermark_corner = "top-right"
+watermark_size = 0.1          # width as a share of the frame's short side
+watermark_opacity = 0.8
+watermark_start = 0.0         # seconds of the delivered video
+watermark_end = 0.0           # 0 = to the end
 export_timeline = true
 mezzanine = "ffv1"
 keep_mezzanine = false
@@ -330,11 +487,21 @@ loudness_tolerance = 1.0
 max_true_peak = "platform"   # the first listed platform's true_peak_dbtp (youtube: -1.0)
 max_black = 0.5
 max_freeze = 0.0
+max_freeze_speech_s = 0.5
 av_sync_ms = 100.0
 max_pause = 1.2
+min_lead_s = 0.1
 min_tail_s = 0.3
+card_reading_margin_s = 0.3   # card_reading_time: seconds on top of a card's characters at captions.max_cps
+end_card_must_read = false    # true: an end card too short to read fails the run (cards only warn)
+end_card_over_speech = false  # true: speech under the end card is a warning, not a failure
+max_subject_step = 18.0
+tail_max_jump = 3.0
+caption_min_contrast = 4.5
+caption_legible_contrast = 3.0  # caption_legibility: text vs the brightest detail under a busy cue, after its scrim
 contact_sheet = true
-warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is informational, not a gate)
+warn_only = ["pause_floor", "screen_readable"]  # readability warns; visible OS/browser chrome still fails
+expect_features = []  # e.g. ["broll", "music", "moves.push-in"]: a missing one is a qa warning
 min_crest = 9.0
 max_limiter_share = 0.05
 max_pause_floor = -55.0
@@ -344,7 +511,16 @@ max_boom = -6.0
 matte_stability = 0.010
 matte_min_area = 0.02
 overlay_margin = 0.02
+overlay_min_variance = 20.0
+overlay_min_edge_density = 0.004
+max_static_s = 0.0              # static_stretch: longest stretch with no picture change, s (0 = off; creator edits ~20)
+retranscribe = false            # master_speech: transcribe the master again and compare it with the plan
+max_word_shift_frames = 6.0     # master_speech_timing: most frames a word may be heard from its planned time
+reocr_step = 1.0                # privacy_reocr: with [scan] ocr on, re-read the master every N s (0 = off)
+min_text_px = 30.0              # overlay_text_size: smallest overlay text, px at 1080 lines (scaled)
 min_vmaf = 90.0
+min_align_coverage = 0.9
+max_align_spread = 1.0
 
 [package]
 llm = true
@@ -360,12 +536,57 @@ title_max = 100
 count = 3
 width = 1280
 height = 720
-text = "auto"
-max_words = 4
-engine = "auto"
-templates = ["thumbnail/split", "thumbnail/text-behind", "thumbnail/screen-callout"]
-face_range = [0.20, 0.55]
-min_contrast = 4.5
+presenter_source = "auto"
+subject_still = []
+provider_plate = true
+broll_plates = true            # the edit's own B-roll as background plates (face-led design)
+max_candidates = 120
+work_height = 0                # lines; 0 = no limit. 1080: candidates scored at 1080 lines, the picks re-read at full size
+skin_finish = 0.18
+min_phash_distance = 10
+min_eye_open = 0.92
+max_pucker = 0.15
+max_mouth_open = 0.08
+min_face_sharpness = 0.85
+max_edge_halo = 3.0
+defringe_px = 40.0
+style = "face"
+
+[thumbnails.band]
+position = "auto"
+series_text = ""
+accent = "auto"
+
+[thumbnails.poster]         # style = "poster": one real frame, one to three big words on it
+look = "bold"               # bold / outline / thin
+text = ""                   # a fixed headline, accent words in *asterisks*; empty = the creative headline
+max_words = 3
+font = ""                   # anton / inter / a font file / an installed family; empty = the brand font, else the look's
+position = "auto"
+accent = "auto"
+crop = "frame"              # frame / detail (a close-up on the busiest part)
+number = ""                 # a corner badge, e.g. a step number
+
+[thumbnails.creative]
+provider = "auto"
+send_frames = false
+timeout_s = 300.0
+
+[thumbnails.judge]           # pairwise judge: rules always, a local-first model's verdict as validated advice
+provider = "auto"
+send_frames = false
+timeout_s = 120.0
+
+[thumbnails.score]
+ocr = "auto"
+min_text_px_168 = 7.0
+min_text_px_320 = 12.0
+min_text_contrast = 3.0
+min_subject_contrast = 20.0
+min_face_share = 0.3
+max_face_share = 1.0
+min_saliency_share = 0.35
+max_words = 3
 
 [shorts]
 enabled = true
@@ -375,6 +596,7 @@ max_s = 60.0
 width = 1080
 height = 1920
 fit = "reframe"         # the master's picture cropped 9:16 on the face; "blur" letterboxes the source
+base = "auto"           # reframe: the speaker's camera rush on a screen + camera take, else the main rush
 group_s = 6.0
 move_s = 0.5
 max_speed = 0.6
@@ -385,7 +607,7 @@ true_peak = -1.0
 target = "youtube"
 privacy = "private"
 made_for_kids = false
-synthetic_media = false
+synthetic_media = "auto"  # looks for generated pictures, clips and voices, and asks when it cannot tell; or true, false
 paid_placement = false
 publish_at = ""
 playlist = ""
@@ -397,8 +619,29 @@ proper = {}
 
 [review]
 signoff = false  # opt-in: hold the render until cut, look and package are signed off (rushes signoff)
+storyboard = "off"  # ask | auto | off: approve the storyboard before anything heavy starts (rushes storyboard)
+level = ""  # how much the studio asks at first: hands-off | guided | hands-on; empty = as you chose last. Never shared.
+
+[generate]
+enabled = false
+provider = "auto"
+preference = []
+send_frames = false
+timeout_s = 300.0
+max_per_run = 0
+providers = {}
+
+[style]
+notes = ""  # your house style in plain words; rushes profile notes maps it onto values, read by no stage
+choose = []  # keys a model may set per take (feedback --propose); empty = every key a take may set
+
+[style.targets]  # metric = { value, tolerance, weight }; scored by rushes style-match, read by no stage
 
 [llm]
+routing = ""
+services = []
+pins = []
+frames = false
 provider = "auto"  # local OpenAI-compatible server on loopback if one answers, else deterministic; "none" to opt out
 base_url = "http://127.0.0.1:8080/v1"
 model = ""
@@ -410,3 +653,5 @@ detect_timeout = 0.5
 api_key_env = ""
 timeout = 300
 max_tokens = 1500
+seed = 0  # sent to every provider that takes a seed; decided events record it
+structured_output = "auto"  # constrain structured replies to their JSON Schema (json_schema / grammar / tool / none)

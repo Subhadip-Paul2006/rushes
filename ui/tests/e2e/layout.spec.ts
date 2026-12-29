@@ -5,7 +5,8 @@ import { expect, test, type Page } from '@playwright/test';
 // rows that are scrolled away; anything else must be fully visible without scrolling.
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const SCROLL_LISTS = ['.run .side', '.dl ol', '.agent .scroll', '.notes', '.stepper', '.strip', '.queue', '.decs', '.outputs .side'];
+// (the timeline's detail lanes are such lists sideways: they show the part of the video around the playhead)
+const SCROLL_LISTS = ['.tl .lane','.run .side', '.dl ol', '.agent .scroll', '.pending', '.item', '.stepper', '.strip', '.queue', '.decs', '.outputs .side'];
 
 async function problems(page: Page): Promise<string[]> {
   return page.evaluate((lists) => {
@@ -15,7 +16,7 @@ async function problems(page: Page): Promise<string[]> {
     const visible = (el: Element) => {
       const r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
-      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0;
+      return el.checkVisibility() && r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0;
     };
     const inList = (el: Element) => lists.some((l) => el.closest(l));
     const overlay = (el: Element) => !!el.closest('[role="dialog"], .toast, .pop, .box');
@@ -70,7 +71,8 @@ async function problems(page: Page): Promise<string[]> {
 
 test('run view: no clipped or overlapping controls at 1080p', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
-  await expect(page.getByLabel('Pipeline stages')).toBeVisible();
+  await page.locator('.phases button').first().click();
+  await expect(page.locator('.run-view section .step').first()).toBeVisible();
   await page.waitForTimeout(800);
   expect(await problems(page)).toEqual([]);
 });
@@ -90,10 +92,14 @@ test('review view: no clipped or overlapping controls at 1080p, look drawer clos
 
 test('outputs view: no clipped or overlapping controls at 1080p, run switcher open', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/outputs');
-  await expect(page.getByRole('region', { name: 'Thumbnails' }).getByRole('img').first()).toBeVisible();
+  const list = page.getByRole('navigation', { name: 'Outputs' });
+  await expect(list.getByRole('button').first()).toBeVisible();
   expect(await problems(page)).toEqual([]);
-  await page.getByRole('button', { name: /^Run: talking-head/ }).click();
-  await expect(page.getByRole('listbox', { name: 'Runs of this take' })).toBeVisible();
+  await list.getByRole('button', { name: /^Thumbnails/ }).click();
+  await expect(page.locator('.grid3 img').first()).toBeVisible();
+  expect(await problems(page)).toEqual([]);
+  await page.getByRole('button', { name: /^Run: Talking head/i }).click();
+  await expect(page.getByRole('listbox', { name: 'Runs of this project' })).toBeVisible();
   expect(await problems(page)).toEqual([]);
 });
 
@@ -106,9 +112,11 @@ test('take list: no clipped controls at 1080p', async ({ page }) => {
 test('the check itself catches a clipped control', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/review');
   await expect(page.getByRole('region', { name: 'Decisions' }).locator('li.dec').first()).toBeVisible();
-  await page.addStyleTag({ content: '.left > .player { min-height: 900px !important; }' });
+  await page.getByRole('button', { name: 'Add note', exact: true }).click();
+  // a picture that takes more height than the pane has pushes the bar under it out of the pane
+  await page.addStyleTag({ content: '.viewer .stagewrap { flex: none !important; height: 1000px !important; }' });
   await page.waitForTimeout(300);
-  expect((await problems(page)).some((p) => p.includes('Direction for the agent'))).toBe(true);
+  expect((await problems(page)).some((p) => p.includes('Note at the playhead'))).toBe(true);
 });
 
 test.describe('390 px layout', () => {
@@ -122,7 +130,7 @@ test.describe('390 px layout', () => {
       await page.goto(path);
       await page.waitForTimeout(800);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
-      await expect(page.getByRole('tab', { name: 'Progress' })).toBeVisible();
+      await expect(page.getByRole('tab', { name: 'Run' })).toBeVisible();
     });
   }
 });

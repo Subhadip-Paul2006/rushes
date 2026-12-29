@@ -29,6 +29,8 @@ from rushes.engines.ports import FnEngine, Manifest
 from rushes.media import audio_streams, count_frames, probe, video_stream
 
 from .conftest import has_ffmpeg
+from .measurements import in_own_process
+from .smoke_screen import EDGE_SPREAD_PX, screen_page, write_pages
 
 pytestmark = [pytest.mark.e2e, pytest.mark.smoke, pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")]
 
@@ -83,11 +85,17 @@ def _words() -> list[dict]:
 def _make_take(root: Path) -> tuple[Path, Path]:
     take = root / "take"
     take.mkdir()
+    # The screen: a terminal listing in real text (smoke_screen.py), a new page every 5 s, with a blinking cursor.
+    pages, _glyph, (cx, cy) = write_pages(root / "pages", SIZE, round(SECONDS / 5))
     _ff(
-        "-f",
-        "lavfi",
+        "-framerate",
+        "1/5",
         "-i",
-        f"testsrc2=size={SIZE[0]}x{SIZE[1]}:rate={FPS:g}:duration={SECONDS:g}",
+        pages,
+        "-vf",
+        f"fps={FPS:g},drawbox=x={cx}:y={cy}:w=4:h=7:color=0xd7dce4:t=fill:enable='lt(mod(t\\,1)\\,0.5)'",
+        "-t",
+        f"{SECONDS:g}",
         "-an",
         "-c:v",
         "libx264",
@@ -104,7 +112,10 @@ def _make_take(root: Path) -> tuple[Path, Path]:
         "drawbox=x=48:y=38:w=64:h=64:color=0xd8a07a:t=fill,"
         "drawbox=x=35:y=102:w=90:h=75:color=0x28445f:t=fill,"
         "drawbox=x=63:y=60:w=8:h=6:color=black:t=fill,"
-        "drawbox=x=90:y=60:w=8:h=6:color=black:t=fill"
+        "drawbox=x=90:y=60:w=8:h=6:color=black:t=fill,"
+        # a real camera never repeats a frame exactly; without sensor noise this still drawing is a frozen picture
+        # under speech, which QA fails (frozen_under_speech, #690)
+        "noise=alls=8:allf=t"
     )
     _ff(
         "-f",
@@ -361,30 +372,54 @@ def _block_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-@pytest.mark.budget
-def test_smoke_screen_camera_whole_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+SMOKE_CPU_BUDGET_S = (
+    350.0  # measured 193-210 CPU s (1.7 x: a real 2x slowdown fails); wall time varies with box load, CPU time does not much
+)
+
+
+def _cpu_s() -> float:
+    t = os.times()
+    return t.user + t.system + t.children_user + t.children_system
+
+
+def _run_pipeline(tmp_path: Path) -> tuple[Path, float, float]:
     started = time.perf_counter()
+    cpu0 = _cpu_s()
     take, intro = _make_take(tmp_path)
     profile = _profile(tmp_path, intro)
     out = tmp_path / "run"
     iv = video_stream(probe(intro))
     assert iv and (iv["width"], iv["height"]) == (3840, 2160) and float(iv["avg_frame_rate"].split("/")[0]) == 30
 
-    calls = _block_network(monkeypatch)
     fake_whisper_module = types.ModuleType("faster_whisper")
     fake_whisper_module.__spec__ = importlib.machinery.ModuleSpec("faster_whisper", loader=None)
-    monkeypatch.setitem(sys.modules, "faster_whisper", fake_whisper_module)
     stdout = io.StringIO()
     args = ["run", str(take), "--profile", str(profile), "--hardware", "cpu", "--out", str(out), "--json"]
-    with _engines(_words()), contextlib.redirect_stdout(stdout):
-        rc = main(args)
-        envelope = json.loads(stdout.getvalue())
-        assert rc == 0 and envelope["ok"], envelope.get("error")
-        assert main(["review-pack", str(take), "--profile", str(profile), "--hardware", "cpu", "--out", str(out)]) == 0
-    assert not calls
-    elapsed = time.perf_counter() - started
-    budget = float(os.environ.get("RUSHES_SMOKE_BUDGET_S") or "90")
-    assert elapsed < budget, f"synthetic screen/camera smoke took {elapsed:.1f} s (budget {budget:.0f} s)"
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        calls = _block_network(monkeypatch)
+        monkeypatch.setitem(sys.modules, "faster_whisper", fake_whisper_module)
+        # The voice here is a tone, so a real voice detector would hear nobody.
+        monkeypatch.setitem(sys.modules, "faster_whisper.vad", None)
+        with _engines(_words()), contextlib.redirect_stdout(stdout):
+            rc = main(args)
+            envelope = json.loads(stdout.getvalue())
+            assert rc == 0 and envelope["ok"], envelope.get("error")
+            rc = main(["review-pack", str(take), "--profile", str(profile), "--hardware", "cpu", "--out", str(out)])
+            assert rc == 0, rc
+    assert not calls, calls
+    # CPU seconds of this process and its reaped children, not wall time: the work is the same on a loaded box, the wall
+    # clock is not. A real 2x slowdown doubles it.
+    cpu = _cpu_s() - cpu0
+    wall = time.perf_counter() - started
+    return out, cpu, wall
+
+
+@pytest.mark.budget
+def test_smoke_screen_camera_whole_pipeline(tmp_path: Path) -> None:
+    out, cpu, wall = in_own_process(_run_pipeline, tmp_path)
+    budget = float(os.environ.get("RUSHES_SMOKE_CPU_BUDGET_S") or str(SMOKE_CPU_BUDGET_S))
+    print(f"smoke cpu {cpu:.1f} s wall {wall:.1f} s")
+    assert cpu < budget, f"synthetic screen/camera smoke used {cpu:.1f} CPU s (budget {budget:.0f} s; wall {wall:.1f} s)"
 
     ingest = read_artifact(out / "work" / "ingest.json", "ingest")
     assert Path(ingest["main"]).name == "screen.mkv"
@@ -396,7 +431,8 @@ def test_smoke_screen_camera_whole_pipeline(tmp_path: Path, monkeypatch: pytest.
     edl = read_artifact(out / "work" / "edl.json", "edl")
     sting = edl["intro"]
     assert sting["place"] == "after_hook" and not sting["fallback"]
-    assert sting["hook_end"] <= sting["at"] <= sting["hook_end"] + 1 / FPS
+    # the sting sits after the sentence end plus its measured tail (#90), never before the last word ends
+    assert sting["hook_end"] <= sting["at"] <= sting["hook_end"] + sting["tail_s"] + 1 / FPS
     assert any(p["f0"] == sting["at_frame"] + sting["frames"] for p in edl["pieces"])
     review = read_artifact(out / "work" / "draft" / "review.json", "review_pack")
     assert review["intro"][0]["place"] == "after_hook"
@@ -405,9 +441,30 @@ def test_smoke_screen_camera_whole_pipeline(tmp_path: Path, monkeypatch: pytest.
     cam = read_artifact(out / "work" / "camoverlay.json", "camoverlay")
     cam_overlays = read_artifact(out / "work" / "overlays" / "camoverlay.json", "overlays")["overlays"]
     cards = [o for o in cam_overlays if o.get("style") == "cutout"]
-    assert cam["style"] == "cutout" and cards
+    planned_cards = [o for o in cam["overlays"] if o.get("style") == "cutout"]
+    assert cam["style"] == "cutout" and cards and planned_cards
+    assert cam["consistent"] and not cam["geometry_changes"]
     assert {o["corner"] for o in cards} == {"bottom-left"}
+    assert len({tuple(o["overlay_px"][2:]) for o in planned_cards}) == 1
     assert all(not p.get("fallback") for p in cam["pieces"].values())
+    matte = read_artifact(out / "work" / "matte.json", "matte")
+    static = [p for p in matte["pieces"].values() if "camoverlay" in p["consumers"]]
+    assert matte["foreground"]["mode"] == "auto" and static
+    # The scene has no object beside the presenter: nothing is held, so there is no held object to measure either.
+    assert matte["foreground"]["pixels"] == 0 and not any("foreground_flicker" in p for p in static)
+    qa = read_artifact(out / "out" / "qa.json", "qa")
+    assert qa["gates"]["overlay_geometry_stable"] and qa["gates"]["camoverlay_fragments"]
+    assert "overlay_alpha_stable" not in qa["gates"]
+    # The screen is a terminal listing in real text (#730): screen_readable measures those glyphs on the master, so the
+    # share it reports is theirs (plus the edge spread; measured 8.5 px for 6 px glyphs), and a change that leaves the
+    # screen's text at half its size (about 5 px measured) fails here even where the 1.2 % gate would still pass.
+    glyph = screen_page(SIZE)[1]
+    screen = qa["info"]["screen"]
+    measured = screen["text_height_share"] * SIZE[1]
+    assert qa["gates"]["screen_readable"] and qa["gates"]["no_os_chrome"]
+    assert screen["minimum_text_height_share"] == 0.012 and screen["content_rect"] == [0, 0, *SIZE]
+    low = glyph - 1.5 if "ocr" in screen["methods"] else glyph + EDGE_SPREAD_PX - 1.5  # OCR boxes carry no edge spread
+    assert low <= measured <= glyph + EDGE_SPREAD_PX + 1.5, (measured, glyph, screen)
 
     captions = read_artifact(out / "work" / "captions.json", "captions")
     caption_overlays = read_artifact(out / "work" / "overlays" / "captions.json", "overlays")["overlays"]
@@ -426,7 +483,11 @@ def test_smoke_screen_camera_whole_pipeline(tmp_path: Path, monkeypatch: pytest.
 
     sfx = read_artifact(out / "work" / "sfx.json", "sfx")
     kinds = {e["kind"] for e in sfx["events"]}
-    assert {"graphic", "transition"} <= kinds <= {"graphic", "transition"}
+    assert "transition" in kinds and kinds <= {"graphic", "transition"}
+    # Sounds never land on dialogue: the only graphic (a lower third at 0.2 s, inside speech that runs on from 0.1 s)
+    # has no pause within the slide, so its whoosh is left out with the reason instead of covering the first words.
+    assert {e["kind"] for e in sfx["skipped"]} == {"graphic"} and all(e["reason"] for e in sfx["skipped"])
+    assert qa["gates"]["sfx_clear_of_speech"]
 
     master = out / "out" / "master.mp4"
     master_doc = read_artifact(out / "out" / "master.json", "master")

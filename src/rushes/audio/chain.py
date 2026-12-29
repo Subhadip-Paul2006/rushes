@@ -4,16 +4,20 @@ Voice bus   pre-gain to a -23 LUFS working level (so every threshold below means
             -> high-pass (``audio.highpass`` Hz, 3rd-order Butterworth, 18 dB/oct) -> de-plosive (the band under 150 Hz
             only, when it bursts 6 dB over its own 95th percentile) -> denoise only when the pause floor at the working
             level is above -62 dBFS (DeepFilterNet when installed, else ffmpeg afftdn; reduction capped 4-12 dB, scaled
-            to the excess) -> downward expander (2:1, at most -8 dB, threshold 12 dB over the measured room tone) ->
+            to the excess) -> breaths, mouth clicks and mic bumps in the word gaps lowered by at most
+            ``audio.breaths_db`` (0: off, the default) -> downward expander (2:1, at most -8 dB, threshold 12 dB over the measured room tone) ->
             static EQ (``audio.eq`` bells, flat by default) -> de-esser (band found from the take's own sibilants,
             acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> optional AIR
             shelf above 10 kHz -> slow VAD-gated speech leveller toward ``audio.level_lra`` -> compressor (RMS 2:1 at
             the working level, 20/300 ms)
             -> tone match (a high shelf only when the voice came out brighter than its source)
-            -> peak catcher (look-ahead limiter 16 dB over the levelled loudness, or less when the true peak needs it) -> linear gain to the target.
+            -> peak catcher (look-ahead limiter 16 dB over the levelled loudness, or less when the true peak needs it)
+            -> boom match and brightness match (a shelf only when the voice would miss the final check) -> linear gain to the target.
 Music bed   (``audio.music``) set ``music_duck_db - duck_db`` under the voice and ducked ``duck_db`` while the voice speaks
             (speech activity from the words, else from the voice level; pauses under ``duck_hold`` s held ducked),
-            ``duck_attack`` / ``duck_release`` ballistics. Stereo: the bed keeps its image.
+            ``duck_attack`` / ``duck_release`` ballistics; with ``peak_dip`` (``sound.peak_dip_db``) it dips before
+            the top-salience moment (``soundscape.peak_dip``). Stereo: the bed keeps its image.
+            Where speech is sparse and the mix would miss a gate, the bed is lifted between the lines (``music_carry``).
 SFX bus     each event measured alone (max momentary loudness) and placed ``under_db`` under the voice's 95th-percentile
             momentary loudness.
 Master      stereo bus (voice and SFX centred at -3 dB per channel, beds as they are) -> linear gain re-solved with the limiter in the loop until the integrated loudness is within 0.05 LU ->
@@ -43,21 +47,30 @@ from ..audiolab import (
     lag_samples,
     limiter_share,
     measure,
+    near_words,
     pause_mask,
+    sparse_speech,
     speech_dynamics,
     speech_hf_ratio,
     speech_level_series,
     speech_phrases,
+    tone_ratios,
 )
-from ..util import log, which
+from ..media import NOTHING_DBFS
+from ..util import find_deep_filter, log
+from . import bedfit
 from .dsp import (
     STEP_S,
     ballistics,
     band,
+    close_out,
+    close_start,
     ctrl,
+    db,
     highshelf_sos,
     integrated_loudness,
     limit,
+    lowshelf_sos,
     momentary,
     peak_blocks,
     peaking_sos,
@@ -66,10 +79,12 @@ from .dsp import (
     to_samples,
     undb,
 )
+from .soundscape import duck_env, peak_dip
 
 WORK_LUFS = -23.0  # internal working level of the voice bus
 DENOISE_ABOVE = -62.0  # denoise only when the pause floor at the working level is above this (dBFS)
 PEAK_OVER = 16.0  # peak catcher ceiling over the levelled loudness (dB), capped by the true-peak room: transients only
+PEAK_CHASE = 9.0  # dB: the peak catcher never lowers its ceiling further than this while it searches
 SFX_UNDER = 14.0  # default SFX placement under the voice's 95th-percentile momentary loudness (dB)
 SOLVE_TOL = 0.05  # LU
 _MAX_LAG = 8192  # samples: the most latency an external denoiser may add
@@ -79,10 +94,17 @@ LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, ma
 FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
 BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what the voice alone needs
+NO_SPEECH_RAISE = 20.0  # dB: with music and no speech, the most the footage's own sound is raised (its noise is not a voice)
+MUSIC_GONE_DB = 32.0  # dB under its loud parts, beside the duck: music nobody hears
+CARRY_CLOSE = 0.15  # of the film: the longest closing fade while the music carries the level (at least 0.5 s)
+CARRY_PEAK = 3.0  # LU: the loudest moments of the music between lines end at most this far over the target
+CARRY_MIN = 0.1  # dB: less lift than this is none
+CARRY_HEADROOM = (BED_HEADROOM, 0.5, 0.0)  # dB: the master gain allowed over the voice's own target, tried in turn
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
-BOOM_RISE = 0.2  # dB: reserve for the later de-esser and dynamics stages to reshape the sub-150 share
+BOOM_RISE = 0.2  # dB: local warmth limit only; boom_match checks the voice after dynamics
+BOOM_MATCH_MAX = 3.0  # dB: maximum corrective low shelf
 BOOM_SAFETY = 0.05  # dB: measurement headroom under the QA boom limits
 BOOM_MAX = -6.0  # dB: default qa.max_boom, overridden internally when the profile changes it
 BOOM_F0 = 110.0  # Hz: only a voice well below a normal male pitch is inherently at risk from the chest bell
@@ -92,6 +114,8 @@ SIB_LOW = 4500.0  # Hz: the de-esser band never reaches under this (the presence
 DEESS_REL = -3.0  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
 TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
 TONE_MAX = 4.0  # dB: the most the tone-match shelf may take
+BRIGHT_MAX = 1.0  # dB: default qa.max_harshness, overridden internally when the profile changes it
+BRIGHT_SAFETY = 0.1  # dB: the last brightness match ends this far under that limit
 AIR_HZ = 10000.0  # Hz: the optional AIR shelf starts above presence
 SPEECH_LEVEL_MAX_DB = 6.0  # dB: gain-riding range in either direction
 SPEECH_LEVEL_MAX_SLOPE = 3.0  # dB/s: slow enough not to ride syllables or pump room tone
@@ -105,6 +129,7 @@ DEFAULTS: dict = {
     "denoise": "auto",
     "deplosive": True,
     "expander": True,
+    "breaths_db": 0.0,
     "eq": [],
     "deesser": True,
     "level_lra": 0.0,
@@ -124,6 +149,7 @@ DEFAULTS: dict = {
     "duck_release": 0.5,
     "duck_hold": 1.2,
     "sfx": [],
+    "tail_s": 0.0,
 }
 
 Words = list[tuple[float, float]]
@@ -178,6 +204,7 @@ def room_tone(
     quiet_pct: float = 30.0,
     seed: int | None = None,
     info: dict | None = None,
+    exclude: list[tuple[float, float]] | None = None,
 ) -> np.ndarray:
     """``seconds`` of the take's own room tone: its quietest pause frames (``frame_ms``, at least 120 ms from any word;
     the quietest live frames of the take without words), at or under the ``quiet_pct`` percentile of the pause level,
@@ -185,7 +212,9 @@ def room_tone(
 
     A seam of its own: the audio stage fills joins with it (``audio.joins = "roomtone"``); an ambience bed can use it.
     ``seed``: the grains in a seeded random order (never the same twice in a row) instead of time order, so a long
-    bed from a small pool has no fixed cycle. ``info`` gets ``grains`` and ``unique_s`` (the pool size)."""
+    bed from a small pool has no fixed cycle. ``info`` gets ``grains`` and ``unique_s`` (the pool size).
+    ``exclude``: source spans (seconds) no grain may touch, the prohibited intervals of ``rushes.privacy`` (INV-44);
+    with nothing else left the result is silence."""
     x = x.mean(1) if x.ndim > 1 else x
     out_n = max(0, round(seconds * sr))
     fr, n = frames(x, sr, frame_ms)
@@ -193,6 +222,8 @@ def room_tone(
         return np.zeros(out_n, np.float32)
     rms = np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12
     live = rms > 1e-5
+    for a, b in exclude or ():  # a frame overlapping a prohibited span is never a donor
+        live[max(0, int(np.floor(a * sr / n))) : max(0, int(np.ceil(b * sr / n)))] = False
     pm = (pause_mask(len(rms), n, sr, words) if words else np.ones(len(rms), bool)) & live
     if pm.sum() < 4:  # too few pauses: the quietest live frames instead
         pm = live
@@ -224,15 +255,37 @@ def highpass(x: np.ndarray, sr: int, hz: float) -> np.ndarray:
     return signal.sosfilt(signal.butter(3, hz, "highpass", fs=sr, output="sos"), x).astype(np.float32)
 
 
-def deplosive(x: np.ndarray, sr: int, cutoff: float = 150.0, over: float = 6.0, max_db: float = 10.0) -> tuple[np.ndarray, dict]:
+def speech_region(n: int, sr: int, words: Words | None) -> np.ndarray | None:
+    """The samples near a word when speech is sparse (``audiolab.sparse_speech``), else None: the whole track, as for
+    every ordinary recording. The steps that take "loud speech" as a percentile read it from this region: over a whole
+    track that is mostly silence, that percentile is silence and every word looks like a burst."""
+    if not sparse_speech(words, n / sr):
+        return None
+    near = near_words(np.arange(n) / sr, words or [])
+    return near if near.any() else None
+
+
+def _of(x: np.ndarray, where: np.ndarray | None) -> np.ndarray:
+    return x if where is None else x[where]
+
+
+def deplosive(
+    x: np.ndarray,
+    sr: int,
+    cutoff: float = 150.0,
+    over: float = 6.0,
+    max_db: float = 10.0,
+    where: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict]:
     """Dip the band under ``cutoff`` when it bursts ``over`` dB above its own 95th percentile (a "p"/"b" pop).
 
     The reference is the band's own level, never the broadband one: the voice's fundamental lives in this band.
+    ``where``: the samples it is read from (``speech_region``).
     """
     step = step_of(sr)
     lf = band(x, sr, None, cutoff)
     le = rms_env_db(lf, round(0.005 * sr))
-    o = ctrl(le - (np.percentile(le[:: round(0.005 * sr)], 95) + over), step)
+    o = ctrl(le - (np.percentile(_of(le, where)[:: round(0.005 * sr)], 95) + over), step)
     g = ballistics(-np.clip(o * 3, 0, max_db), STEP_S, 0.002, 0.08)
     y = (x - (1 - undb(to_samples(g, len(x), step))) * lf).astype(np.float32)
     return y, {"events_ms": int((g < -1).sum() * STEP_S * 1000), "max_db": round(float(abs(g.min())), 1)}
@@ -248,9 +301,12 @@ def denoise(x: np.ndarray, sr: int, floor: float, engine: str, work: Path, cap: 
     # room for the filter's latency at the end; reflected, not silent (DeepFilterNet returns NaN on digital silence)
     sf.write(src, np.pad(x, (0, min(_MAX_LAG, len(x) - 1)), mode="reflect"), sr, subtype="FLOAT")
     if engine == "deepfilternet":
+        program = find_deep_filter()
+        if not program:
+            raise FileNotFoundError("run rushes tools install deepfilternet")
         (d / "df").mkdir(exist_ok=True)
         subprocess.run(
-            ["deep-filter", "-D", "-a", f"{cap:.0f}", "-o", str(d / "df"), str(src)],
+            [program, "-D", "-a", f"{cap:.0f}", "-o", str(d / "df"), str(src)],
             capture_output=True,
             check=True,
         )
@@ -315,6 +371,88 @@ def expander(
     }
 
 
+BREATH_OVER = 10.0  # dB over room tone: a gap sound this loud is a breath, a mouth click or a mic bump
+BREATH_LEAVE = 3.0  # dB: lowered to this far over room tone at most (never to silence: the speech still breathes)
+BREATH_GUARD = 0.04  # s: the gain never changes closer to a word than this (word onsets stay as they are)
+BREATH_FADE = 0.01  # s: fade into and out of each lowered sound
+BREATH_MERGE = 0.04  # s: sounds closer than this are one
+CLICK_MAX_S = 0.03  # s: a sound this short (over the threshold, 10 ms RMS) is a click
+BUMP_HZ = 200.0  # Hz: a sound with more than half its energy under this is a mic bump
+TONAL_SHARE = 0.2  # a longer sound with this share of its 100 Hz-10 kHz power in one spectral bin is tonal (a hum, a
+# voiced "mm", a tone): not a breath, left as it is
+
+
+def tonal(x: np.ndarray, sr: int) -> bool:
+    """``x`` has a strong spectral line: the largest share of its 100 Hz-10 kHz Welch power (1024 points) in one bin
+    is at least ``TONAL_SHARE`` (a Hann-windowed tone puts about half there, breath noise a few per cent)."""
+    f, p = signal.welch(x.astype(np.float64), sr, nperseg=min(1024, len(x)))
+    p = p[(f >= 100) & (f <= 10000)]
+    return bool(p.size) and float(p.max()) >= TONAL_SHARE * (float(p.sum()) or 1e-30)
+
+
+def breaths(x: np.ndarray, sr: int, words: Words | None, floor: float, cap_db: float) -> tuple[np.ndarray, dict]:
+    """Breaths, mouth clicks and mic bumps in the word gaps lowered, not cut (rushes#565): every run of the 10 ms RMS
+    more than ``BREATH_OVER`` dB over the room tone ``floor``, at least ``BREATH_GUARD`` s from any word, comes down to
+    ``BREATH_LEAVE`` dB over the room tone, by at most ``cap_db``, with ``BREATH_FADE`` s fades inside the gap. Words
+    (and the guard around them) are never touched, so word onsets and speech loudness stay. A tonal sound longer than a
+    click (``tonal``: a hum, a voiced sound the words missed, a tone) is not a breath and is left as it is. Without
+    word timings nothing is touched (a gap cannot be told from speech)."""
+    if not words:
+        return x, {"skipped": "no word timings"}
+    step = step_of(sr)
+    lc = ctrl(rms_env_db(x, round(0.01 * sr)), step)
+    low = band(x, sr, None, BUMP_HZ)
+    thr = floor + BREATH_OVER
+    g = np.zeros(len(lc))
+    f = max(1, round(BREATH_FADE / STEP_S))
+    merge = round(BREATH_MERGE / STEP_S)
+    count = {"breath": 0, "click": 0, "bump": 0, "tonal": 0}
+    atts: list[float] = []
+    edges, end = [], 0.0
+    for a, b in sorted((float(a), float(b)) for a, b in words):
+        edges.append((end, a))
+        end = max(end, b)
+    edges.append((end, len(x) / sr))
+    for ga, gb in edges:
+        lo, hi = round((ga + BREATH_GUARD) / STEP_S), min(len(lc), round((gb - BREATH_GUARD) / STEP_S))
+        if hi - lo <= 2 * f:
+            continue
+        over = np.flatnonzero(lc[lo:hi] > thr)
+        if not len(over):
+            continue
+        cut = np.flatnonzero(np.diff(over) > merge)
+        for s, e in zip(over[np.r_[0, cut + 1]] + lo, over[np.r_[cut, len(over) - 1]] + lo + 1):
+            att = float(min(cap_db, lc[s:e].max() - floor - BREATH_LEAVE))
+            i0, i1 = s * step, min(len(x), e * step)
+            energy = float(np.sum(x[i0:i1].astype(np.float64) ** 2)) or 1e-24
+            if float(np.sum(low[i0:i1].astype(np.float64) ** 2)) > 0.5 * energy:
+                kind = "bump"
+            elif (e - s) * STEP_S <= CLICK_MAX_S:
+                kind = "click"
+            elif tonal(x[i0:i1], sr):
+                count["tonal"] += 1
+                continue
+            else:
+                kind = "breath"
+            count[kind] += 1
+            atts.append(att)
+            i = np.arange(lo, hi)
+            shape = np.clip(np.minimum.reduce([i - (s - f), (e - 1 + f) - i, i - lo, hi - 1 - i]) / f, 0.0, 1.0)
+            g[lo:hi] = np.minimum(g[lo:hi], -att * shape)
+    rep = {
+        "cap_db": float(cap_db),
+        "threshold_dbfs": round(thr, 1),
+        "events": len(atts),
+        "breaths": count["breath"],
+        "clicks": count["click"],
+        "bumps": count["bump"],
+        "tonal_left": count["tonal"],
+        "removed_db": round(sum(atts), 1),
+        "max_db": round(max(atts, default=0.0), 2),
+    }
+    return (_gain_curve(x, g, step) if atts else x), rep
+
+
 def eq(x: np.ndarray, sr: int, bells: list) -> np.ndarray:
     """Static EQ: peaking bells ``[hz, q, gain_db]``."""
     for f, q, g in bells:
@@ -351,17 +489,19 @@ def deesser(
     ratio: float = 3.0,
     max_db: float = 8.0,
     rel: float = DEESS_REL,
+    where: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Split-band de-esser: only the sibilance band is turned down, the rest passes untouched (``x - (1 - g) * band``).
 
     It acts where the band exceeds loud speech (90th percentile RMS) - ``over`` dB, or comes within ``rel`` dB of the
     broadband level at that moment (the band dominating the voice: an "s", however quiet the take), ``ratio``:1 on the
-    excess, at most ``max_db``; never on the band's own noise (40 dB under loud speech)."""
+    excess, at most ``max_db``; never on the band's own noise (40 dB under loud speech). ``where``: the samples loud
+    speech and the band are read from (``speech_region``)."""
     step = step_of(sr)
-    lo, hi = band_hz or sibilance_band(x, sr)
+    lo, hi = band_hz or sibilance_band(_of(x, where), sr)
     hf = band(x, sr, lo, hi)
     w = round(0.01 * sr)
-    ref = np.percentile(rms_env_db(x, w)[::w], 90)
+    ref = np.percentile(_of(rms_env_db(x, w), where)[::w], 90)
     hb = rms_env_db(hf, round(0.005 * sr))
     o = np.maximum(hb - (ref - over), hb - (rms_env_db(x, round(0.005 * sr)) + rel))
     o = ctrl(np.where(hb > ref - 40, o, 0.0), step)
@@ -660,7 +800,12 @@ def saturate(x: np.ndarray, sr: int, amount: float, over: int = 4) -> np.ndarray
 
 
 def parallel_compress(
-    x: np.ndarray, sr: int, mix: float, ratio: float = 4.0, threshold_below: float = 20.0
+    x: np.ndarray,
+    sr: int,
+    mix: float,
+    ratio: float = 4.0,
+    threshold_below: float = 20.0,
+    where: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """New York compression: a fast 4:1 copy (5 ms look-ahead, 120 ms release, threshold ``threshold_below`` dB under loud speech)
     mixed under the dry voice at ``mix`` (0-1). The quiet detail comes up, the peaks stay; the later linear gain sets
@@ -668,8 +813,9 @@ def parallel_compress(
     if mix <= 0:
         return x, {"mix": 0.0}
     step = step_of(sr)
-    lvl = ctrl(rms_env_db(x, round(0.005 * sr)), step)
-    thr = float(np.percentile(lvl, 95)) - threshold_below
+    env = rms_env_db(x, round(0.005 * sr))
+    lvl = ctrl(env, step)
+    thr = float(np.percentile(lvl if where is None else env[where], 95)) - threshold_below
     req = minimum_filter1d(np.minimum(0.0, (lvl - thr) * (1 / ratio - 1)), 11, mode="nearest")  # 5 ms look-ahead
     g = ballistics(req, STEP_S, 0.001, 0.12)
     wet = _gain_curve(x, g, step)
@@ -700,6 +846,79 @@ def tone_match(
     return y, info
 
 
+def bright_match(
+    x: np.ndarray, sr: int, ref: float | None, over: float, limit: float = BRIGHT_MAX, cap: float = TONE_MAX
+) -> tuple[np.ndarray, dict]:
+    """The brightness check of qa (``harshness``), asked after the last step that changes the tone. Catching peaks lowers the
+    vowels under them, and in a clip of a few words that alone can make the voice more than 1 dB brighter than its source
+    ``ref`` (its ``tone_ratios`` ``hf_ratio``, as qa reads it). Above ``limit``, try a high shelf of up to ``cap`` dB.
+    Keep it only if the voice is less bright after catching peaks again."""
+    before = tone_ratios(x, sr).get("hf_ratio")
+    info: dict = {"source_hf_ratio": ref, "before_hf_ratio": before, "after_hf_ratio": before, "shelf_db": 0.0}
+    if ref is None or before is None:
+        return x, info
+    info["limit_db"] = limit
+    if round(before - ref, 2) <= limit or cap <= 0:
+        return x, info
+    y, now, cut, goal, effect = x, before, 0.0, ref + limit - BRIGHT_SAFETY, 1.0
+    for _ in range(8):  # always from the same voice: one shelf in the end, never one on top of another
+        cut = float(min(cap, cut + max(0.05, (now - goal) / effect)))
+        y = signal.sosfilt(highshelf_sos(HF_CUT * 0.8, -cut, sr), x).astype(np.float32)
+        y, catcher = peak_catcher(y, sr, over, tolerance=0.05)
+        now = tone_ratios(y, sr)["hf_ratio"]
+        if now is None or now <= goal + BRIGHT_SAFETY / 2 or cut >= cap:
+            break
+        effect = float(np.clip((before - now) / cut, 0.75, 1.0))  # dB of brightness per dB of shelf, for the next guess
+    if now is None or now >= before:
+        return x, info
+    return y, info | {"shelf_db": round(-cut, 2), "after_hf_ratio": now, "peak_catcher": catcher}
+
+
+def boom_match(
+    x: np.ndarray, sr: int, ref: np.ndarray, max_boom: float = BOOM_MAX, words: Words | None = None
+) -> tuple[np.ndarray, dict]:
+    """Keep the whole-voice guard and check the same words as QA. Find the smallest single shelf cut
+    reaching twice BOOM_SAFETY below each exceeded limit, or leave the samples alone if unreachable.
+    """
+    targets = []
+    for times in (None, words) if words else (None,):
+        source = tone_ratios(ref, sr, times)["sub150_ratio"]
+        before = tone_ratios(x, sr, times)["sub150_ratio"]
+        info: dict = {"source_sub150_ratio": source, "before_sub150_ratio": before, "after_sub150_ratio": before, "shelf_db": 0.0}
+        if times:
+            info["timed"] = True
+        if source is None or before is None:
+            continue
+        # QA compares the source delta rounded to hundredths, as are the measured ratios.
+        limit = max(max_boom, round(source + BOOM_SOURCE_RISE, 2))
+        info["limit_db"] = limit
+        if before > limit:
+            targets.append((times, info))
+    if not targets:
+        return x, info
+
+    # Search in hundredths of a dB so the audit records the exact cut. Always filter the original.
+    lo, hi = 1, round(100 * BOOM_MATCH_MAX)
+    while True:
+        cut = (lo + hi) // 2
+        y = signal.sosfilt(lowshelf_sos(BOOM_CUT, -cut / 100, sr), x).astype(np.float32)
+        # Report the words when both pass, or the measurement that prevented the cut.
+        for times, info in targets:
+            target = round(info["limit_db"] - 2 * BOOM_SAFETY, 10)
+            after = tone_ratios(y, sr, times)["sub150_ratio"]
+            qualifies = after is not None and after <= target
+            if not qualifies:
+                break
+        if lo == hi:
+            if not qualifies:
+                return x, info | {"unreachable": True}
+            return y, info | {"shelf_db": -cut / 100, "after_sub150_ratio": after}
+        if qualifies:
+            hi = cut
+        else:
+            lo = cut + 1
+
+
 def leveler(
     x: np.ndarray,
     sr: int,
@@ -719,11 +938,11 @@ def leveler(
     return _gain_curve(x, g, step), {"mean_db": round(float(-g.mean()), 2), "p95_db": round(float(-np.percentile(g, 5)), 2)}
 
 
-def peak_catcher(x: np.ndarray, sr: int, over: float = PEAK_OVER) -> tuple[np.ndarray, dict]:
+def peak_catcher(x: np.ndarray, sr: int, over: float = PEAK_OVER, *, tolerance: float = 0.3) -> tuple[np.ndarray, dict]:
     """Look-ahead limiter so peaks end at most ``over`` dB above the loudness that is left: consonant transients only.
 
     Limiting lowers the loudness a little, so the ceiling is re-solved (a few secant steps) until peak-to-loudness is
-    ``over`` within 0.3 dB; the later linear gain then puts the peaks exactly ``over`` above the target."""
+    within ``tolerance`` dB of ``over``. Linear makeup preserves this peak-to-loudness ratio."""
     i_in = integrated_loudness(x, sr)
     pk = peak_blocks(x, sr)
 
@@ -734,8 +953,9 @@ def peak_catcher(x: np.ndarray, sr: int, over: float = PEAK_OVER) -> tuple[np.nd
     c0 = i_in + over
     y, gr, p0 = run(c0)
     c1 = c0 + (over - p0)
+    lowest = c0 - PEAK_CHASE  # one short word: its loudness falls as fast as its peak, so no ceiling gets there
     for _ in range(4):
-        if abs(p0 - over) <= 0.3 or c1 >= c0 + 6:
+        if abs(p0 - over) <= tolerance or c1 >= c0 + 6 or c1 < lowest:
             break
         y1, gr1, p1 = run(c1)
         y, gr = y1, gr1
@@ -799,11 +1019,11 @@ def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float, hi: float | N
 
 
 def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = SPEECH_PAD) -> np.ndarray:
-    """Per control block: the voice is speaking (words widened by ``pad``; without words, within 30 dB of loud speech)."""
+    """Per control block: words widened by ``pad``, empty for confirmed no speech. Only None uses the level fallback."""
     step = step_of(sr)
     nb = -(-len(x) // step)
     t = (np.arange(nb) + 0.5) * STEP_S
-    if words:
+    if words is not None:
         act = np.zeros(nb, bool)
         for a, b in words:
             act |= (t >= a - pad) & (t <= b + pad)
@@ -846,27 +1066,100 @@ def _load_stereo(path: Path, sr: int) -> np.ndarray:
     return np.stack([m, m], 1)
 
 
-def music_bed(path: Path, voice: np.ndarray, sr: int, act: np.ndarray, C: dict, pad: float = 0.0) -> tuple[np.ndarray, dict]:
+def music_bed(
+    path: Path,
+    voice: np.ndarray,
+    sr: int,
+    act: np.ndarray,
+    C: dict,
+    pad: float = 0.0,
+    words: Words | None = None,
+    ref: float | None = None,
+) -> tuple[np.ndarray, dict]:
     """The bed (stereo, ``(n, 2)``) looped to the voice's length, ``music_duck_db - duck_db`` under the voice, ducked
     ``duck_db`` while it speaks. Pauses shorter than ``duck_hold`` s keep it ducked (``hold_gaps``) before the
     ``duck_attack`` / ``duck_release`` ballistics, so it never swells in a breath. ``pad``: how far ``act`` was widened
-    on each side of the words (``speech_activity``), so ``duck_hold`` measures the real pause between words."""
+    on each side of the words (``speech_activity``), so ``duck_hold`` measures the real pause between words. The bed
+    fades out at its end, after the last word (``close_out``), never stopping mid-phrase. ``ref``: the loudness to sit
+    under instead of the voice's (an edit without speech has no voice to measure)."""
     y = _load_stereo(path, sr)
-    y = np.tile(y, (-(-len(voice) // max(1, len(y))), 1))[: len(voice)]
+    start = round(float(C.get("music_start_s") or 0.0) * sr) % max(1, len(y))  # where in the track the music starts
+    y = np.tile(y, (-(-(len(voice) + start) // max(1, len(y))), 1))[start : start + len(voice)]
     duck = float(C["duck_db"])
-    want = integrated_loudness(voice, sr) - (float(C["music_duck_db"]) - duck)
+    want = (integrated_loudness(voice, sr) if ref is None else ref) - (float(C["music_duck_db"]) - duck)
     g0 = want - integrated_loudness(y, sr)
     hold = float(C.get("duck_hold", 0.0))
     held = hold_gaps(act, round(max(0.0, hold - 2 * pad) / STEP_S) - 1)
     env = ballistics(np.where(held, -duck, 0.0), STEP_S, float(C["duck_attack"]), float(C["duck_release"]))
     g = undb(to_samples(env, len(y), step_of(sr)))
-    return (y * np.float32(undb(g0)) * g[:, None]).astype(np.float32), {
+    bed = (y * np.float32(undb(g0)) * g[:, None]).astype(np.float32)
+    fade = close_out(bed, sr, list(words or []))
+    return bed, {
         "file": Path(path).name,
+        "fade_out": [fade[0], round(fade[1], 4)],
+        **({"start_s": round(start / sr, 4)} if start else {}),
         "gain_db": round(g0, 2),
         "duck_db": duck,
         "duck_hold": hold,
         "ducked_pct": round(float(held.mean() * 100), 1),
     }
+
+
+def music_carry(
+    vbus: np.ndarray, beds: list[np.ndarray], fx: np.ndarray, music: list[int], sr: int, words: Words, C: dict
+) -> tuple[list[np.ndarray], dict]:
+    """The music beds lifted between the lines, just enough that the mix reaches the target with the voice at its own.
+
+    Loudness is integrated over the whole film (BS.1770), so where speech is sparse the music between the lines counts
+    as much as the lines. Left at its usual distance under the voice it pulls the film under the target, and raising the
+    master instead would push the voice into the limiter. The lift follows the duck (``duck_env``: same hold, attack and
+    release, down before a line starts), so the music under a line stays exactly where it was, and it stops where the
+    music between the lines is as loud as the voice (its loudest moments ``CARRY_PEAK`` over it).
+    In a film shorter than 20 s the closing fade is shortened (``CARRY_CLOSE``): it would take half the music away.
+    Returns the beds and the record."""
+    act = speech_activity(vbus, sr, words)
+    hold = round(max(0.0, float(C["duck_hold"]) - 2 * SPEECH_PAD) / STEP_S) - 1
+    gap = 1.0 + duck_env(act, 1.0, float(C["duck_attack"]), float(C["duck_release"]), hold)  # 0 under speech, 1 between
+    step, target = step_of(sr), float(C["target_lufs"])
+    gap_s = to_samples(gap, len(vbus), step)
+    runtime = len(vbus) / sr
+    old, new = close_start(runtime, words), runtime - max(0.5, CARRY_CLOSE * runtime)
+    if new > old:  # both fades are the same curve to silence at the end: their ratio replaces one by the other
+        t = np.maximum(runtime - (np.arange(len(vbus)) + 0.5) / sr, 1e-9)  # s to the end
+        ratio = np.sin(np.minimum(t / (runtime - new), 1) * np.pi / 2) / np.sin(np.minimum(t / (runtime - old), 1) * np.pi / 2)
+        ratio = np.asarray(ratio**2, np.float32)[:, None]
+        beds = [b * ratio[: len(b)] if i in music else b for i, b in enumerate(beds)]
+    between = np.sum([beds[i] for i in music], axis=0)[gap_s > 0.9]
+    info: dict = {"lift_db": 0.0, "gap_share": round(float((gap > 0.9).mean()), 3)}
+    level = integrated_loudness(between, sr)
+    if level <= -70:
+        return beds, info | {"skipped": "no music between the lines"}
+    loud = momentary(between, sr)
+    top = float(np.percentile(loud, 95)) if loud.size else level
+    most = max(0.0, min(target - level, target + CARRY_PEAK - top))
+
+    def lifted(lift: float) -> list[np.ndarray]:
+        g = np.asarray(undb(lift * gap_s), np.float32)[:, None]
+        return [b * g[: len(b)] if i in music else b for i, b in enumerate(beds)]
+
+    def short(lift: float) -> float:
+        return target - integrated_loudness(mix_bus(vbus, lifted(lift), fx), sr)
+
+    lo, hi = 0.0, most
+    if short(hi) < 0:
+        while hi - lo > CARRY_MIN / 2:
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if short(mid) <= 0 else (mid, hi)
+    if hi < CARRY_MIN:
+        return beds, info
+    return lifted(hi), info | {"lift_db": round(hi, 2), "most_db": round(most, 2), "gap_lufs": round(level + hi, 1)}
+
+
+def dip_bed(bed: np.ndarray, sr: int, dip: dict) -> tuple[np.ndarray, dict]:
+    """``bed`` dipped ``dip["db"]`` before the moment at ``dip["t"]`` (``soundscape.peak_dip``), with its measurement
+    and the moment's other facts (``sid``, ``score``, ``reason``) for the report."""
+    out, info = peak_dip(bed, sr, float(dip["t"]), float(dip["db"]))
+    return out, {**{k: v for k, v in dip.items() if k not in ("t", "db")}, **info}
 
 
 def mix_bus(voice: np.ndarray, beds: list[np.ndarray], fx: np.ndarray | None = None) -> np.ndarray:
@@ -900,63 +1193,33 @@ def sfx_bus(events: list[dict], n: int, sr: int, ref_m: float) -> tuple[np.ndarr
 # ---- the chain --------------------------------------------------------------------------------------------------------
 
 
-BedsFn = Callable[[np.ndarray, int, Words], tuple[list[np.ndarray], dict]]
+BedsFn = Callable[[np.ndarray, int, Words | None], tuple[list[np.ndarray], dict]]
 
 
-def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | None = None) -> dict:
-    """Run the voice finish chain on ``voice`` (mono or mixed down) and write ``work/mix.wav``.
+def _static_eq(x: np.ndarray, sr: int, C: dict, S: dict, steps: list[str]) -> np.ndarray:
+    if C["eq"]:
+        x = _finite(eq(x, sr, C["eq"]), "eq", S)
+        steps.append("eq " + ", ".join(f"{f:g} Hz Q{q:g} {g:+g} dB" for f, q, g in C["eq"]))
+    return x
 
-    ``words`` are the voice's words in its own time (for the room-tone floor and the ducking). ``cfg`` holds ``[audio]``
-    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. ``beds_fn(voice_bus, sr, words)``
-    returns more stereo beds for the master bus (the soundscape's music and ambience) and their report (``sound``);
-    with beds on, the pause floor is the voice's own (``voice_floor_in_master``), not the bed's. Also writes
-    ``voice_bus.wav`` and ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
-    """
-    C = {**DEFAULTS, **cfg}
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    words = list(words or [])
-    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
-    x = x.mean(1)
-    S: dict = {}
-    steps: list[str] = []
-    warn: list[str] = []
-    x = _finite(x, "input", S)
-    src_hf = speech_hf_ratio(x, sr)
-    tone_ref = src_hf
-    x_in = x
-    rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
+
+def _process_voice(
+    x: np.ndarray, x_in: np.ndarray, sr: int, words: Words, C: dict, work: Path, rep: dict
+) -> tuple[np.ndarray, float, dict]:
+    """Voice-only processing and the pause-floor plan used to explain a missed gate."""
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
-
-    # Float input over full scale (a hot OBS track keeps its overs in float): scaled to peak 1.0 before anything else.
-    # A pre-scale, not a declip: the flat tops of real clipping are not rebuilt; the pre-gain below sets the level.
-    pk = float(np.abs(x).max()) if len(x) else 0.0
-    clipped = int(rep["in"].get("clipped") or 0)
-    if pk > 1.0:
-        x = (x / pk).astype(np.float32)
-        S["input_prescale_db"] = round(-20 * np.log10(pk), 2)
-        steps.append(f"pre-scale {S['input_prescale_db']:+.2f} dB (input peaks over full scale)")
-    if clipped:
-        warn.append(
-            f"the input voice is clipped: {clipped} sample(s) at or over full scale (peak {20 * np.log10(max(pk, 1e-12)):+.1f}"
-            " dBFS); the chain cannot rebuild clipped peaks. A raw microphone track (ingest.audio_track) is usually not"
-            " clipped."
-        )
-        log("audio: WARNING: " + warn[-1])
-
-    i0 = integrated_loudness(x, sr)
-    g0 = WORK_LUFS - i0 if i0 > -70 else 0.0
-    x = _finite((x * undb(g0)).astype(np.float32), "pre-gain", S)
-    S["pregain_db"] = round(g0, 2)
-    steps.append(f"pre-gain {g0:+.2f} dB to {WORK_LUFS:.0f} LUFS")
-    if float(C["highpass"]) > 0:
-        x = _finite(highpass(x, sr, float(C["highpass"])), "high-pass", S)
-        steps.append(f"high-pass {float(C['highpass']):g} Hz, 18 dB/oct")
+    S, steps, warn = rep["stages"], rep["steps"], rep["warnings"]
+    tone_ref = speech_hf_ratio(x_in, sr)
+    where = speech_region(len(x), sr, words)
+    if where is not None:
+        S["sparse_speech"] = {"region_pct": round(float(where.mean()) * 100, 1)}
+        steps.append("sparse speech: voice levels are read near the words")
     if C["deplosive"]:
-        x, S["deplosive"] = deplosive(x, sr)
+        x, S["deplosive"] = deplosive(x, sr, where=where)
         x = _finite(x, "de-plosive", S)
         steps.append("de-plosive < 150 Hz")
-    floor = floor0 = pause_floor(x, sr, words)
+    talk = words and [*words, *(C.get("loud") or [])]  # a loud moment without words is no room tone either
+    floor = floor0 = pause_floor(x, sr, talk)
     S["floor_at_work"] = round(floor, 1)
     # gate-aware: how far the room tone must come down so that, after the gain to the target, it ends under the gate
     max_floor = float(C.get("max_pause_floor", -55.0))
@@ -964,7 +1227,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
     need = floor + makeup - max_floor + FLOOR_MARGIN if words else 0.0
     den = str(C["denoise"])
     if den == "auto":
-        den = ("deepfilternet" if which("deep-filter") else "afftdn") if floor > DENOISE_ABOVE or need > 0 else "off"
+        den = ("deepfilternet" if find_deep_filter() else "afftdn") if floor > DENOISE_ABOVE or need > 0 else "off"
     plan = {"floor_at_work": round(floor, 1), "needed_db": round(max(need, 0.0), 1), "gate_dbfs": max_floor}
     if den != "off":
         cap = float(np.clip(max(need, floor - (DENOISE_ABOVE - 8)), 4, DENOISE_MAX))
@@ -972,20 +1235,28 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         x = _finite(x, "denoise", S)
         S["denoise"] = desc
         steps.append(desc)
-        floor = pause_floor(x, sr, words)
+        floor = pause_floor(x, sr, talk)
         plan["denoise_db"] = round(floor0 - floor, 1)
     else:
         S["denoise"] = f"skipped (room tone {floor:.1f} dBFS at the working level)"
         plan["denoise_db"] = 0.0
     plan["expander_max_db"] = EXPANDER_MAX if C["expander"] else 0.0
     S["floor_plan"] = plan
+    if float(C.get("breaths_db") or 0.0) > 0:
+        x, S["breaths"] = breaths(x, sr, words, floor, float(C["breaths_db"]))
+        x = _finite(x, "breaths", S)
+        b = S["breaths"]
+        steps.append(
+            f"breaths, clicks and bumps: skipped ({b['skipped']})"
+            if "skipped" in b
+            else f"breaths, clicks and bumps: {b['breaths']} / {b['clicks']} / {b['bumps']} lowered, "
+            f"{b['removed_db']:g} dB in all, at most {b['cap_db']:g} dB each"
+        )
     if C["expander"]:
         x, S["expander"] = expander(x, sr, words, floor, range_db=EXPANDER_MAX)
         x = _finite(x, "expander", S)
         steps.append(f"expander 2:1 under {S['expander']['threshold_dbfs']} dBFS, at most -8 dB")
-    if C["eq"]:
-        x = _finite(eq(x, sr, C["eq"]), "eq", S)
-        steps.append("eq " + ", ".join(f"{f:g} Hz Q{q:g} {g:+g} dB" for f, q, g in C["eq"]))
+    x = _static_eq(x, sr, C, S, steps)
     if C.get("warmth"):
         x, w = warmth(
             x,
@@ -1000,7 +1271,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         sat, par = float(C["warmth_saturation"]), float(C["warmth_parallel"])
         if sat > 0:
             x = _finite(saturate(x, sr, sat), "saturation", S)
-        x, w["parallel"] = parallel_compress(x, sr, par)
+        x, w["parallel"] = parallel_compress(x, sr, par, where=where)
         x = _finite(x, "parallel compression", S)
         S["warmth"] = w | {"saturation": sat}
         steps.append(
@@ -1009,7 +1280,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
             + (f", parallel {par:g}" if par > 0 else "")
         )
     if C["deesser"]:
-        x, S["deesser"] = deesser(x, sr)
+        x, S["deesser"] = deesser(x, sr, where=where)
         x = _finite(x, "de-esser", S)
         steps.append(f"de-esser {S['deesser']['band'][0]}-{S['deesser']['band'][1]} Hz")
     air_db = float(C.get("air_db", 0.0))
@@ -1043,27 +1314,200 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         x = _finite(x, "tone match", S)
         if S["tone_match"]["shelf_db"]:
             steps.append(f"tone match: high shelf {S['tone_match']['shelf_db']:+.1f} dB at {HF_CUT * 0.8 / 1000:g} kHz")
-    x, S["peak_catcher"] = peak_catcher(x, sr, min(PEAK_OVER, tp - 0.6 - target + CENTRE_DB))  # centred: under the ceiling
+    over = min(PEAK_OVER, tp - 0.6 - target + CENTRE_DB)  # centred: under the ceiling
+    x, S["peak_catcher"] = peak_catcher(x, sr, over)
     x = _finite(x, "peak catcher", S)
     steps.append(f"peak catcher at {S['peak_catcher']['ceiling_dbfs']} dBFS")
 
-    gv = target - integrated_loudness(x, sr)
+    # A shelf can raise peaks after loudness makeup. Catch them again after every cut, then
+    # check the resulting boom share. Allow one retry if catching transients raised it too far.
+    max_boom = float(C.get("max_boom", BOOM_MAX))
+    x, match = boom_match(x, sr, x_in, max_boom, words)
+    boom = S["boom_match"] = match | {"rounds": []}
+    while match["shelf_db"]:
+        x = _finite(x, "boom match", S)
+        # Keep the same ceiling but solve more closely. The usual 0.3 dB tolerance can leave
+        # a measurable peak increase after makeup on transient-heavy takes.
+        x, catcher = peak_catcher(x, sr, over, tolerance=0.05)
+        x = _finite(x, "peak catcher", S)
+        after = tone_ratios(x, sr, words if match.get("timed") else None)["sub150_ratio"]
+        boom["rounds"].append(match | {"peak_catcher": catcher, "post_peak_sub150_ratio": after})
+        boom["shelf_db"] = round(sum(r["shelf_db"] for r in boom["rounds"]), 2)
+        boom["after_sub150_ratio"] = after
+        steps.append(f"boom match: low shelf {match['shelf_db']:+.2f} dB at {BOOM_CUT:g} Hz, peaks caught again")
+        if after is None or after <= match["limit_db"]:
+            break
+        if len(boom["rounds"]) == 2:
+            boom["round_limit_reached"] = True
+            message = f"boom match: still over the limit after two rounds ({after:g} dB, limit {match['limit_db']:g} dB)"
+            warn.append(message)
+            steps.append(f"WARNING: {message}")
+            log("audio: WARNING: " + message)
+            break
+        x, match = boom_match(x, sr, x_in, max_boom, words)
+
+    if match.get("unreachable"):
+        boom["unreachable"] = True
+        message = (
+            f"boom match: target unreachable with a {BOOM_MATCH_MAX:g} dB cut "
+            f"({match['before_sub150_ratio']:g} dB, limit {match['limit_db']:g} dB), shelf skipped"
+        )
+        warn.append(message)
+        steps.append(f"WARNING: {message}")
+        log("audio: WARNING: " + message)
+
+    if C.get("tone_match", True):  # last: every step above moves the balance of treble and bass
+        limit = float(C.get("max_harshness", BRIGHT_MAX))
+        room = TONE_MAX + S["tone_match"]["shelf_db"]  # one budget for both shelves
+        source = tone_ratios(x_in, sr).get("hf_ratio")  # without the AIR shelf: qa compares with the recording itself
+        y, bright = bright_match(x, sr, source, over, limit, room)
+        S["bright_match"] = bright
+        if bright["shelf_db"]:
+            y = _finite(y, "brightness match", S)
+            y, match = boom_match(y, sr, x_in, max_boom, words)  # less treble is a larger share of bass
+            if match["shelf_db"]:
+                y, catcher = peak_catcher(_finite(y, "boom match", S), sr, over, tolerance=0.05)
+                y = _finite(y, "peak catcher", S)
+                after = tone_ratios(y, sr)
+                if after["hf_ratio"] is None or after["hf_ratio"] >= bright["before_hf_ratio"]:
+                    bright.update(shelf_db=0.0, after_hf_ratio=bright["before_hf_ratio"])
+                    bright.pop("peak_catcher")
+                else:
+                    bass = tone_ratios(y, sr, words)["sub150_ratio"] if match.get("timed") else after["sub150_ratio"]
+                    boom["rounds"].append(match | {"peak_catcher": catcher, "post_peak_sub150_ratio": bass})
+                    boom["shelf_db"] = round(sum(r["shelf_db"] for r in boom["rounds"]), 2)
+                    boom["after_sub150_ratio"], bright["after_hf_ratio"] = bass, after["hf_ratio"]
+            if bright["shelf_db"]:
+                x = y
+                steps.append(
+                    f"brightness match: high shelf {bright['shelf_db']:+.2f} dB at {HF_CUT * 0.8 / 1000:g} kHz, peaks caught again"
+                )
+                if match["shelf_db"]:
+                    steps.append(f"boom match: low shelf {match['shelf_db']:+.2f} dB at {BOOM_CUT:g} Hz, peaks caught again")
+        after = bright["after_hf_ratio"]
+        if source is not None and after is not None and round(after - source, 2) > limit:
+            bright["limit_reached"] = True
+            message = f"brightness match: still {after - source:.2f} dB brighter than the recording (limit {limit:g} dB)"
+            warn.append(message)
+            steps.append(f"WARNING: {message}")
+            log("audio: WARNING: " + message)
+
+    return x, floor0, plan
+
+
+def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | None = None, *, no_speech: bool = False) -> dict:
+    """Run the voice finish chain on ``voice`` (mono or mixed down) and write ``work/mix.wav``.
+
+    Only ``no_speech`` confirms an empty transcript. Otherwise empty ``words`` use level-based ducking.
+    ``cfg`` holds ``[audio]``
+    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. ``beds_fn(voice_bus, sr, words)``
+    returns more stereo beds for the master bus (the soundscape's music and ambience) and their report (``sound``);
+    with beds on, the pause floor is the voice's own (``voice_floor_in_master``), not the bed's. Also writes
+    ``voice_bus.wav`` and ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
+    """
+    C = {**DEFAULTS, **cfg}
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    words = list(words or [])
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    x = x.mean(1)
+    S: dict = {}
+    steps: list[str] = []
+    warn: list[str] = []
+    x = _finite(x, "input", S)
+    x_in = x
+    rep: dict = {
+        "chain": "voice",
+        "in": measure(voice, words or None, C.get("loud")),
+        "stages": S,
+        "steps": steps,
+        "warnings": warn,
+    }
+    target, tp = float(C["target_lufs"]), float(C["true_peak"])
+
+    # Float input over full scale (a hot OBS track keeps its overs in float): scaled to peak 1.0 before anything else.
+    # A pre-scale, not a declip: the flat tops of real clipping are not rebuilt; the pre-gain below sets the level.
+    pk = float(np.abs(x).max()) if len(x) else 0.0
+    clipped = int(rep["in"].get("clipped") or 0)
+    if pk > 1.0:
+        x = (x / pk).astype(np.float32)
+        S["input_prescale_db"] = round(-20 * np.log10(pk), 2)
+        steps.append(f"pre-scale {S['input_prescale_db']:+.2f} dB (input peaks over full scale)")
+    if clipped:
+        warn.append(
+            f"the input voice is clipped: {clipped} sample(s) at or over full scale (peak {20 * np.log10(max(pk, 1e-12)):+.1f}"
+            " dBFS); the chain cannot rebuild clipped peaks. A raw microphone track (ingest.audio_track) is usually not"
+            " clipped."
+        )
+        log("audio: WARNING: " + warn[-1])
+
+    nothing = no_speech and pk <= float(undb(NOTHING_DBFS))  # silence or faint hiss is never raised to the target
+    i0 = integrated_loudness(x, sr)
+    g0 = WORK_LUFS - i0 if i0 > -70 and not nothing else 0.0
+    x = _finite((x * undb(g0)).astype(np.float32), "pre-gain", S)
+    S["pregain_db"] = round(g0, 2)
+    steps.append(f"pre-gain {g0:+.2f} dB to {WORK_LUFS:.0f} LUFS")
+    if float(C["highpass"]) > 0:
+        x = _finite(highpass(x, sr, float(C["highpass"])), "high-pass", S)
+        steps.append(f"high-pass {float(C['highpass']):g} Hz, 18 dB/oct")
+    if no_speech:
+        rep["no_speech"] = True
+        S["denoise"] = "skipped (no speech in this edit)"
+        steps.append("voice processing skipped (no speech in this edit)")
+        x = _static_eq(x, sr, C, S, steps)
+    else:
+        x, floor0, plan = _process_voice(x, x_in, sr, words, C, work, rep)
+
+    gv = 0.0 if nothing else target - integrated_loudness(x, sr)
+    music_only = no_speech and bool(C["music"] or C.get("bed_music"))
+    sparse = bool(S.get("sparse_speech"))
+    if sparse:  # a word or two in a long film can be too short to reach the target without the limiter
+        top = tp - 0.6 + CENTRE_DB  # the peak room every voice is given (``_process_voice``)
+        gv = min(gv, top - float(db(peak_blocks(x, sr).max())))
+    if music_only and not nothing:  # the music carries the film: faint noise on the footage is not brought up like a voice
+        gv = min(gv, NO_SPEECH_RAISE - g0) if i0 > -70 else 0.0
     vbus = _finite((x * undb(gv)).astype(np.float32), "voice bus", S)
     sf.write(work / "voice_bus.wav", vbus, sr, subtype="FLOAT")
     vm = momentary(vbus, sr)
     vm95 = float(np.percentile(vm[vm > -70], 95)) if (vm > -70).any() else target
+    if music_only:
+        vm95 = max(vm95, target)  # sounds are placed against the finished film's level
     S["voice_bus"] = {"gain_db": round(gv, 2), "M_p95": round(vm95, 1)}
+    # The master runs on past the edit (the held last picture under the end card, ``tail_s``): with a bed, the master
+    # bus covers it too, so the music carries under the end card and closes there (``close_out``); without one the
+    # mix stays the edit's length and the render fills the hold with room air.
+    tail_n = round(max(0.0, float(C.get("tail_s") or 0.0)) * sr) if (C["music"] or beds_fn is not None) else 0
+    if tail_n:
+        vbus = np.concatenate([vbus, np.zeros(tail_n, np.float32)])
+        S["tail"] = {"s": round(tail_n / sr, 4)}
+        steps.append(f"master runs {tail_n / sr:.2f} s past the edit (the held tail): the beds carry under it")
     beds = []
+    activity_words = words if words or no_speech else None
+    music: list[int] = []  # which beds are music (the others are room ambience)
     if C["music"]:
-        act = speech_activity(vbus, sr, words)
-        bed, S["music"] = music_bed(Path(C["music"]).expanduser(), vbus, sr, act, C, pad=SPEECH_PAD if words else 0.0)
+        act = speech_activity(vbus, sr, activity_words)
+        music.append(len(beds))
+        bed, S["music"] = music_bed(
+            Path(C["music"]).expanduser(),
+            vbus,
+            sr,
+            act,
+            C,
+            pad=SPEECH_PAD if words else 0.0,
+            words=words,
+            ref=target if no_speech else None,
+        )
+        if dip := C.get("peak_dip"):  # the dip before the top-salience moment (rushes#665)
+            bed, S["music"]["dip"] = dip_bed(bed, sr, dip)
         beds.append(bed)
         steps.append(
             f"music bed {S['music']['file']} (stereo), ducked {S['music']['duck_db']:g} dB under speech, "
             f"held through pauses under {S['music']['duck_hold']:g} s"
         )
     if beds_fn is not None:
-        extra, S["sound"] = beds_fn(vbus, sr, words)
+        extra, S["sound"] = beds_fn(vbus, sr, activity_words)
+        if "music" in S["sound"]:  # the music bed comes first (``soundrun.plan_beds``)
+            music.append(len(beds))
         beds += [b for b in extra if b is not None]
         for b in extra:
             if b is not None:
@@ -1076,29 +1520,63 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         steps.append(f"sfx bus: {len(S['fx'])} event(s)")
 
     hi = None
-    if beds:  # the master gets at most BED_HEADROOM dB more than the voice alone needs: the limiter never chases the
+    if (
+        beds and not music_only
+    ):  # the master gets at most BED_HEADROOM dB more than the voice alone needs: the limiter never chases the
         # gap blocks the beds lift over the loudness gate's relative threshold
         hi = solve_gain(mix_bus(vbus, [], fx), sr, target, tp) + BED_HEADROOM
-    gm = solve_gain(mix, sr, target, tp, hi=hi)
+    if sparse and not no_speech:  # the voice bus is as loud as its peaks allow already: never chase the target into the limiter
+        hi = BED_HEADROOM if hi is None else min(hi, BED_HEADROOM)
+
+    if nothing and not music:  # no voice and no music: there is no loudness to reach
+        hi, rep["nothing_to_level"] = 0.0, True
+
+    def master(mix: np.ndarray, hi: float | None) -> tuple[float, np.ndarray, np.ndarray, float]:
+        gm = solve_gain(mix, sr, target, tp, hi=hi)
+        pre = mix * np.float32(undb(gm))
+        y, gr = master_limit(_finite(pre, "master gain", S), sr, tp)
+        y = _finite(y, "master limiter", S)
+        return gm, y, gr, limiter_share(pre, y, sr)
+
+    max_off, max_share = float(C.get("loudness_tolerance", 1.0)), float(C.get("max_limiter_share", 0.05))
+
+    def misses(y: np.ndarray, share: float) -> bool:  # rounded as the gate reads it
+        return round(abs(integrated_loudness(y, sr) - target), 1) > max_off or share >= max_share
+
+    gm, y, gr, share = master(mix, hi)
+    # Only a mix that would miss a gate is touched: every recording that passes keeps the samples it had.
+    if words and music and misses(y, share):
+        beds, S["music_carry"] = music_carry(vbus, beds, fx, music, sr, words, C)
+        if lift := S["music_carry"]["lift_db"]:
+            mix = mix_bus(vbus, beds, fx)
+            for cap in CARRY_HEADROOM:  # the voice bus is at the target: a dense voice gets less gain, not more limiter
+                got = master(mix, cap)
+                if cap == CARRY_HEADROOM[0] or not misses(got[1], got[3]):
+                    hi, (gm, y, gr, share) = cap, got
+                if not misses(got[1], got[3]):
+                    break
+            steps.append(f"sparse speech: music lifted {lift:.1f} dB between the lines, unchanged under them")
+    if music and (
+        gone := bedfit.silent_parts(np.sum([beds[i] for i in music], axis=0), sr, MUSIC_GONE_DB + max(0.0, float(C["duck_db"])))
+    ):
+        S["music_silent"] = gone  # heard in the finished mix, not read from the file's length (rushes#1080)
     capped = round(hi, 2) if hi is not None and gm >= hi - 1e-6 else None
-    pre = mix * np.float32(undb(gm))
-    y, gr = master_limit(_finite(pre, "master gain", S), sr, tp)
-    y = _finite(y, "master limiter", S)
-    share = limiter_share(pre, y, sr)
     sf.write(work / "mix.wav", y, sr, subtype="FLOAT")
     S["master"] = {"gain_db": round(gm, 2), "limiter_share": round(share, 4), "limiter_max_db": round(float(gr.max()), 2)}
     if capped is not None:
         S["master"]["capped_at_db"] = capped
     steps.append(f"master gain {gm:+.2f} dB, true-peak limiter at {tp - 0.1:g} dBTP")
     rep["limiter_share"] = round(share, 4)
-    rep["voice"] = measure(work / "voice_bus.wav", words or None)
-    rep["out"] = measure(work / "mix.wav", words or None)
+    rep["voice"] = measure(work / "voice_bus.wav", words or None, C.get("loud"))
+    rep["out"] = measure(work / "mix.wav", words or None, C.get("loud"))
     rep["beds"] = len(beds)
     fo = rep["out"].get("floor_pause")
     if beds and rep["voice"].get("floor_pause") is not None:  # the beds fill the pauses by design: gate the voice
         fo = round(rep["voice"]["floor_pause"] + gm - CENTRE_DB, 1)
         rep["voice_floor_in_master"] = fo
-    if fo is not None and fo > max_floor:  # report honestly what the gate would need and what the chain could give
+    max_floor = float(C.get("max_pause_floor", -55.0))
+    # Report what the gate would need and what the chain could give.
+    if not no_speech and fo is not None and fo > max_floor:
         total = floor0 + gv + gm - CENTRE_DB - max_floor  # room tone at the working level, brought to the output level
         can = plan["denoise_db"] + plan["expander_max_db"]
         rep["pause_floor"] = (

@@ -1,163 +1,361 @@
 name: CI
-# Required checks on main (the branch ruleset lists these job names): lint, test (3.11), test (3.13), ui, secrets,
-# coverage, workflow-lint, plus pr-title and changelog from pr-checks.yml. CONTRIBUTING.md, "How a PR gets merged".
+# A pull request's run says its tier first: ci-full-label.yml looks for it, so one commit never gets two full runs.
+run-name: "${{ github.event_name == 'pull_request' && format('{0} tier: {1}', contains(github.event.pull_request.labels.*.name, 'full-ci') && 'full' || 'fast', github.event.pull_request.title) || '' }}"
+# Required checks on main (the branch ruleset lists these job names; `test` aggregates the `shard` jobs): lint, test (3.11), test (3.13), ui, secrets,
+# coverage, workflow-lint, plus pr-review (pr-review.yml on a pull request, merge-queue.yml in a merge queue).
+# CONTRIBUTING.md, "How a PR gets merged".
 #
-# Where jobs run: on this repository, the maintainer's self-hosted runners (label box-public: one throwaway sandboxed
-# container per job, no secrets, internet-only network). On a fork, and when the repository variable CI_HOSTED is
-# "true" (break-glass), GitHub-hosted ubuntu-latest. The steps work on both.
+# Ordinary PRs run affected units on 3.13 and a fixed import and compatibility check on 3.11.
+# Pushes to main, dispatch, merge groups and full-ci run both complete suites and budgets.
+# Never listen to label edits here. A skipped check could hide an earlier failure on the same SHA.
+# ci-full-label.yml calls this workflow under separate check names. Selected units cannot stand in
+# for either full suite, so a late label always needs the complete tier unless it already ran.
+#
+# Where jobs run: always GitHub-hosted. A pull request from a fork runs code nobody has reviewed and cannot read the
+# repository's variables, so the choice is written here and not in a variable. tests/test_tooling.py keeps it.
 on:
   push: {branches: [main]}
   pull_request:
+    types: [opened, synchronize, reopened]  # never labeled/unlabeled/edited: see above
+  merge_group:
+  workflow_dispatch:
+  workflow_call:  # from ci-full-label.yml only, when a PR gets the label `full-ci`
 permissions: {}
+env:
+  FULL_CI: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || github.event.action == 'labeled') && 'true' || 'false' }}
+# On linear main keep running + newest pending push. Dispatch cannot displace a pending push.
+# PRs supersede older jobs individually. Aggregators always report, even on failure.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
+  cancel-in-progress: false
 jobs:
   lint:
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
+    outputs:
+      files: ${{ steps.plan.outputs.files }}
+      slices: ${{ steps.plan.outputs.slices }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-lint-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions: {contents: read}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, fetch-depth: 2}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: {python-version: "3.13"}
-      - name: Lint (ruff check)
-        run: uv run --only-group dev ruff check src tests
-      - name: Format (ruff format --check; `uv run ruff format src tests` fixes it)
-        run: uv run --only-group dev ruff format --check src tests
+        with: {python-version: "3.13", enable-cache: true, cache-dependency-glob: uv.lock}
+      - name: Lint and format
+        run: |
+          uv run --only-group dev ruff check src tests scripts
+          .venv/bin/ruff format --check src tests
+      - name: Lockfile is current (`uv lock` fixes it; the Dockerfile installs exactly what uv.lock says)
+        run: uv lock --check
       - name: Changelog fragments build (changelog.d/README.md)
         run: uvx --from 'towncrier==26.9.0' towncrier build --draft --version next > /dev/null
+      - name: Choose Python test files
+        id: plan
+        run: uv run --only-group dev python scripts/ci/affected.py tests
 
-  test:
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
+  shard:
+    needs: lint
+    name: shard (${{ matrix.python }}, ${{ matrix.shard }}/${{ needs.lint.outputs.slices }})
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-shard-${{ matrix.python }}-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions: {contents: read}
     timeout-minutes: 60
+    env:
+      TEST_FILES: ${{ needs.lint.outputs.files }}
+      RUSHES_TEST_SHARD: ${{ matrix.shard }}/${{ needs.lint.outputs.slices }}
+      # Slice 1 also runs the budgets below in the full tier: so many seconds less of the suite.
+      RUSHES_TEST_FIRST_SHARD_EXTRA_S: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || github.event.action == 'labeled') && '210' || '0' }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
+        python: ${{ fromJSON(github.event_name == 'pull_request' && github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '["3.13"]' || '["3.11","3.13"]') }}
+        shard: ${{ fromJSON(needs.lint.outputs.slices == '1' && '[1]' || '[1,2,3]') }}
         include:
-          - {python: "3.11", extras: "--extra matte --extra face --extra audio", coverage: true}  # the cheap model/extra tests run here
+          # The cheap model/extra tests run here, with coverage. Coverage is collected on 3.13, never 3.11: CPython 3.11
+          # guards sys.settrace with one process-wide flag, so under coverage's per-thread trace hook a thread that starts
+          # while another installs its hook dies in threading._bootstrap_inner before its target runs (RuntimeError
+          # "Cannot install a trace function while another trace function is being installed"; #215, #556). 3.12 removed it.
+          - {python: "3.13", extras: "--extra matte --extra face --extra audio --extra cinetic", coverage: true}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false, fetch-depth: 0}
+        with: {persist-credentials: false, fetch-depth: 2}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: {python-version: "${{ matrix.python }}"}
-      - name: System tools (ffmpeg, fonts; preinstalled on the self-hosted image)
+        with: {python-version: "${{ matrix.python }}", enable-cache: true, cache-dependency-glob: uv.lock}
+      - name: System tools (ffmpeg, fonts)
         run: |
-          if command -v ffmpeg > /dev/null && fc-list | grep -qi dejavu; then ffmpeg -hide_banner -version | head -1
-          else sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig; fi
+          if command -v ffmpeg > /dev/null && grep -qi dejavu <<< "$(fc-list)"; then ffmpeg -hide_banner -version | head -1
+          else .github/scripts/apt-install.sh ffmpeg fonts-dejavu-core fontconfig; fi
+      - name: libEGL for skia-python (the cinetic extra)
+        if: ${{ contains(matrix.extras, 'cinetic') }}
+        run: |
+          if ldconfig -p | grep -q 'libEGL\.so\.1'; then echo "libEGL present"
+          else .github/scripts/apt-install.sh libegl1; fi
       - name: Install
         env: {EXTRAS: "${{ matrix.extras }}"}
         run: |
-          extras=()
-          read -r -a extras <<< "$EXTRAS"
+          read -ra extras <<< "$EXTRAS"  # EXTRAS holds zero or more "--extra name" flags
           uv sync --group dev --extra serve "${extras[@]}"
+      - name: PyTorch's CPU build (the gpu extra; skin's torch path is tested on its CPU device)
+        if: ${{ matrix.coverage }}
+        run: uv pip install 'torch==2.9.1' --index-url https://download.pytorch.org/whl/cpu
       - name: Type check (non-blocking)
+        if: matrix.shard == 1  # the same answer in every slice
         run: uv run ty check src
         continue-on-error: true
       - name: Licence check (the serve extra's Python dependencies)
+        if: matrix.shard == 1  # the same answer in every slice
         run: uv run python scripts/licence_check.py serve
-      - name: Tests (unit + end-to-end on the CC0 sample take, CPU)
+      - name: Which tests (fast tier = units; full tier = units + end-to-end on the CC0 sample take, CPU)
+        run: |
+          if [ "$FULL_CI" = true ]; then m="not budget"; else m="not budget and not e2e and not smoke"; fi
+          echo "PYTEST_MARKERS=$m" >> "$GITHUB_ENV"
+          echo "tier: $([ "$FULL_CI" = true ] && echo full || echo fast) (-m \"$m\")" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tests
         if: ${{ !matrix.coverage }}
-        run: uv run pytest -q -n auto -m "not budget"
-      - name: Tests with coverage (unit + end-to-end on the CC0 sample take, CPU)
+        run: uv run pytest -q -n auto --dist worksteal -m "$PYTEST_MARKERS" --durations=0 --durations-min=0.5
+      - name: Tests with coverage
         if: ${{ matrix.coverage }}
-        run: uv run --with 'pytest-cov==7.1.0' pytest -q -n auto -m "not budget" --cov=rushes --cov-report=xml:coverage.xml
-      - name: Time and CPU budgets (alone, after the parallel suite)
-        # The self-hosted pool shares its CPUs with heavier work at a lower priority, by design: there the budgets are looser.
+        # sysmon: Python 3.12+ tells coverage about each line once instead of calling it for every one that runs
+        env: {COVERAGE_FILE: ".coverage.shard${{ matrix.shard }}", COVERAGE_CORE: sysmon}
+        run: |
+          read -ra files <<< "$TEST_FILES"  # validated paths, empty for the entire suite
+          uv run --with 'pytest-cov==7.1.0' pytest -q -n auto --dist worksteal -m "$PYTEST_MARKERS" --durations=0 --durations-min=0.5 --cov=rushes "${files[@]}"
+      - name: Time and CPU budgets (full tier; alone, after the parallel suite; once per Python, on shard 1)
+        if: ${{ env.FULL_CI == 'true' && matrix.shard == 1 }}
         env:
-          RUSHES_E2E_BUDGET_S: ${{ runner.environment == 'self-hosted' && '300' || '' }}
-          RUSHES_SMOKE_BUDGET_S: ${{ runner.environment == 'self-hosted' && '300' || '' }}
-          RUSHES_DRAFT_CPU_RATIO: ${{ runner.environment == 'self-hosted' && '0.4' || '' }}
+          RUSHES_TEST_SHARD: ""  # all budget tests, not one slice
         run: uv run pytest -q -m budget
-      - name: Keep the coverage report for the coverage job
-        if: ${{ matrix.coverage && github.event_name == 'pull_request' }}
+      - name: Keep this slice's coverage data for the aggregator
+        if: matrix.coverage && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: coverage-xml, path: coverage.xml, if-no-files-found: error, retention-days: 7}
+        with: {name: "coverage-data-${{ matrix.shard }}", path: ".coverage.shard${{ matrix.shard }}", include-hidden-files: true, if-no-files-found: error, retention-days: 1}
       - name: Upload e2e artifacts on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-${{ matrix.python }}
+          name: e2e-${{ matrix.python }}-${{ matrix.shard }}
           path: /tmp/pytest-of-*/**/out/out/*.json
           if-no-files-found: ignore
 
-  coverage:
-    # Lines a pull request adds or changes under src/ must be at least 80% covered by the tests (diff-cover against
-    # the PR's base). Lines outside src/ and unchanged lines do not count.
-    if: github.event_name == 'pull_request'
-    needs: test
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
+  test:
+    name: test (${{ matrix.python }})
+    # Every required aggregator runs and rejects failed, skipped or cancelled slices.
+    needs: shard
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'pull_request' && github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '["3.13"]' || '["3.11","3.13"]') }}
+    steps:
+      - name: Every slice passed
+        env: {RESULT: "${{ needs.shard.result }}"}
+        run: |
+          echo "slices: $RESULT"
+          [ "$RESULT" = success ] || exit 1
+
+  oldest:
+    # This job owns test (3.11) only on ordinary PRs. In full runs both names come from test.
+    # Full runs also load the real ASR libraries at their declared floors on the oldest Python.
+    # The lock cannot show that a floor in pyproject.toml is too low: faster-whisper>=1.1 allowed a
+    # version without WhisperModel(revision=...), and 1.2 imports requests, which no dependency of the asr extra brought.
+    name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && 'test (3.11)' || 'lowest (asr)' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-oldest-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions: {contents: read}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false, fetch-depth: 0}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: coverage-xml}
+        with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: {python-version: "3.13", enable-cache: false}
-      - name: Changed lines are covered (80%)
-        env: {BASE_SHA: "${{ github.event.pull_request.base.sha }}"}
+        with: {python-version: "3.11", enable-cache: true, cache-dependency-glob: pyproject.toml}
+      - name: Install and import every module, including the CPU PyTorch backend
+        if: env.FULL_CI != 'true'
         run: |
+          uv sync --group dev --extra serve
+          uv pip install 'torch==2.9.1' --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/python scripts/ci/import_all.py
+          .venv/bin/python -m pytest -q tests/test_broll.py tests/test_publish.py tests/test_transitions.py::test_match_scoring_and_threshold
+      - name: System tools for the dependency floors
+        if: env.FULL_CI == 'true'
+        run: command -v ffmpeg > /dev/null || { .github/scripts/apt-install.sh ffmpeg; }
+      - name: Install the extra at its declared floors
+        if: env.FULL_CI == 'true'
+        run: |
+          uv venv --python 3.11 .venv-lowest
+          uv pip install --python .venv-lowest --resolution lowest-direct -e ".[asr]" --group dev
+          uv pip list --python .venv-lowest | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tests that load the real libraries
+        if: env.FULL_CI == 'true'
+        run: .venv-lowest/bin/python -m pytest -q -n auto -m "not budget and not e2e and not smoke" tests/test_asr_model_pin.py tests/test_transcribe_audio.py
+
+  coverage:
+    # Even a failed prerequisite must produce a real red check on the PR.
+    needs: [lint, shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-coverage-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions: {contents: read}
+    timeout-minutes: 10
+    steps:
+      - name: Require all slices
+        env: {RESULT: "${{ needs.shard.result }}"}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with: {pattern: "coverage-data-*", merge-multiple: true}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with: {python-version: "3.13", enable-cache: false}
+      - name: Combine the coverage data
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env: {SLICES: "${{ needs.lint.outputs.slices }}"}
+        run: |
+          [[ "$SLICES" == 1 || "$SLICES" == 3 ]]
+          for n in $(seq "$SLICES"); do test -s ".coverage.shard$n"; done
+          uvx --from 'coverage==7.18.0' coverage combine .coverage.*
+          uvx --from 'coverage==7.18.0' coverage xml -o coverage.xml
+      - name: Keep the coverage report
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: coverage-xml, path: coverage.xml, if-no-files-found: error, retention-days: 7}
+      - name: Changed lines are covered (80%)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}  # what this pull request changes, not what main did since
+          ENFORCE: ${{ env.FULL_CI }}
+        run: |
+          rc=0
           uvx --from 'diff-cover==12.0.0' diff-cover coverage.xml --compare-branch "$BASE_SHA" --include 'src/*' \
-            --fail-under 80 --markdown-report diff-cover.md
+            --fail-under 80 --markdown-report diff-cover.md || rc=$?
+          [ -s diff-cover.md ] || { echo "diff-cover wrote no report (exit $rc)"; exit 1; }
           cat diff-cover.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if [ "$ENFORCE" = true ]; then exit "$rc"; fi
+            echo "::warning title=coverage (fast tier, not enforced)::Changed lines are under 80% covered by the unit tests alone. Label the PR full-ci to enforce the limit with the whole suite."
+          fi
 
   ui:
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-ui-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions: {contents: read}
     timeout-minutes: 30
     defaults: {run: {working-directory: ui}}
     env: {DO_NOT_TRACK: "1", npm_config_fund: "false", npm_config_audit: "false", npm_config_update_notifier: "false"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
+        with:
+          persist-credentials: false
+          fetch-depth: 2  # the merge commit and the tip it goes to: what the pull request changes
+          # Only what this job may read (UI_INPUTS in scripts/ci/affected.py), on every run: so a change to any other file
+          # cannot matter to it, and it is left out for one.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.gitattributes
+            /.github/
+            /desktop/
+            /docs/assets/thumbs-target/nasa-ice-age/plate.jpg
+            /docs/design/GLOSSARY.md
+            /examples/sample-take/
+            /scripts/ci/
+            /scripts/licence_check_js.mjs
+            /src/rushes/pipeline.py
+            /src/rushes/data/schema/profile.schema.json
+            /src/rushes/data/schema/artifacts/edit_log.json
+            /tests/data/
+            /tests/fixtures/
+            /ui/
+      - name: Can this change reach the studio?
+        id: affected
+        working-directory: .
+        run: python3 scripts/ci/affected.py ui
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.affected.outputs.run == 'true'
         with: {node-version: "22.24.0", cache: npm, cache-dependency-path: ui/package-lock.json}
       - name: Install (lockfile, no install scripts)
+        if: steps.affected.outputs.run == 'true'
         run: npm ci --ignore-scripts
       - name: Licence check (production dependencies must be permissive)
+        if: steps.affected.outputs.run == 'true'
         run: node ../scripts/licence_check_js.mjs --lock package-lock.json
       - name: Type check
+        if: steps.affected.outputs.run == 'true'
         run: npx svelte-check --tsconfig ./tsconfig.json --fail-on-warnings
       - name: Unit and component tests
-        run: npx vitest run --maxWorkers 2
+        if: steps.affected.outputs.run == 'true'
+        run: npx vitest run
       - name: Build
+        if: steps.affected.outputs.run == 'true'
         run: npx vite build
+      - name: System tools (ffmpeg makes the storyboard player's test media)
+        if: steps.affected.outputs.run == 'true'
+        working-directory: .
+        run: command -v ffmpeg > /dev/null || { .github/scripts/apt-install.sh ffmpeg; }
       - name: Browser smoke tests against the mock server
-        # The self-hosted image has Chromium's system libraries; GitHub-hosted runners install them.
+        if: steps.affected.outputs.run == 'true'
         run: |
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then npx playwright install --with-deps chromium
-          else npx playwright install chromium; fi
+          npx playwright install --with-deps chromium
           npx playwright test
 
   secrets:
     name: secrets
-    # The scrub check (personal data, private hostnames/paths, tracking links, key patterns) and gitleaks over the
-    # pull request's commits.
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
-    permissions: {contents: read, pull-requests: read}  # gitleaks-action lists a PR's commits
+    # The scrub check (personal data, private hostnames/paths, tracking links, key patterns), which also runs gitleaks
+    # over the whole history. gitleaks is its own release, checked against its digest: the gitleaks action needs an
+    # answer from the GitHub API and a licence server before it scans.
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-secrets-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions: {contents: read}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
-      - name: Scrub check
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/bin" gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Scrub check and gitleaks
+        env: {REQUIRE_GITLEAKS: "1"}
         run: scripts/scrub_check.sh
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env: {GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
 
   workflow-lint:
     # actionlint (syntax, expressions, shellcheck of run steps) and zizmor (workflow security: injection, credential
     # persistence, dangerous triggers, unpinned actions). Every third-party action is pinned by full commit SHA.
-    runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-public"]') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-workflow-lint-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && '-full-ci' || '' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions: {contents: read}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, sparse-checkout: .github}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {enable-cache: false}
       - name: actionlint

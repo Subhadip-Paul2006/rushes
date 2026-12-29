@@ -30,7 +30,7 @@ CTranslate2 backend; CUDA float16 or CPU int8. The Python-only ASR path (no comp
 
 - **Tier:** core (flags: weights-separate, attribution)
 - **Licence:** MIT (onnx-asr); weights CC-BY-4.0
-- **Pinned:** `v0.12.0`  **Update source:** `pypi:onnx-asr`
+- **Pinned:** `0.13.0`  **Update source:** `pypi:onnx-asr`
 - **Repo:** https://github.com/istupakov/onnx-asr  **Home:** https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
 - **Install:** `pip install onnx-asr[cpu,hub]`
 - **Used by:** transcribe  **Formats:** all  **Hardware:** cpu, cuda, rocm, apple
@@ -54,11 +54,23 @@ About 65 ms word-boundary error (TIMIT). PyTorch; ROCm via AMD gfx1150 wheels.
 
 - **Tier:** plugin (flags: nc, weights-separate)
 - **Licence:** code MIT; weights CC-BY-NC-4.0 (Nyra Health)
-- **Pinned:** `v2.1.0`  **Update source:** `github:nyrahealth/CrisperWhisper`
+- **Pinned:** `2.2.0`  **Update source:** `github:nyrahealth/CrisperWhisper`
 - **Repo:** https://github.com/nyrahealth/CrisperWhisper  **Home:** https://huggingface.co/nyrahealth/CrisperWhisper
 - **Install:** `optional plugin; user fetches weights`
 - **Used by:** cut  **Formats:** talking-head, podcast, screen-tutorial  **Hardware:** cuda, rocm, cpu
 - **Fallback:** gap heuristics over WhisperX/Parakeet timings + deterministic filler lexicon (rushes retakes stage)
 
 Best filler/repeat recall and ~30 ms boundaries, but NC weights: never default, never vendored.
+
+## CTranslate2 (the faster-whisper inference engine)
+
+- **Tier:** core
+- **Licence:** MIT
+- **Pinned:** `4.9.5`  **Update source:** `pypi:ctranslate2`
+- **Repo:** https://github.com/OpenNMT/CTranslate2  **Home:** https://opennmt.net/CTranslate2/
+- **Install:** `pip install 'rushes[asr]' (a dependency of faster-whisper)`
+- **Used by:** transcribe  **Formats:** all  **Hardware:** cpu, cuda
+- **Fallback:** faster-whisper on CPU int8
+
+Rushes probes it directly for the CUDA libraries it was built for before it offers ASR on a GPU.
 

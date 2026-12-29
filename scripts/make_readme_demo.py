@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the README before/after loop from a finished Rushes run and its raw take.
+"""Build a before/after loop from a finished Rushes run and the original recording.
 
 The loop is a time-aligned split: the left side plays the raw take, the right side plays the Rushes master, at the
 same moment of speech (the run's EDL maps each output frame to its source frame). A strip under the picture draws
@@ -8,7 +8,7 @@ the whole raw take with the kept pieces solid and the removed time dim, and a pl
   python scripts/make_readme_demo.py RUN_DIR RAW_VIDEO OUT_DIR --font Inter-Variable.ttf [--start 0 --length 24]
 
 Writes OUT_DIR/before-after.mp4 (H.264, faststart, silent), OUT_DIR/before-after.webp (animated) and
-OUT_DIR/poster.png. Only run it on footage you may redistribute (the README uses public-domain NASA footage).
+OUT_DIR/poster.png. Only run it on footage you may redistribute.
 The font is any variable Inter build (OFL-1.1), e.g. ui/node_modules/@fontsource-variable/inter/files/
 inter-latin-wght-normal.woff2 after `npm ci` in ui/.
 """
@@ -166,11 +166,11 @@ def main() -> int:
     ap.add_argument("--allow-failed-qa", action="store_true", help="draft assets from a run whose QA failed")
     a = ap.parse_args()
 
-    qa = json.loads((a.run / "out/qa.json").read_text())
+    qa = json.loads((a.run / "out/qa.json").read_text(encoding="utf-8"))
     if not qa.get("pass") and not a.allow_failed_qa:
         sys.exit(f"QA failed for {a.run} ({', '.join(qa.get('failed', []))}); re-render, or --allow-failed-qa for a draft")
-    edl = json.loads((a.run / "work/edl.json").read_text())
-    master = json.loads((a.run / "out/master.json").read_text())
+    edl = json.loads((a.run / "work/edl.json").read_text(encoding="utf-8"))
+    master = json.loads((a.run / "out/master.json").read_text(encoding="utf-8"))
     pieces, fps = edl["pieces"], edl["out_fps"]
     rate = str(Fraction(fps).limit_denominator(1001))  # 30000/1001, not 29.97002997: a float rate drops frames in fps=
     raw_len, cut_len = float(edl["source_duration"]), float(edl["runtime"])

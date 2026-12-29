@@ -1,4 +1,8 @@
-"""Engine ports and the plugin API (DESIGN 8.6, ADR 0003, 0004, 0011)."""
+"""Engine ports and the plugin API (DESIGN 8.6, ADR 0003, 0004, 0011).
+
+Invariants:
+- Keep test-only ports out of the default profile schema. Test: tests/test_engines.py::test_engine_params_merged_into_profile_schema
+"""
 
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ from .ports import (
     FnEngine,
     Manifest,
     Port,
+    ProviderCreationError,
     is_permissive,
     port,
 )
@@ -26,10 +31,15 @@ CORE_MODULES: tuple[str, ...] = (
     "rushes.engines.matte",
     "rushes.engines.matte_birefnet",
     "rushes.engines.matte_mediapipe",
+    "rushes.engines.matte_finish",
+    "rushes.engines.qa_alpha",
     "rushes.engines.graphics",
-    "rushes.engines.thumbnail_render",
+    "rushes.engines.graphics_cinetic",
     "rushes.engines.depth",
     "rushes.engines.asr",
+    "rushes.engines.audiotag",
+    "rushes.engines.frames",
+    "rushes.engines.encode",
 )
 
 
@@ -51,6 +61,7 @@ __all__ = [
     "FnEngine",
     "Manifest",
     "Port",
+    "ProviderCreationError",
     "builtin_ports",
     "is_permissive",
     "port",

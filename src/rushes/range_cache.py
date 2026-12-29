@@ -11,7 +11,8 @@ range changed.
 Contract for range engines:
 
 * the request is a dataclass with ``rush`` (a file), ``f0``/``f1`` (**source** frame indices, end exclusive) and
-  ``fps``; other fields are part of the key (``Path`` fields by a cheap content fingerprint);
+  ``fps``; other fields, including a delay-aware ``tail_clone``, survive overlap padding and are part of the key
+  (``Path`` fields by a cheap content fingerprint);
 * the engine clamps ``f1`` to the end of the rush and reports the frames it produced in ``res.frames``;
 * the result is a dataclass holding its frames in one file (or folder) named by the class variable ``range_field``,
   with ``trim(lead, keep, dst) -> result`` writing frames ``[lead, lead + keep)`` to ``dst``; its other fields are
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -43,6 +45,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .cache import atomic_write, hashes_memo, rush_hash
+from .folders import move_folder, replace_folder
+from .media import source_frame
 from .util import fhash, log, user_cache_dir
 
 if TYPE_CHECKING:
@@ -65,14 +69,14 @@ def default_root() -> Path:
 def piece_range(piece: Piece, fps: float, out_fps: float | None = None, offset: float = 0.0) -> tuple[int, int]:
     """A piece's **source** frame range at the rush's ``fps``: what a range engine is asked for and keyed on.
 
-    ``offset`` is the rush's sync offset (rush time = Take time + offset; ingest ``offsets[role]``, 0 for main), the
-    same shift render applies to a camera rush.
+    ``offset`` is the rush's VIDEO offset from :func:`rushes.timeline.video_offset_s` (rush picture time = Take time +
+    audio sync offset + picture delay), the same shift render applies.
 
     Output frame indices (``piece.f0``/``f1``) shift whenever an earlier piece changes; source frames do not, so an
     edit elsewhere leaves this piece's cache entry valid. At the output rate the count is exactly ``piece.frames``
     (the frames render cuts, carry-F7); at another rate it is the piece's duration in source frames.
     """
-    s0 = max(0, round((piece.src0 + offset) * fps))  # render clamps the same way
+    s0 = source_frame(piece.src0, offset, fps)
     if out_fps is None or abs(out_fps - fps) < 1e-9:
         return s0, s0 + piece.frames
     return s0, s0 + max(1, round((piece.src1 - piece.src0) * fps))
@@ -102,6 +106,25 @@ def _remove(p: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def _tidy(p: Path) -> bool:
+    """Remove ``p`` while pruning. False when someone has it open (Windows): it goes the next time, and a run that only
+    makes room never stops for it."""
+    try:
+        _remove(p)
+    except PermissionError:
+        return False
+    return True
+
+
+def _place(tmp: Path, dst: Path) -> None:
+    if tmp.is_dir():
+        replace_folder(tmp, dst)
+    elif _tidy(dst):
+        os.replace(tmp, dst)
+    else:  # the same key holds the same frames: the copy in use stays
+        _remove(tmp)
+
+
 class RangeCache:
     """Content-addressed store of range results, pruned least-recently-used first to ``max_gb`` (1 GB = 10^9 bytes)."""
 
@@ -124,7 +147,7 @@ class RangeCache:
 
     def _read(self, key: str) -> tuple[str, dict] | None:
         try:
-            raw = self._rec_path(key).read_text()
+            raw = self._rec_path(key).read_text(encoding="utf-8")
             rec = json.loads(raw)
         except (OSError, ValueError):
             return None
@@ -152,8 +175,8 @@ class RangeCache:
         rec["used"] = _now_ns()
         try:
             with atomic_write(rec_path) as tmp:
-                tmp.write_text(json.dumps(rec))
-                if rec_path.read_text() != raw:
+                tmp.write_text(json.dumps(rec), encoding="utf-8")
+                if rec_path.read_text(encoding="utf-8") != raw:
                     raise _Changed
         except (OSError, _Changed):
             pass  # changed meanwhile, pruned, or a read-only cache: the hit is still served
@@ -169,13 +192,19 @@ class RangeCache:
         dst = d / (digest + "".join(src.suffixes[-1:]))
         tmp = d / f".{dst.name}.{os.getpid()}.tmp"
         _remove(tmp)
-        shutil.move(str(src), tmp)
-        _remove(dst)
-        os.replace(tmp, dst)
+        if src.is_dir():
+            try:
+                move_folder(src, tmp)
+            except OSError:  # another disk, or still in use: a copy does not need the original to be let go
+                shutil.copytree(src, tmp)
+                _remove(src)
+        else:
+            shutil.move(str(src), tmp)
+        _place(tmp, dst)
         t = _now_ns()
         rec = {"key": key, "file": dst.name, "bytes": _size(dst), "created": t, "used": t, "meta": meta or {}}
         with atomic_write(rec_path) as w:
-            w.write_text(json.dumps(rec))
+            w.write_text(json.dumps(rec), encoding="utf-8")
         return dst
 
     def _scan(self, prune: bool) -> tuple[list[tuple[int, int, Path, Path]], int]:
@@ -195,16 +224,16 @@ class RangeCache:
                 if not name.endswith(_REC):
                     continue
                 try:
-                    rec = json.loads(p.read_text())
+                    rec = json.loads(p.read_text(encoding="utf-8"))
                     data = d / Path(rec["file"]).name
                     used = int(rec.get("used", 0))
-                except (OSError, ValueError, KeyError, TypeError):
-                    if prune:
-                        p.unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    if prune and not (os.name == "nt" and isinstance(e, PermissionError)):  # there: just being written
+                        _tidy(p)
                     continue
                 if not data.exists():
                     if prune:
-                        p.unlink(missing_ok=True)  # data pruned or lost: the record alone is useless
+                        _tidy(p)  # data pruned or lost: the record alone is useless
                     continue
                 owned |= {name, data.name}
                 entries.append((used, _size(data), p, data))
@@ -216,8 +245,8 @@ class RangeCache:
                 except OSError:
                     continue
                 if stale:  # a partial store or data whose record never got written
-                    freed += _size(p)
-                    _remove(p)
+                    size = _size(p)
+                    freed += size if _tidy(p) else 0
         return entries, freed
 
     def info(self, prune: bool = False) -> dict[str, Any]:
@@ -244,8 +273,9 @@ class RangeCache:
         for _used, n, rec, data in sorted(entries, key=lambda e: e[0]):
             if total <= cap:
                 break
-            rec.unlink(missing_ok=True)  # record first: a concurrent reader then sees a miss, not a missing file
-            _remove(data)
+            if not _tidy(rec):  # record first: a concurrent reader then sees a miss, not a missing file
+                continue
+            _tidy(data)  # still open somewhere: without its record it is a leftover, removed once it is old
             total -= n
             freed += n
         return freed
@@ -264,7 +294,7 @@ def _req_extras(req: Any) -> dict[str, Any]:
     """Request fields other than the range itself, as key material (existing files by content fingerprint)."""
     out: dict[str, Any] = {}
     for f in dataclasses.fields(req):
-        if f.name in ("rush", "f0", "f1"):
+        if f.name in ("rush", "f0", "f1") or f.metadata.get("range_cache") is False:
             continue
         v = getattr(req, f.name)
         if isinstance(v, Path):
@@ -316,8 +346,9 @@ def _hand_out(src: Path, ctx: Ctx, folder: str, name: str) -> Path | None:
     except (OSError, shutil.Error):
         _remove(tmp)
         return None
-    _remove(dst)
-    os.replace(tmp, dst)
+    _place(tmp, dst)
+    # which of them the current settings use (by name: no part of what an engine makes)
+    importlib.import_module(".workfiles", __package__).range_used(ctx.outdir, ctx.stage, f"{folder}/{name}")
     return dst
 
 
@@ -329,7 +360,7 @@ def _link_or_copy(src: Any, dst: Any) -> Any:
     return dst
 
 
-def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
+def run_range(bound: BoundEngine, req: Any, ctx: Ctx, *, cache_only: bool = False) -> Any:
     """``BoundEngine.run`` for ``unit = "range"`` engines: pad, serve hits, run misses, trim exactly, store."""
     from .engines.ports import PORTS, EngineCtx, EngineError  # noqa: PLC0415
 
@@ -385,6 +416,8 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
         res = _rebuild(meta, path)
         if res is None:
             return None
+        if cache_only:
+            return res  # existence check only, no hand-out or hit recorded
         mine = _hand_out(path, ctx, path.parent.name, path.name)
         if mine is None:
             log(f"{m.id}: cache entry {k} was pruned while being read; running the range again")
@@ -393,7 +426,12 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
         bound.note_engine(ctx, str(meta.get("backend", backend)), req)
         return dataclasses.replace(res, **{type(res).range_field: mine})
 
-    res, backend, scratch = bound.attempt(dataclasses.replace(req, f0=p0, f1=p1), ctx, lookup=lookup)
+    if cache_only:  # a disconnected worker may have finished a later piece on a previous run
+        return lookup(bound.backend)
+    padded = {"f0": p0, "f1": p1}
+    if "temporal_reset" in getattr(req, "__dataclass_fields__", {}):
+        padded["temporal_reset"] = lead
+    res, backend, scratch = bound.attempt(dataclasses.replace(req, **padded), ctx, lookup=lookup)
     if scratch is None:
         return res
     try:

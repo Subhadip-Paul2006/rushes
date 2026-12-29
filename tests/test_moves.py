@@ -25,9 +25,11 @@ def make_pieces(durs: list[float], gaps: list[float] | None = None) -> list[dict
     return out
 
 
-def face_track(pieces: list[dict], box=(0.42, 0.2, 0.16, 0.28)) -> list[dict]:
+def face_track(pieces: list[dict], box=(0.42, 0.2, 0.16, 0.28), rate: int = 2) -> list[dict]:
+    """A still face, ``rate`` samples per second (analyze.fps; a join is measured only from samples within 0.25 s of
+    it, so the tests of the joins use the profile default of 5)."""
     end = pieces[-1]["src1"] + 1 if pieces else 1
-    return [{"t": i / 2, "box": list(box), "frontal": True} for i in range(int(end * 2) + 1)]
+    return [{"t": i / rate, "box": list(box), "frontal": True} for i in range(int(end * rate) + 1)]
 
 
 def words_for(pieces: list[dict], first: dict[int, str] | None = None) -> list[dict]:
@@ -101,13 +103,11 @@ def test_properties_on_random_edits(d, style, head):
         x, y, w, h = rect(sc[k], cx[k], cy[k])
         assert x >= -1e-9 and y >= -1e-9 and x + w <= 1 + 1e-9 and y + h <= 1 + 1e-9
     for m in plan.moves:
-        lo, hi = {"push-in": (S.push[0], S.push[1]), "punch-in": (1.0 + M.MIN_STEP, S.punch[1]), "ken-burns": (1.0, S.kb)}[
-            m["kind"]
-        ]
+        lo, hi = {"push-in": (S.push[0], S.push[1]), "punch-in": (1.0 + M.MIN_STEP, S.punch[1])}[m["kind"]]
         assert lo - 1e-9 <= m["scale1"] <= hi + 1e-9 and m["scale1"] <= max(1.0, cap) + 1e-9  # style bounds, cap
         assert m["scale1"] >= m["scale0"]  # eased scale is monotonic per move (pushes go in)
-    # the per-minute cap on push-ins and Ken Burns: every 60 s window
-    starts = sorted(m["out0"] for m in plan.moves if m["kind"] != "punch-in")
+    # the per-minute cap on push-ins: every 60 s window
+    starts = sorted(m["out0"] for m in plan.moves if m["kind"] not in ("punch-in", "cut-cover"))
     for a in starts:
         assert sum(a <= b < a + 60 for b in starts) <= S.max_per_min
     # no two consecutive punch-ins at one scale
@@ -174,13 +174,15 @@ def test_no_face_engine_places_nothing_and_says_why():
     assert plan.moves == [] and any("face" in w for w in plan.warnings)
 
 
-def test_screen_pieces_get_ken_burns_with_text_cap():
+@pytest.mark.parametrize("head", [1.0, 1.333, 2.0])
+def test_screen_pieces_get_no_decorative_move_however_salient(head):
+    """A salient sentence is no reason to move a screen recording, whatever room the source leaves."""
     pieces = make_pieces([10.0, 10.0])
     fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(text_cap=1.02), chapters=[])
-    kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
-    assert kb and all(m["scale1"] <= 1.02 + 1e-9 for m in kb)
-    assert all(c["exempt"] == "no face" for c in plan.cuts)
+    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(headroom=head), chapters=[])
+    assert plan.moves == []
+    assert all(c["exempt"] is None and c["screen"] and c["coverage"] == "crossfade" for c in plan.cuts)
+    assert M.gates(plan.doc())[0]["moves_jump_cuts"]
 
 
 def test_4k_to_1080_reports_no_upscale():
@@ -205,18 +207,17 @@ def test_softness_info_below_max_fails_above():
     assert 1.0 < info["moves"]["max_upscale"] <= 1.10 and gates["moves_softness"]
     doc = run(pieces, style="energetic", headroom=1.0, max_upscale=1.05, over_headroom="warn").doc()
     gates, info = M.gates(doc)
-    assert not gates["moves_softness"] and info["moves"]["max_upscale"] == pytest.approx(1.15)
+    assert not gates["moves_softness"] and info["moves"]["max_upscale"] == pytest.approx(1.06)  # hard punches <= 1.06
 
 
-def test_cap_too_small_for_punch_ins_still_dissolves_the_visible_jumps():
-    """No room to punch in is no reason to leave a visible jump bare: a dissolve needs no scale headroom."""
+def test_cap_too_small_for_punch_ins_leaves_displaced_faces_clean():
     from .test_moves_covers import box, plan  # noqa: PLC0415
 
     pieces = make_pieces([3.0] * 4)
     p = plan(pieces, [box(), box(0.03), box(), box(0.03)], headroom=1.0, max_upscale=1.03)
     assert not [m for m in p.moves if m["kind"] == "punch-in"]
     assert not any(c["exempt"] == "no headroom" for c in p.cuts)
-    assert {d["piece"] for d in p.dissolves} == {1, 2, 3} and all(c["exempt"] is None for c in p.cuts)
+    assert not p.dissolves and all("clean cut" in c["exempt"] for c in p.cuts)
     assert all(M.gates(p.doc())[0].values())
 
 
@@ -256,7 +257,7 @@ def test_ids_are_r2_decision_ids_and_stable():
 def test_considerations_name_candidates_and_the_decision():
     pieces = make_pieces([12.0, 3.0, 3.0])
     plan = run(pieces)
-    ids = {m["id"] for m in plan.moves}
+    ids = {m["id"] for m in plan.moves} | {d["id"] for d in plan.dissolves}  # soft cuts are decisions too
     decided = [c for c in plan.considered if c.get("decision_id")]
     assert {c["decision_id"] for c in decided} == ids
     for c in decided:
@@ -267,22 +268,6 @@ def test_off_plans_nothing():
     pieces = make_pieces([12.0, 3.0])
     plan = run(pieces, style="off")
     assert plan.moves == [] and plan.cuts == []
-
-
-def test_screen_without_ocr_evidence_gets_no_ken_burns_at_headroom_1():
-    pieces = make_pieces([10.0, 10.0])
-    fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.0), chapters=[])
-    assert not [m for m in plan.moves if m["kind"] == "ken-burns"]
-    assert any(c["reason"].startswith("no ken-burns") for c in plan.considered)
-
-
-def test_screen_without_ocr_evidence_moves_losslessly_with_headroom():
-    pieces = make_pieces([10.0, 10.0])
-    fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.333), chapters=[])  # 1440p into 1080p
-    kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
-    assert kb and all(m["upscale"] <= 1.0 + 1e-9 and m["scale1"] <= M.STYLES["subtle"].kb + 1e-9 for m in kb)
 
 
 def test_exempt_jump_cuts_are_recorded_as_decisions():
@@ -315,17 +300,16 @@ def mixed_track(pieces, has_face, box):
     return out
 
 
-@given(e=edits(), style=styles, head=st.floats(0.5, 2.5), per_min=st.integers(0, 10), max_up=st.sampled_from([0, 1.0, 1.05, 1.2]),
-       text_cap=st.sampled_from([None, 1.0, 1.02, 1.1]))  # fmt: skip
-@example(e=([1.0] * 4, [True] * 4, [0.0, 0.0, 0.25, 0.25]), style="energetic", head=1.1171875, per_min=0, max_up=1.0,
-         text_cap=None)  # a headroom rounded up once let the cap pass the true headroom  # fmt: skip
+@given(e=edits(), style=styles, head=st.floats(0.5, 2.5), per_min=st.integers(0, 10), max_up=st.sampled_from([0, 1.0, 1.05, 1.2]))
+@example(e=([1.0] * 4, [True] * 4, [0.0, 0.0, 0.25, 0.25]), style="energetic", head=1.1171875, per_min=0, max_up=1.0)
+# (a headroom rounded up once let the cap pass the true headroom)
 @settings(max_examples=80, deadline=None)
-def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min, max_up, text_cap):
+def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min, max_up):
     from rushes.render.camera import transform_at, zoom_box
 
     d, has_face, box = e
     pieces = make_pieces(d)
-    c = cfg(style=style, headroom=head, max_per_min=per_min, max_upscale=max_up, text_cap=text_cap)
+    c = cfg(style=style, headroom=head, max_per_min=per_min, max_upscale=max_up)
     plan = plan_(pieces, words_for(pieces), mixed_track(pieces, has_face, box), FPS, c, chapters=[])
     S = M.STYLES[style]
     allowed = max_up or S.max_upscale
@@ -335,15 +319,11 @@ def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min
         p = pieces[m["piece"]]
         assert p["f0"] <= m["f0"] < m["f1"] <= p["f1"]  # every move inside its piece
         assert m["scale1"] <= max(1.0, head * allowed) + 1e-9 and m["upscale"] <= max(1.0 / head, allowed) + 1e-9
-        if m["kind"] == "ken-burns":
-            assert not has_face[m["piece"]] and m["scale1"] <= S.kb + 1e-9
-            assert m["scale1"] <= (text_cap if text_cap else max(1.0, head)) + 1e-9  # no OCR evidence: lossless only
-        else:
-            assert has_face[m["piece"]]
-            for f in range(m["f0"], m["f1"], 7):  # the face stays inside the crop, edges included
-                zx, zy, zw, zh = zoom_box(box, *transform_at(segs, f))
-                assert zx >= -1e-5 and zy >= -1e-5 and zx + zw <= 1 + 1e-5 and zy + zh <= 1 + 1e-5, (f, m)  # 6-decimal centres
-    starts = sorted(m["out0"] for m in plan.moves if m["kind"] != "punch-in")
+        assert has_face[m["piece"]]  # a piece that shows no face never moves
+        for f in range(m["f0"], m["f1"], 7):  # the face stays inside the crop, edges included
+            zx, zy, zw, zh = zoom_box(box, *transform_at(segs, f))
+            assert zx >= -1e-5 and zy >= -1e-5 and zx + zw <= 1 + 1e-5 and zy + zh <= 1 + 1e-5, (f, m)  # 6-decimal centres
+    starts = sorted(m["out0"] for m in plan.moves if m["kind"] not in ("punch-in", "cut-cover"))
     for a in starts:
         assert sum(a <= b < a + 60 for b in starts) <= cap_n
     gates, _ = M.gates(plan.doc())

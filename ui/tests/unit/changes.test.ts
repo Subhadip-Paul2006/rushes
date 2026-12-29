@@ -47,3 +47,15 @@ describe('changes to rushes.feedback/1', () => {
     expect(plainText({ ...f, text: `my own words\n${f.text}` })).toBe('my own words');
   });
 });
+
+it('saves a draft caption suggestion as a revision-checked feedback change', async () => {
+  const { draftCorrection } = await import('../../src/lib/changes');
+  const d = {id:'caption:aaaaaaa',rev:'abababab',action:'change' as const,text:'Welcome'};
+  const change = draftCorrection({kind:'caption',time:1,reason:'Missing letter',decision:d});
+  expect(change && withChanges(base,[change]).decisions).toEqual([{...d,note:'Missing letter'}]);
+  expect(draftCorrection({kind:'cut',time:1,reason:'Abrupt join'})).toBeNull();
+});
+
+it('names a proposed caption position in words', () => {
+  expect(changesFrom({ ...base, profile: { 'captions.position': 0.2 } })[0].label).toBe('Caption place at the top');
+});

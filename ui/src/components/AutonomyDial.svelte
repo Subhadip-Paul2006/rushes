@@ -4,7 +4,7 @@
   const opts: { v: Autonomy; label: string; hint: string }[] = [
     { v: 'hands-off', label: 'Hands-off', hint: 'The agent runs everything to the end; you can still watch and review every choice.' },
     { v: 'guided', label: 'Guided', hint: 'The profile decides where the run stops for you.' },
-    { v: 'hands-on', label: 'Hands-on', hint: 'The render waits until you sign off the cut, the look and the package.' },
+    { v: 'hands-on', label: 'Hands-on', hint: 'The run stops after the cut until you sign it off, and before the final video for the look and the package.' },
   ];
   // Hands-on needs a serve that takes `signoff: true` (capabilities.signoff); without it the run is guided.
   const NEEDS = 'Hands-on needs a newer serve (sign-off on run); this one runs it as Guided.';
@@ -21,9 +21,10 @@
 </div>
 
 <style>
-  .dial { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px; border-radius: var(--r-pill); background: var(--c-surface); border: 1px solid var(--c-line); }
-  .thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 3); border-radius: var(--r-pill); background: var(--c-accent-soft); border: 1px solid color-mix(in srgb, var(--c-accent) 45%, transparent); transform: translateX(calc(var(--i) * 100%)); transition: transform var(--m-base) var(--m-ease); }
-  button { position: relative; border: none; background: none; color: var(--c-muted); font-size: var(--fs-sm); font-weight: 500; padding: 5px 12px; min-height: 30px; cursor: pointer; border-radius: var(--r-pill); transition: color var(--m-fast); }
+  .dial { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px; border-radius: var(--r-sm); background: var(--c-surface); border: 1px solid var(--c-line); }
+  .thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 3); border-radius: var(--r-xs); background: var(--c-accent-soft); border: 1px solid color-mix(in srgb, var(--c-accent) 45%, transparent); transform: translateX(calc(var(--i) * 100%)); transition: transform var(--m-base) var(--ease); }
+  button { position: relative; border: none; background: none; color: var(--c-muted); font-size: var(--fs-sm); font-weight: 500; padding: 5px 12px; min-height: 30px; border-radius: var(--r-xs); transition: color var(--m-fast); }
   button.on { color: var(--c-text); }
+  @media (pointer: coarse) { button { min-height: 44px; } }
   button.off { color: var(--c-faint); cursor: not-allowed; }
 </style>

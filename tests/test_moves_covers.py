@@ -33,7 +33,7 @@ def test_a_big_face_jump_gets_a_static_reframe_with_the_pixels_in_the_reason():
     (m,) = p.moves
     assert m["kind"] == "cut-cover" and m["cover"] == "static" and m["piece"] == 1 and m["ease"] == "hold"
     assert m["id"].startswith("cover:") and m["scale0"] == m["scale1"] == M.STYLES["subtle"].cover
-    assert m["reason"].startswith("static reframe 1.07x: the face jumps 58 px")
+    assert m["reason"].startswith("static reframe 1.06x: the face jumps 58 px")
     cut = {c["f"]: c for c in p.cuts}
     assert cut[pieces[1]["f0"]]["exempt"] is None and cut[pieces[2]["f0"]]["exempt"] is None  # in, and back to wide
     assert all(M.gates(p.doc())[0].values())
@@ -74,12 +74,68 @@ def test_covers_are_not_counted_in_the_move_budget_and_never_use_sfx_kinds():
     p = plan(pieces, boxes, scores=[0.9 if k % 10 == 5 else 0 for k in range(30)])
     moves = [m for m in p.moves if m["kind"] != "cut-cover"]
     assert moves and len(p.moves) > len(moves)  # many covers beside a few moves
-    assert {m["kind"] for m in p.moves} <= {"punch-in", "push-in", "ken-burns", "cut-cover"}
+    assert {m["kind"] for m in p.moves} <= {"punch-in", "push-in", "cut-cover"}
     assert all(m["ease"] == "hold" for m in p.moves if m["kind"] == "cut-cover")  # never animated
     assert all(M.gates(p.doc())[0].values())
 
 
-def test_a_cover_next_to_a_punch_in_falls_back_to_a_dissolve():
+def test_screen_cuts_never_move_the_screen_or_the_camera_overlay():
+    pieces = make_pieces([3.0] * 8)
+    faces = [{"t": i / 2, "box": None} for i in range(60)]
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        faces,
+        FPS,
+        cfg(max_per_min=1, min_gap_s=60, cover_screen_cuts=True, transition_s=0.4),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.0] * len(pieces)),
+    )
+    assert all(c["exempt"] is None and c["coverage"] == "crossfade" for c in p.cuts)
+    assert not any("overlay_pop" in c for c in p.cuts) and p.moves == []
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_screen_cuts_crossfade_for_the_layout_transition():
+    pieces = make_pieces([3.0] * 4)
+    faces = [{"t": i / 2, "box": None} for i in range(40)]
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        faces,
+        FPS,
+        cfg(headroom=1.0, max_upscale=1.02, cover_screen_cuts=True, transition_s=0.4),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.0] * len(pieces)),
+    )
+    assert not p.moves
+    assert len(p.dissolves) == len(pieces) - 1
+    assert all(d["frames"] == 12 and d["f1"] - d["f0"] == 12 for d in p.dissolves)
+    assert all(c["exempt"] is None and c["coverage"] == "crossfade" for c in p.cuts)
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_screen_cut_safety_stays_on_when_decorative_moves_are_off():
+    pieces = make_pieces([3.0] * 4)
+    p = M.plan(
+        pieces,
+        words_for(pieces),
+        [],
+        FPS,
+        cfg(style="off", screen_main=True, cover_screen_cuts=True),
+        chapters=[],
+        sentences=sentences_for(pieces),
+        salience=salience_for(pieces, [0.9] * len(pieces)),
+    )
+    assert p.style == "off"
+    assert p.moves == [] and len(p.dissolves) == 3
+    assert all(c["exempt"] is None for c in p.cuts)
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_a_cover_next_to_a_punch_in_leaves_displaced_faces_clean():
     pieces = make_pieces([3.0] * 4)
     boxes = [box(), box(0.03), box(0.06), box(0.09)]
     p = plan(pieces, boxes, scores=[0, 0, 0.9, 0], min_gap_s=0)  # piece 2 is punched: the cut into 1 cannot go tight
@@ -176,9 +232,8 @@ def test_rejecting_a_cover_vetoes_exactly_it(tmp_path):
     (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "moves": r["edits"]["moves"]}))
     _events(ctx)
     after = read_artifact(ctx.w("moves.json"), "moves")
-    a_ids = {m["id"] for m in after["moves"]} | {d["id"] for d in after["dissolves"]}
-    b_ids = {m["id"] for m in before["moves"]} | {d["id"] for d in before["dissolves"]}
-    assert a_ids == b_ids - {c["id"]}
+    assert not before["dissolves"] and not after["dissolves"]
+    assert {m["id"] for m in after["moves"]} == {m["id"] for m in before["moves"]} - {c["id"]}
 
 
 # ------------------------------------------------------------------ review findings
@@ -220,29 +275,6 @@ def test_the_gate_fails_a_visible_jump_that_claims_to_be_invisible():
     assert not M.gates(doc)[0]["moves_jump_cuts"]  # its recorded jump is 58 px
 
 
-def test_ken_burns_follows_an_early_salient_sentence():
-    pieces = make_pieces([20.0])
-    fz = [{"t": i / 2, "box": None} for i in range(60)]
-    sents = sentences_for(pieces)
-    sents[0] |= {"t0": pieces[0]["src0"] + 0.2, "t1": pieces[0]["src0"] + 1.2}
-    p = M.plan(pieces, words_for(pieces), fz, FPS, cfg(), chapters=[], sentences=sents, salience=salience_for(pieces, [0.9]))
-    (m,) = [m for m in p.moves if m["kind"] == "ken-burns"]
-    assert m["out0"] <= 0.2 + 1.0 + 1e-6  # it starts at the point, not 12 s before the cut
-    assert m["f1"] == pieces[0]["f1"]
-
-
-def test_ken_burns_on_a_sentence_split_across_a_cut():
-    pieces = make_pieces([10.0, 10.0])
-    fz = [{"t": i / 2, "box": None} for i in range(80)]
-    sents = sentences_for(pieces)
-    sents[0] |= {"t0": pieces[1]["src0"] - 1.0, "t1": pieces[1]["src0"] + 3.0}  # starts in piece 0, ends in piece 1
-    p = M.plan(pieces, words_for(pieces), fz, FPS, cfg(min_gap_s=0), chapters=[], sentences=sents,
-               salience=salience_for(pieces, [0.9, 0]))  # fmt: skip
-    for m in (m for m in p.moves if m["kind"] == "ken-burns"):
-        assert pieces[m["piece"]]["f0"] <= m["f0"] < m["f1"] <= pieces[m["piece"]]["f1"]
-        assert m["f1"] - m["f0"] >= 6 * FPS - 1
-
-
 def test_the_gate_wants_a_dissolve_record_behind_a_dissolve_cut_and_a_jump_figure_behind_an_invisible_one():
     pieces = make_pieces([3.0] * 3)
     p = plan(pieces, [box(), box(0.004), box(0.004)])
@@ -261,6 +293,8 @@ def test_a_covered_cut_inside_a_presenter_card_is_tagged_and_the_gate_wants_the_
     pieces = make_pieces([3.0] * 4)
     span = [pieces[1]["f0"] - 10, pieces[2]["f1"] + 10, "broll:card"]
     p = plan(pieces, [box(), box(0.03), box(0.03), box(0.03)], cards=[span])
+    assert not any(c.get("card") for c in p.cuts)  # the card must not mix the displaced face either
+    p = plan(pieces, [box(), box(0.004), box(), box()], cards=[span])
     doc = p.doc()
     tagged = {c["f"]: c.get("card") for c in doc["cuts"]}
     assert tagged[pieces[1]["f0"]] == "broll:card" and tagged[pieces[2]["f0"]] == "broll:card"
@@ -269,3 +303,12 @@ def test_a_covered_cut_inside_a_presenter_card_is_tagged_and_the_gate_wants_the_
     dissolves = [{"f": pieces[1]["f0"], "broll": "broll:card"}, {"f": pieces[2]["f0"], "broll": "broll:card"}]
     assert M.gates({**doc, "_camoverlay": {"dissolves": dissolves}})[0]["moves_jump_cuts"]
     assert not M.gates({**doc, "_camoverlay": {"dissolves": dissolves[:1]}})[0]["moves_jump_cuts"]
+
+
+def test_clean_cut_checks_position_and_size_and_leaves_other_footage_alone():
+    pieces = make_pieces([3.0] * 3)
+    for changed in (box(0.01), box(w=0.17), (0.42, 0.2, 0.16, 0.3)):
+        p = plan(pieces, [box(), changed, changed])
+        assert not p.dissolves
+    pieces[1]["rush"] = "other"
+    assert plan(pieces, [box(), box(0.01), box(0.01)]).dissolves

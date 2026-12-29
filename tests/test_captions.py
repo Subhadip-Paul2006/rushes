@@ -1,5 +1,6 @@
 import pytest
 
+from rushes.render.compose import ass_filter
 from rushes.stages.captions import STOP, bare, chunk_words, cue_end, cue_times, output_words
 
 from .conftest import has_ffmpeg
@@ -85,10 +86,10 @@ def _hl_events():
 
 def test_highlight_never_uses_bold():
     subs = _hl_events()
-    assert len(subs) == 3
+    assert len([ev for ev in subs if "1c" in ev.text]) == 3
     for ev in subs:
         assert "\\b1" not in ev.text and "\\b0" not in ev.text
-        assert "\\1c&H0000D4FF&" in ev.text  # the active word: accent colour (ASS is BGR)
+        assert "1c" not in ev.text or "\\1c&H0000D4FF&" in ev.text
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -106,7 +107,7 @@ def test_highlight_line_width_identical_across_states(tmp_path):
         t = (ev.start + ev.end) / 2000
         raw = subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=25:d=2", "-ss", f"{t:.3f}"]
-            + ["-vf", f"ass={ass}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            + ["-vf", ass_filter(ass, None), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
             capture_output=True,
             check=True,
         ).stdout

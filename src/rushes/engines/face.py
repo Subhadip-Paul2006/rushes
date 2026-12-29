@@ -11,6 +11,9 @@
 Engines, in ``auto`` order: ``face/yunet`` (YuNet 2023mar ONNX on onnxruntime, decoded with numpy: no OpenCV needed)
 and ``face/mediapipe`` (MediaPipe Tasks face detector, BlazeFace short range). Both need the ``face`` extra and their
 model (``rushes models fetch yunet`` / ``mediapipe-face-detector``). ``fake_engine`` builds a weightless test engine.
+
+Invariants:
+- A nose left of the eye midpoint in the image gives negative yaw. Test: tests/test_camoverlay.py::test_landmark_yaw_sign_maps_image_left_nose_to_left_corner
 """
 
 from __future__ import annotations
@@ -27,7 +30,8 @@ import numpy as np
 
 from ..events import tick
 from ..ffpipe import Pipe
-from ..media import fps_rational, probe, video_stream
+from ..media import MEDIA_INPUT, fps_rational, probe_media, video_stream
+from ..mediapipe_runtime import mediapipe_available, model_option
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
 
 
@@ -43,7 +47,7 @@ class FaceRes:
     path: Path
 
 
-FACE: Port[FaceReq, FaceRes] = Port("face")
+FACE: Port[FaceReq, FaceRes] = Port("face", result=FaceRes)
 
 _PARAMS = {
     "min_score": {
@@ -71,7 +75,7 @@ _WEIGHTS = {YUNET_MODEL: "8f2383e4dd3c", MEDIAPIPE_MODEL: "b4578f35940b"}
 # ------------------------------------------------------------------------------------------------- decoding
 def display_size(path: Path) -> tuple[int, int]:
     """Width and height as ffmpeg decodes the picture (after its automatic rotation)."""
-    vs = video_stream(probe(path))
+    vs = video_stream(probe_media(path))
     if vs is None:
         raise EngineError("bad_input", f"{Path(path).name} has no video stream")
     w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
@@ -97,7 +101,8 @@ def decode(path: Path, fps: float, width: int, pix_fmt: str = "rgb24") -> Iterat
     ch = {"rgb24": 3, "gray": 1}[pix_fmt]
     r = fps_rational(fps)
     vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format={pix_fmt}"
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-f", "rawvideo", "-"]
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *MEDIA_INPUT, "-i", str(path), "-map", "0:v:0", "-an"]
+    cmd += ["-vf", vf, "-f", "rawvideo", "-"]
     proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     n = w * h * ch
     try:
@@ -161,7 +166,7 @@ def _write_rows(req: FaceReq, ctx: EngineCtx, detect, *, workers: int = 1) -> Fa
     """Decode ``req`` and write one row per frame; ``detect(rgb)`` returns pixel faces for `row`."""
     out = ctx.scratch / "faces.jsonl"
     n = 0
-    with open(out, "w") as fh:
+    with open(out, "w", encoding="utf-8") as fh:
         from ..frame_pool import ordered_frame_pool  # noqa: PLC0415
 
         def one(item):  # noqa: ANN001, ANN202
@@ -200,6 +205,8 @@ def nms(boxes: np.ndarray, scores: np.ndarray, iou: float) -> list[int]:
 
 
 def _have(module: str) -> bool:
+    if module == "mediapipe":
+        return mediapipe_available()
     return importlib.util.find_spec(module) is not None
 
 
@@ -351,11 +358,13 @@ def _yunet_probe(backend: str) -> bool:
     mem_gb=0.5,
 )
 def mediapipe(req: FaceReq, ctx: EngineCtx) -> FaceRes:
+    if not mediapipe_available():
+        raise EngineError("unavailable", "requires mediapipe<0.10.34")
     import mediapipe as mp  # noqa: PLC0415 - optional extra
     from mediapipe.tasks.python import BaseOptions, vision  # noqa: PLC0415
 
     opts = vision.FaceDetectorOptions(
-        base_options=BaseOptions(model_asset_path=str(_model(MEDIAPIPE_MODEL))),
+        base_options=BaseOptions(**model_option(_model(MEDIAPIPE_MODEL))),
         min_detection_confidence=float(ctx.params["min_score"]),
         min_suppression_threshold=float(ctx.params["nms"]),
     )

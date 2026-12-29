@@ -1,0 +1,149 @@
+# Change the captions
+
+This guide shows how to change the look and position of captions, correct a word, turn captions off and find the files.
+
+Try a setting with `--set` for one run. Keep it by putting it in
+[your own profile](first-run-profile.md#make-a-profile).
+
+A `[captions]` setting on this page does not repeat the transcript, the cut or the voice. These steps run again:
+
+- the captions, the last render, the check and the Shorts;
+- when their size, their place or the room they need changes, or you turn them off, also everything that keeps clear of
+  them: extra footage, source cards, the camera in the corner, cards, the chapter strip and drawn scenes;
+- then also what is built on those, as far as your profile uses it: the layout, the camera moves, the cut-out of the
+  person, the skin, the background blur, large words, the sound effects, the title text and the thumbnails.
+
+A corrected word in `[lint.proper]` or another language starts earlier, at the transcript. The accent colour also belongs to
+the cards, the drawn scenes, the title text and the thumbnails, so they are made again with it.
+[What each edit makes again](../reference/edits.md) has the full list.
+
+## Change the size and the look
+
+```bash
+rushes run my-take --profile talking-head --set captions.size=0.06 --set captions.lines=2
+```
+
+The same in a profile, with the other settings of the look:
+
+```toml
+[captions]
+size = 0.06            # letter height as a share of the picture's height (0.078)
+lines = 2              # 1 or 2
+bold = true
+case = "upper"         # as_spoken, upper or lower
+box = 0.6              # a dark box behind the words, 0 to 1; 0 is none
+animate = "pop"        # none, fade, pop, bounce, rise: how a caption comes in
+```
+
+The caption files keep the words as spoken, whatever `case` says. The default letter is Inter. Instrument Serif, Anton
+and Abril Fatface come with Rushes too: name one as `font` in a [brand file](../profiles.md#a-brand-file). For a font of
+your own, give its folder there as well.
+
+## Show fewer or more words at a time
+
+```bash
+rushes run my-take --profile talking-head --set captions.max_chars=18
+```
+
+`max_chars` is the longest line in letters: 32 by default, 18 in `short-vertical`. Rushes breaks where a phrase ends, so
+most lines are shorter. A line can be longer where the words come too fast to show apart.
+
+For one word at a time, set `captions.show = "word"`.
+
+## Move them
+
+`captions.position` is the height of the letters' foot: 0 is the top of the picture, 1 the bottom. The default is
+0.879.
+
+```bash
+rushes run my-take --profile talking-head --set captions.position=0.2
+```
+
+Captions stay on that line, and cards keep out of it. Only over extra footage with text, or the drawing of a chart or map,
+under them do they move up, or to the top, while it shows. That needs `rushes[ocr]` and the Tesseract program. When they cover a face too long, the check
+`captions_clear_of_faces` warns or fails. In the [studio](gui.md) you can drag the line instead.
+
+## Change the colour of the spoken word
+
+The colour is the accent colour of your brand file. Without one it is yellow.
+
+```bash
+rushes run my-take --profile talking-head --set 'brand_values.accent_color=#00E5FF'
+rushes run my-take --profile talking-head --set captions.highlight=none
+```
+
+The second line turns the light off: every word keeps one colour. A colour that would be hard to read on the dark edge
+or too close to the text is made lighter or darker. Where the picture under a caption has nearly the same colour, that
+caption keeps the plain text colour when it reads clearly better.
+
+## Fix a wrong word
+
+**Everywhere.** On the left the word as it was heard, in small letters; on the right how to write it:
+
+```toml
+[lint.proper]
+leveled = "levelled"
+```
+
+The next run writes it that way in the captions and the caption files. For names, see
+[words and names](words-and-names.md).
+
+**In one caption.** In the studio, select the caption in Review and type. Without the studio, make a list of the
+captions:
+
+```bash
+rushes review-pack my-take --profile talking-head
+```
+
+It writes `work/draft/review.json` in the run folder. Take the `src` time of the caption and put the new text in
+`edits.json` in the folder of the recording:
+
+```json
+{
+ "schema": "rushes.edits/2",
+ "captions": [
+  {"t": 35.48, "text": "Captions use"},
+  {"t": 1.94, "hide": true}
+ ]
+}
+```
+
+`hide` takes one caption away. Then run again. The sound does not change.
+
+## Turn the subtitles on or off
+
+In Studio, choose **Subtitles** when you start a new project or under **Look** in Review. Press **Apply** in Review.
+**On** adds subtitles to the video and its Shorts. **Off** makes no subtitles or subtitle files.
+Wide and square videos also offer **Only in Shorts**.
+
+At the first storyboard, Studio defaults to **On** for upright videos and **Only in Shorts** otherwise.
+If the style turns subtitles off, they stay off until you choose otherwise. A style can lock subtitles or skip them entirely.
+
+For one CLI run, use one of these commands. Saved video settings override `--set` unless the style locks them.
+
+```bash
+rushes run my-take --profile talking-head --set captions.burn=true --set captions.mode=running
+rushes run my-take --profile talking-head --set captions.burn=false --set captions.mode=running
+rushes run my-take --profile talking-head --set captions.mode=off
+```
+
+Omit `--set captions.mode=running` if the mode is already on. This keeps a style's `emphasis` captions.
+
+## Find the caption files
+
+With **On** or **Only in Shorts**, the style’s `captions.srt` and `captions.vtt` settings control which files Rushes writes.
+Look in `my-take/_rushes/talking-head/out/`. `rushes publish` can send the SRT file to YouTube with the video.
+
+## Other languages
+
+The captions are in the language you speak. Set it with `transcribe.language`, for example `de`; the default is `en`.
+Set `package.language` to the same code, so that YouTube gets the right language with the file. Rushes does not
+translate captions. The rules for commas, capital letters and repeated words work for English only; broken-off words are found in
+other languages too. For letters the
+default font does not have, your computer needs a font that has them.
+
+## Where next
+
+- Every caption setting: [the captions stage](../stages/captions.md)
+- Large words beside the speaker: [drawn-scenes.md](drawn-scenes.md)
+- Drag the captions and correct them on the video: [gui.md](gui.md)

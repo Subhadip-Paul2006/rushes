@@ -1,1 +1,1 @@
-An install guide for Windows, Debian/Ubuntu, and macOS shows how to check FFmpeg and Rushes, read the doctor report, and troubleshoot missing commands.
+The Windows install guide shows the tested PowerShell restart sequence, doctor output, and troubleshooting steps for missing commands.

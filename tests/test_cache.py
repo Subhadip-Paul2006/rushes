@@ -172,7 +172,44 @@ def test_atomic_write_permissions(tmp_path):
     old.chmod(0o640)
     with atomic_write(old) as tmp:
         tmp.write_text("2")
-    assert old.stat().st_mode & 0o777 == 0o640
+    # Windows keeps one bit of the mode, "may be written"; who may read a file there comes from its folder
+    assert old.stat().st_mode & 0o777 == (0o666 if os.name == "nt" else 0o640)
+
+
+def test_atomic_write_survives_the_target_vanishing_mid_write(tmp_path, monkeypatch):
+    """#494: a concurrent cache GC deleted the old record between exists() and stat(); the writer must still land."""
+    import os
+
+    rec = tmp_path / "e.rec"
+    rec.write_text("old")
+    cls = type(rec)  # PosixPath or WindowsPath: may override Path.exists
+    target, real_exists, real_stat = str(rec), cls.exists, os.stat
+
+    inside_exists = []
+
+    def exists_then_gc(self, *a, **k):  # the GC unlinks the target right after the writer saw it
+        inside_exists.append(1)
+        try:
+            found = real_exists(self, *a, **k)
+        finally:
+            inside_exists.pop()
+        if found and str(self) == target:
+            os.unlink(target)
+        return found
+
+    def gc_then_stat(path, *a, **k):  # the same interleaving if the writer only stats
+        if not inside_exists and os.fspath(path) == target and os.path.lexists(target):
+            os.unlink(target)
+        return real_stat(path, *a, **k)
+
+    with atomic_write(rec) as tmp:
+        tmp.write_text("new")
+        monkeypatch.setattr(cls, "exists", exists_then_gc)
+        monkeypatch.setattr(os, "stat", gc_then_stat)
+    monkeypatch.undo()
+    umask = os.umask(0)
+    os.umask(umask)
+    assert rec.read_text() == "new" and rec.stat().st_mode & 0o777 == 0o666 & ~umask
 
 
 def test_multi_hop_relative_import_and_third_party_excluded(tmp_path, monkeypatch):
@@ -192,13 +229,11 @@ def test_multi_hop_relative_import_and_third_party_excluded(tmp_path, monkeypatc
     assert not {m for m in mods if not m.startswith("hoppkg")}
 
 
-def test_locked_error_names_holder_pid(tmp_path):
-    import os
-
+def test_locked_error_does_not_trust_a_pid(tmp_path):
     with RunLock(tmp_path):
         with pytest.raises(RushesError) as e:
             RunLock(tmp_path).__enter__()
-    assert f"pid {os.getpid()}" in e.value.message
+    assert "cannot tell" in e.value.message and "pid" not in e.value.message
     assert ".lock" not in e.value.fix
 
 
@@ -327,3 +362,68 @@ def test_render_keyed_on_edits_file(ctx_factory):
 
     ctx = ctx_factory()
     assert ctx.take / "edits.json" in load_stages()["render"].input_paths(ctx)
+
+
+def test_fingerprint_reads_the_source_and_never_runs_it(tmp_path, monkeypatch):
+    """A module that cannot be imported (an optional library that is missing or broken) still has a fingerprint."""
+    pkg = tmp_path / "norunpkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "sub" / "__init__.py").write_text("")
+    (pkg / "broken.py").write_text("raise OSError('cudnn')\n")
+    (pkg / "sub" / "leaf.py").write_text("X = 1\n")
+    (pkg / "stage.py").write_text("def run():\n    from .broken import f\n    from .sub import leaf\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mods = set(cache.fingerprint_modules("norunpkg.stage"))
+    assert mods == {"norunpkg", "norunpkg.stage", "norunpkg.broken", "norunpkg.sub", "norunpkg.sub.leaf"}
+
+
+def test_a_fingerprint_lists_each_folder_once_and_sees_a_new_file_the_next_time(tmp_path, monkeypatch):
+    """It asks for every name a module imports, most of them functions, and each was looked for on the disk: most of a
+    second for one `rushes status`."""
+    import os
+
+    pkg = tmp_path / "oncepkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "sub" / "__init__.py").write_text("")
+    names = ", ".join(f"f{i}" for i in range(50))
+    (pkg / "tools.py").write_text("")
+    (pkg / "ports.py").write_text("")
+    (pkg / "stage.py").write_text(f"from .tools import {names}\nfrom . import PORTS, later\nfrom .sub import {names}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    listed = []
+    real = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda p=".": listed.append(str(p)) or real(p))
+    mods = set(cache.fingerprint_modules("oncepkg.stage"))
+    assert mods == {"oncepkg", "oncepkg.stage", "oncepkg.tools", "oncepkg.sub"}, "the constant PORTS is not ports.py"
+    assert sorted(p for p in listed if p.startswith(str(pkg))) == [str(pkg), str(pkg / "sub")]
+    before = code_fingerprint("oncepkg.stage")
+    (pkg / "later.py").write_text("")
+    assert "oncepkg.later" in cache.fingerprint_modules("oncepkg.stage") and code_fingerprint("oncepkg.stage") != before
+
+
+def test_a_folder_that_vanishes_while_the_run_is_listed_is_no_error(ctx_factory, monkeypatch):
+    """A step running beside this one removes its temporary folder between two reads of the listing."""
+    import os
+    import shutil
+
+    from rushes import pipeline
+
+    ctx = ctx_factory()
+    gone = ctx.w("generate/tmp")
+    (gone / "deep").mkdir(parents=True)
+    (gone / "deep" / "part.bin").write_bytes(b"x")
+    ctx.w("kept.json").write_text("{}", encoding="utf-8")
+    scan = os.scandir
+    removed = []
+
+    def scandir(path="."):
+        if str(path).endswith("tmp") and not removed:
+            removed.append(path)  # once: on Windows rmtree lists the folder with this same function
+            shutil.rmtree(gone, ignore_errors=True)
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    snap = pipeline._snapshot(ctx)
+    assert not gone.exists() and "work/kept.json" in snap and not any("tmp" in rel for rel in snap)

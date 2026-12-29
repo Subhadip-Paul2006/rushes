@@ -1,5 +1,6 @@
 """The versioned JSON envelope, error kinds, exit codes and `rushes contract`."""
 
+import argparse
 import json
 
 import pytest
@@ -41,8 +42,9 @@ def test_cli_profile_invalid_exit_2(tmp_path, capsys):
     assert env["ok"] is False and env["error"]["kind"] == "profile_invalid"
 
 
-def test_cli_reference_doc_in_sync(capsys):
+def test_cli_reference_doc_in_sync(capsys, monkeypatch):
     """docs/reference/cli.md is generated from the contract (commands, tiers, flags, error kinds, exit codes)."""
+    monkeypatch.delenv("RUSHES_HUB_URL")  # the page has what a new install shows, with shared styles (no request is made)
     from pathlib import Path
 
     from rushes.contract import contract_markdown
@@ -72,8 +74,11 @@ def test_contract_lists_every_subcommand():
     sub = next(a for a in build_parser()._actions if a.choices and hasattr(a, "_name_parser_map"))
     for name, p in sub.choices.items():
         assert name in c["commands"], name
-        flags = {s for a in p._actions for s in a.option_strings}
+        flags = {s for a in p._actions if a.help != argparse.SUPPRESS for s in a.option_strings}
+        hidden = {s for a in p._actions if a.help == argparse.SUPPRESS for s in a.option_strings}
         assert flags <= set(c["commands"][name]["flags"]), name
+        # hidden from --help and from the list alike, and only what waits for a site of shared styles (#825)
+        assert not hidden & set(c["commands"][name]["flags"]) and (not hidden or name == "profile"), name
     assert "contract" in c["commands"]
 
 
@@ -124,8 +129,9 @@ def test_publish_refused_is_exit_4_json(sample_take, tmp_path, monkeypatch, caps
     out.mkdir(parents=True)
     (out / "qa.json").write_text('{"pass": true}')
     (out / "meta.json").write_text('{"snippet": {}}')
-    done = {"render": {"status": "done", "at": "2026-01-01T00:00:00Z"}, "qa": {"status": "done", "at": "2026-01-01T00:00:01Z"}}
-    (out.parent / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": done}))  # qa after render
+    order = ("cut", "package", "render", "qa")  # qa after render, and the text after the cut
+    done = {n: {"status": "done", "at": f"2026-01-01T00:00:0{k}Z"} for k, n in enumerate(order)}
+    (out.parent / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": done}))
 
     def refuse(*a, **k):
         raise PublishError("no")
@@ -150,6 +156,28 @@ def test_doctor_without_ffmpeg_is_127(monkeypatch, capsys):
     rc = main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert rc == 127 and env["error"]["kind"] == "missing_tool"
+
+
+def test_doctor_sync_json_wraps_the_probe(monkeypatch, capsys, tmp_path):
+    video = tmp_path / "cam.mp4"
+    video.touch()
+    result = {
+        "windows": [{"corr": 0.4}] * 4,
+        "used": 4,
+        "lag_ms": 200,
+        "spread_frames": 1,
+        "confidence": "high",
+        "low_confidence": False,
+    }
+    monkeypatch.setattr("rushes.cli._sync_video", lambda _target, _role: (video, "cam"))
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: dict(result))
+    monkeypatch.setattr("rushes.media.probe", lambda _path: {"streams": [{"codec_type": "video"}]})
+    monkeypatch.setattr("rushes.media.video_stream", lambda doc: doc["streams"][0])
+    monkeypatch.setattr("rushes.media.fps_of", lambda _stream: 30.0)
+    assert main(["doctor", "sync", str(video), "--rush", "cam", "--json"]) == 0
+    env = json.loads(capsys.readouterr().out)
+    assert env["command"] == "doctor sync" and env["data"]["role"] == "cam"
+    assert env["data"]["suggested_video_delay_ms"] == 333
 
 
 def test_deps_outdated_is_exit_3_with_warnings(monkeypatch, capsys):
@@ -265,11 +293,25 @@ def test_stage_fingerprints_leave_out_the_cli():
     for stage in stages:
         mods = fingerprint_modules(f"rushes.stages.{stage}")
         assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
-        assert "rushes.compute" not in mods and "rushes.utilization" not in mods, stage
+        assert not {"rushes.compute", "rushes.utilization", "rushes.lease", "rushes.toolreport", "rushes.paused"} & set(mods), (
+            stage
+        )
     for stage in ("analyze", "matte", "skin", "bokeh"):
         assert not {"hardware.threads", "hardware.reserve_cores"} & set(stages[stage].reads)
-    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
-    assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
+    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler/take store; 33 with secrets; 37 with lip-sync probe;
+    # 38 with the features summary every run writes; the generation layer (rushes#259) keys its own assets, so a
+    # stage that may generate (ingest's B-roll, audio's bed) never carries it; 39 with the mediapipe availability gate
+    # (engines.face really calls mediapipe_runtime before importing the optional extra); 40 with engines.asr_model, the
+    # leaf that names the ASR model so hardware.stage_plan and the run agree (engines.asr itself reaches transcribe: kept out);
+    # 41 with job_report, the leaf that writes the AI attempts into every run's report (the routing, rushes.roles, stays out)
+    # 42 with sdr, the leaf that holds the conversion of HDR and 10-bit recordings (what ingest writes depends on its table)
+    # 43 with rushes.which, which finds programs for Windows on Python 3.11
+    names = [m.lower() for m in fingerprint_modules("rushes.stages.ingest")]
+    assert "rushes.sdr" in names and len(names) <= 43
+    assert len(names) == len(set(names))  # one file under two spellings, where the file system ignores letter case
+    assert not {"rushes.roles", "rushes.draft_review", "rushes.relocate"} & set(fingerprint_modules("rushes.stages.ingest"))
+    for stage in ("ingest", "audio"):
+        assert not [m for m in fingerprint_modules(f"rushes.stages.{stage}") if m.startswith("rushes.generate")], stage
 
 
 def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):
@@ -282,7 +324,7 @@ def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):
     changed = dict(base.values)
     for key in NON_OUTPUT_KEYS:
         value = changed[key]
-        changed[key] = (not value) if isinstance(value, bool) else ("serial" if value == "dag" else value + 1)
+        changed[key] = (not value) if isinstance(value, bool) else f"not {value}" if isinstance(value, str) else value + 1
     other = Profile("changed-compute", tmp_path / "changed.toml", changed)
     take = tmp_path / "take"
     take.mkdir()
@@ -291,3 +333,57 @@ def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):
     for stage in load_stages().values():
         key_stage = replace(stage, inputs=[], tool=None, engine=None, key_values=None)
         assert cache_key(a, key_stage) == cache_key(b, key_stage), stage.name
+
+
+def test_failed_checks_reach_run_events_status_and_qa(tmp_path, monkeypatch, capsys):
+    from rushes.events import validate
+    from rushes.stages import qa
+
+    def gates(r):
+        r.gates.update(no_black=False, screen_readable=False, no_freeze=False)
+        r.warn_only.add("no_freeze")
+        r.info.update(black_runs=[[23, 25]], screen={"text_height_share": 0.009, "minimum_text_height_share": 0.012})
+        r._arts["work/edl.json"] = {"fps": 30}
+
+    monkeypatch.setattr(qa, "GATE_FAMILIES", [gates])
+    monkeypatch.setattr(qa, "probe", lambda path: {"format": {"duration": 40}})
+    monkeypatch.setattr(qa, "_engines", lambda r: {})
+    monkeypatch.setattr(qa, "contact_sheet", lambda *a: None)
+    take = tmp_path / "take"
+    take.mkdir()
+    run = take / "_rushes" / "talking-head"
+    args = ["run", str(take), "--only", "qa", "--set", "qa.warn_only=[]"]
+    assert main([*args, "--json"]) == 1
+    env = json.loads(capsys.readouterr().out)
+    assert env["error"]["kind"] == "gate_failed", env
+    checks = env["data"]["failed_checks"]
+    assert [c["id"] for c in checks] == ["no_black", "screen_readable"]
+    assert checks[1]["value"] == 0.009 and checks[1]["limit"] == 0.012
+    events = [json.loads(line) for line in (run / "work/events.ndjson").read_text().splitlines()]
+    error = next(e for e in events if e["type"] == "error")
+    validate(error)
+    assert error["failed_checks"] == checks
+    assert main(["qa", str(take), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["failed_checks"] == checks
+    assert main(args) == 1
+    stderr = capsys.readouterr().err
+    assert all(c["sentence"] in stderr for c in checks)
+
+    def changed(*extra):
+        assert main(["status", str(take), "--json", *extra]) == 0
+        return json.loads(capsys.readouterr().out)["data"]["qa_inputs_changed"]
+
+    assert not changed()
+    assert changed("--set", "cut.max_pause=1.234")
+    (take / "feedback.json").write_text("{}")
+    assert changed()
+    (take / "feedback.json").unlink()
+    assert not changed()
+    (take / "take.mp4").touch()
+    assert changed()
+    (take / "take.mp4").unlink()
+    (take / "edits.json").write_text(json.dumps({"profile": {"cut.max_pause": 0.9}}))
+    assert changed()
+    (take / "edits.json").unlink()
+    monkeypatch.setattr("rushes.__version__", "next")
+    assert changed()

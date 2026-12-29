@@ -9,43 +9,58 @@ CPU fallback. The master has exactly ``sum(f1 - f0) = round(runtime * fps)`` fra
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
+from .. import exposure_match
 from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
-from ..media import Colour, fps_rational
+from ..holds import split as split_holds
+from ..media import Colour, fps_rational, source_frame
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
-from ..timeline import Piece
-from ..util import filter_script_flag, log
-from . import ff
+from ..timeline import TAIL_CLONE, Piece
+from ..util import filter_script_flag, log, put_in_place
+from . import ff, sound_peaks
 from .camera import Seg, move_filter
 from .compose import apply_dissolves, ass_filter, run_chain
 
 
-def piece_starts(pieces: list[Piece], fps: float, offset: float = 0.0) -> list[tuple[int, int]]:
-    """``(first source frame, frames)`` per piece on the CFR stream at ``fps``; pieces with no frames are skipped."""
-    f = float(fps_rational(fps))  # the rate the conform actually runs at
-    return [(max(0, round((p.src0 + offset) * f)), p.frames) for p in pieces if p.frames > 0]
+def piece_starts(
+    pieces: list[Piece], fps: float, offset: float = 0.0, holds: bool = True, role: str = "main"
+) -> list[tuple[int, int] | tuple[int, int, bool]]:
+    """``(first source frame, frames)`` per piece on the CFR stream at ``fps``; pieces with no frames are skipped. A
+    piece with held stretches (``Piece.held`` of the rush ``role``) gives ``(frame, frames, held)`` runs unless ``holds`` is off."""
+    out: list[tuple[int, int] | tuple[int, int, bool]] = []
+    for p in pieces:
+        if p.frames <= 0:
+            continue
+        start = source_frame(p.src0, offset, fps)
+        if holds and p.held(role):
+            out += [(a, n, held) for _k, a, n, held in split_holds(start, p.frames, p.held(role))]
+        else:
+            out.append((start, p.frames))
+    return out
 
 
 def cut_chain(
     inp: str,
-    runs: list[tuple[int, int]],
+    runs: list[tuple[int, int] | tuple[int, int, bool]],
     fps: float,
     out: str,
     prefix: str,
     colour: Colour | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
+    tail_clone: int = TAIL_CLONE,
 ) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
     k = len(runs)
     g = [f"[{inp}]split={k}" + "".join(f"[{prefix}s{i}]" for i in range(k))] if k > 1 else [f"[{inp}]null[{prefix}s0]"]
-    for i, (a, n) in enumerate(runs):
-        g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
+    for i, (a, n, *held) in enumerate(runs):
+        g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour, tail_clone=tail_clone, hold=any(held)))
     labels = [f"[{prefix}p{i}]" for i in range(k)]
     if dissolves:  # cut covers: the joins at these output frames pass through two blended frames
-        labels = apply_dissolves(g, labels, [n for _a, n in runs], 0, dissolves, prefix)
+        labels = apply_dissolves(g, labels, [r[1] for r in runs], 0, dissolves, prefix)
     joined = "".join(labels)
     g.append(
         f"{joined}concat=n={k}:v=1:a=0,setpts=N/({r.numerator}/{r.denominator})/TB[{out}]"
@@ -65,20 +80,28 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
     fades: list[str] | None = None,
     start_pad_frames: int = 0,
+    main_tail_clone: int = TAIL_CLONE,
+    cam_tail_clone: int = TAIL_CLONE,
+    mark: str | None = None,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
     main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
     filters, the last step before the pixel format (captions fade with the picture). ``start_pad_frames`` prepends
-    clones of the uncaptioned first frame; captions stay on the edit branch and are shifted once by the concat."""
+    clones of the uncaptioned first frame; captions stay on the edit branch and are shifted once by the concat.
+    ``mark``: a `rushes.render.watermark.chain` laid over the captioned picture, before the fades."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
     g = [
-        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves),
-        "[cut]null" + "".join("," + x for x in [*plan["pre"], *([mv] if mv else [])]) + "[in]",
+        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves, main_tail_clone),
+        "[cut]null"
+        + "".join("," + x for x in plan["pre"])
+        + exposure_match.filters(exposure_match.timeline(plan, "main", pieces, fps), 0, total)
+        + ("," + mv if mv else "")
+        + "[in]",
         fit_chain(plan["fit"], W, H),
     ]
     last = "out"
@@ -88,8 +111,14 @@ def video_graph(
         m = int(W * pp["margin"])
         x = {"bottom-right": f"W-w-{m}", "bottom-left": f"{m}", "top-right": f"W-w-{m}", "top-left": f"{m}"}[pp["corner"]]
         y = {"bottom-right": f"H-h-{m}", "bottom-left": f"H-h-{m}", "top-right": f"{m}", "top-left": f"{m}"}[pp["corner"]]
-        g.append(cut_chain("1:v", piece_starts(pieces, fps, pp["offset"]), fps, "camcut", "c", colour))
-        g.append(f"[camcut]scale={cw}:-2:flags=lanczos[cam]")
+        g.append(
+            cut_chain(
+                "1:v", piece_starts(pieces, fps, pp["offset"], role="cam"), fps, "camcut", "c", colour, tail_clone=cam_tail_clone
+            )
+        )
+        cam_pre = "".join("," + x for x in plan.get("cam_pre") or [])
+        cam_pre += exposure_match.filters(exposure_match.timeline(plan, "cam", pieces, fps), 0, total)
+        g.append(f"[camcut]null{cam_pre},scale={cw}:-2:flags=lanczos[cam]")
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
     tail = []
@@ -109,6 +138,10 @@ def video_graph(
             tail.append(f"tpad=start_mode=clone:start={start_pad_frames}")
         if ass is not None:
             tail.append(ass_filter(ass, fontsdir))
+    if mark:
+        g.append(f"[{last}]" + ",".join(tail or ["null"]) + "[wm_in]")
+        g.append(mark)
+        last, tail = "wm_out", []
     tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")
@@ -120,9 +153,10 @@ def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
     whatever ``hardware.accel`` says, ADR 0020), CPU follows a GPU encoder as the fallback."""
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
-    accel, enc = delivery_encoder(
-        str(ctx.p("hardware.encode", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps
-    )
+    encode = str(ctx.p("hardware.encode", "auto") or "auto")
+    if ctx.stage and str(ctx.profile.get(f"hardware.where.{ctx.stage}", "auto") or "auto") == "cpu":
+        encode = "cpu"  # this computer's CPU was chosen for the step (#93): no hardware encoder either
+    accel, enc = delivery_encoder(encode, str(ctx.p("hardware.accel", "auto")), codec, ctx.caps)
     tries = [EncoderChoice.delivery(accel, enc, q)]
     if accel != "cpu":
         tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
@@ -154,7 +188,7 @@ def encode(
     for ch in choices:
         accel, enc, pre, vf_tail, cargs = ch.accel, ch.encoder, list(ch.pre), list(ch.vf_tail), list(ch.cargs)
         gtxt = graph if not vf_tail else graph.replace("format=yuv420p[v]", "format=yuv420p," + ",".join(vf_tail) + "[v]")
-        gf.write_text(gtxt)
+        gf.write_text(gtxt, encoding="utf-8")
         cmd = ["ffmpeg", "-v", "error", "-y", *pre]
         for i in inputs:
             cmd += i
@@ -163,14 +197,19 @@ def encode(
             *cargs,
             *(colour.args() if colour else []),
             *("-r", rate, "-frames:v", str(frames)),
-            *("-c:a", "aac", "-b:a", audio_bitrate or ctx.p("render.audio_bitrate", "384k"), "-ar", "48000", "-ac", "2"),
-            *("-t", f"{frames / float(r):.6f}", "-movflags", "+faststart", str(tmp)),
         ]
+
+        def build(bitrate: str, cmd: list[str] = cmd) -> list[str]:
+            aud = [*ff.AAC, "-b:a", bitrate, "-ar", "48000", "-ac", "2"]
+            return [*cmd, *aud, "-t", f"{frames / float(r):.6f}", "-movflags", "+faststart", str(tmp)]
+
         log(f"render: encoding with {enc} ({accel})")
-        res = ff.ffmpeg(cmd)
+        bitrate = audio_bitrate or ctx.p("render.audio_bitrate", "384k")
+        res = ff.delivery_encode(build, bitrate, f"encoding with {enc}")
         if res.returncode == 0:
-            tmp.replace(dst)
-            return {"accel": accel, "encoder": enc}
+            sound_peaks.hold(tmp, audio, frames / float(r), bitrate)
+            put_in_place(tmp, dst)
+            return {"accel": accel, "encoder": enc, "args": cargs}  # what ran
         tmp.unlink(missing_ok=True)
         last_err = res.stderr[-1500:]
         log(f"render: {enc} failed; " + ("falling back to CPU" if accel != "cpu" else "no fallback left"))

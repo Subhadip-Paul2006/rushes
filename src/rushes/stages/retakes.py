@@ -1,48 +1,170 @@
-"""retakes: flag dropped takes, false starts, pure filler and editor talk. Deterministic first; an LLM only adds flags."""
+"""retakes: flag dropped takes, false starts, pure filler and editor talk. Deterministic first; an LLM only adds flags.
+
+Invariants:
+- Model labels belong to the batch it read and are discarded on a terminal capacity failure. Test: tests/test_skills_kept.py::test_retakes_stop_keeps_only_rules
+- Source previews use clip time while saved choices use recording time.
+  Test: tests/test_script_takes.py::test_choice_event_and_conversation_use_the_same_attempt
+- Flag the earlier of two matching takes as a retake. Test: tests/test_cut.py::test_retake_last_take_wins
+- Flag a short unmarked aside immediately before editor talk as editor talk. Test: tests/test_retakes_split.py::test_a_short_aside_before_editor_talk_goes_with_it
+- Preserve an existing filler flag when the next sentence addresses the editor. Test: tests/test_retakes_split.py::test_an_aside_already_flagged_keeps_its_own_flag_and_a_long_sentence_is_not_an_aside
+- The labels a model added go to flags.json ``model`` and a decided event with the model choice (provider, model,
+  seed, prompt digest). Test: tests/test_style_determinism.py::test_retake_labels_a_model_added_are_recorded_with_the_choice
+"""
 
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
+from .. import script_takes, trims
 from ..artifacts import read_artifact, write_artifact
-from ..llm import LLMError, Provider, ask_json
-from ..pipeline import Ctx, stage
-from ..util import log, norm_words
+from ..llm import LLMError, NoRoom, Provider, ask_json, halves
+from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
+from ..trims import is_filler
+from ..util import log, norm_words, restarts
 
 LLM_LABELS = ("false_start", "tangent", "aside_to_editor", "filler")
+
+
+ASIDE_WORDS = 2  # a sentence this short right before talk aimed at the editor ("Oops.", "Sorry, sorry.") is part of it
 
 
 def flag_sentences(
     sents: list[dict], filler: set[str], editor: list[str], min_shared: int = 3, fragments: bool = False
 ) -> dict[int, list[str]]:
     """Per sentence id -> flags. A sentence restarted by one of the next two with >= min_shared identical opening words is
-    the dropped take ("last take wins")."""
+    the dropped take ("last take wins").
+
+    How the recogniser splits sentences must not change the edit: talk aimed at the editor takes a short sentence
+    right before it with it ("Oops." then "Let me say that again."), a restart looks past those asides and past pure
+    filler to the next two spoken sentences, and fillers at a sentence's start ("Um, long silences ...") do not hide
+    the restart of its opening words."""
     ed = [re.compile(p, re.I) for p in editor]
     flags: dict[int, list[str]] = {s["id"]: [] for s in sents}
+    words = [norm_words(s["text"]) for s in sents]
     for i, s in enumerate(sents):
-        w = norm_words(s["text"])
+        w = words[i]
         if not w or all(x in filler for x in w):
             flags[s["id"]].append("filler")
         if any(r.search(s["text"]) for r in ed):
             flags[s["id"]].append("editor")
-        for j in (i + 1, i + 2):
-            if j >= len(sents):
+            if i and 0 < len(words[i - 1]) <= ASIDE_WORDS and not flags[sents[i - 1]["id"]]:
+                flags[sents[i - 1]["id"]].append("editor")
+
+    def opening(w: list[str]) -> list[str]:
+        k = 0
+        while k < len(w) and w[k] in filler and (is_filler(w[k]) or w[k] == "so"):
+            k += 1
+        return w[k:]
+
+    spoken = [i for i, s in enumerate(sents) if not {"editor", "filler"} & set(flags[s["id"]])]
+    for n, i in enumerate(spoken):
+        for j in spoken[n + 1 : n + 3]:
+            if restarts(words[i], words[j], min_shared) or restarts(opening(words[i]), opening(words[j]), min_shared):
+                flags[sents[i]["id"]].append("retake")
                 break
-            b = norm_words(sents[j]["text"])
-            k = 0
-            while k < min(len(w), len(b)) and w[k] == b[k]:
-                k += 1
-            if k >= min_shared and (k >= 0.5 * len(w) or len(w) <= len(b)):
-                flags[s["id"]].append("retake")
-                break
+    for i, s in enumerate(sents):
+        w = words[i]
         if fragments and 0 < len(w) <= 3 and not re.search(r"[.?!]$", s["text"]) and i + 1 < len(sents):
             flags[s["id"]].append("fragment")
     return flags
 
 
-@stage("retakes", reads=["retakes", "llm"], inputs=["work/sentences.json"], outputs=["work/flags.json"])
+def script_file(ctx: Ctx) -> Path | None:
+    """``retakes.script`` in the take folder (never outside it), or None when the key is empty."""
+    name = str(ctx.p("retakes.script") or "")
+    if not name:
+        return None
+    f = ctx.take / name
+    if not f.resolve().is_relative_to(ctx.take.resolve()) or not f.is_file():
+        raise StageFailed(
+            f"retakes.script {name!r} is not a file in the take folder",
+            kind="usage",
+            fix="put the script (one line per text line) in the take folder, or set retakes.script to its name",
+            detail="Add the script file to the project folder.",
+        )
+    return f
+
+
+def _inputs(ctx: Ctx) -> list[Path]:
+    """The transcript; with a script also the script, the voice (its level), the joined clips and the chosen takes."""
+    out = [ctx.w("sentences.json")]
+    if ctx.p("retakes.enabled", True) and (name := str(ctx.p("retakes.script") or "")):
+        out += [
+            ctx.take / name,
+            ctx.w("words.json"),
+            ctx.w("ingest.json"),
+            ctx.w("voice.wav"),
+            ctx.take / TAKE_EDITS.removeprefix("<take>/"),
+        ]
+    return out
+
+
+def pick_takes(ctx: Ctx, script: Path, sents: list[dict], flags: dict[int, list[str]]) -> dict:
+    """One take per script line (``rushes.script_takes``): flags the others, logs the table, returns the plan."""
+    lines = script_takes.read_lines(script.read_text(encoding="utf-8-sig"))
+    if not lines:
+        raise StageFailed(
+            f"retakes.script {script.name!r} has no lines",
+            kind="usage",
+            fix="write one line of the script per text line",
+            detail="The script file is empty.",
+        )
+    ingest = read_artifact(ctx.w("ingest.json"), "ingest")
+    starts = {c["file"]: c["t0"] for c in ingest.get("clips") or []}
+    doc = script_takes.match(
+        lines,
+        read_artifact(ctx.w("words.json"), "words"),
+        sents,
+        ingest.get("clips"),
+        mode=str(ctx.p("retakes.script_pick", "last")),
+        takes=ctx.edits().get("takes"),
+        env=trims.envelope_file(ctx.w("voice.wav"), 0.01) if ctx.w("voice.wav").exists() else None,
+        lang=str(ctx.p("transcribe.language", "en")),
+    )
+    script_takes.apply(flags, doc)
+    for row in script_takes.table(doc):
+        log(f"retakes: {row}")
+    for row in doc["lines"]:
+        takes = [{"t": a["t"], "clip": a["clip"]} for a in row["attempts"]]
+        chosen = None if row["chosen"] is None else takes[row["chosen"]]
+        rejected = [t for t in takes if t is not chosen]
+        candidates = [
+            {
+                "label": f"Take {i + 1}",
+                "source": Path(a["clip"] or ingest["main"]).name,
+                "start": max(0, a["t"] - starts.get(a["clip"], 0)),
+                "duration": max(0, round(a["t1"] - a["t"], 3)),
+                "score": a["score"],
+                "evidence": "Complete line" if a["complete"] else f"Only {a['coverage']:.0%} of the line",
+                "recommended": i == row["chosen"],
+            }
+            for i, a in enumerate(row["attempts"])
+        ]
+        ctx.events.decided(
+            f"take of line {row['line']}",
+            row["why"],
+            chosen=chosen,
+            rejected=rejected,
+            confidence=1.0,
+            candidates=candidates if len(candidates) > 1 else None,
+        )
+    if missing := [str(row["line"]) for row in doc["lines"] if row["chosen"] is None]:
+        ctx.events.notice("warning", f"retakes: script line(s) {', '.join(missing)} never said in the recording")
+    return doc
+
+
+@stage(
+    "retakes",
+    edits=("takes",),
+    reads=["retakes", "llm", "transcribe.language", "scan.secrets", "scan.pii", "scan.words"],
+    inputs=_inputs,
+    outputs=["work/flags.json"],
+    needs=["work/sentences.json", "work/words.json", "work/ingest.json", "work/voice.wav"],
+)
 def retakes(ctx: Ctx) -> None:
-    """Flag retakes (last take wins), false starts, pure-filler sentences and talk aimed at the editor."""
+    """Flag retakes (last take wins), false starts, pure-filler sentences and talk aimed at the editor; with a script,
+    every take of a line but the chosen one."""
     sents = read_artifact(ctx.w("sentences.json"), "sentences")
     if not ctx.p("retakes.enabled", True):
         write_artifact(ctx.w("flags.json"), "flags", {})
@@ -55,9 +177,9 @@ def retakes(ctx: Ctx) -> None:
         int(ctx.p("retakes.min_shared_words", 3)),
         bool(ctx.p("retakes.cut_fragments")),
     )
-    prov = Provider(ctx.profile.section("llm"))
-    if ctx.p("retakes.llm") and prov.enabled and sents:
-        ids = {s["id"] for s in sents}
+    prov = Provider({**ctx.profile.section("llm"), "job": "retakes"})
+    by_model: dict[str, list[str]] = {}  # the labels the model added (flags.json model): chosen_by model in the pack
+    if (ctx.p("retakes.llm") or prov.cfg.get("routing")) and prov.enabled and sents:
         system = (
             "You label sentences from an unscripted recording. For each sentence id give zero or more labels from: "
             "false_start (abandoned sentence), tangent (off-topic aside the video is better without), aside_to_editor "
@@ -65,24 +187,52 @@ def retakes(ctx: Ctx) -> None:
             'Reply with JSON only: {"<id>": ["label", ...]} listing only labelled ids.'
         )
         schema = {"type": "object", "additionalProperties": {"type": "array", "items": {"enum": list(LLM_LABELS)}}}
-        for k in range(0, len(sents), 30):
-            batch = sents[k : k + 30]
+        decisions = []
+        batches = [sents[k : k + 30] for k in range(0, len(sents), 30)]
+        while batches:
+            batch = batches.pop(0)
+            ids = {str(s["id"]) for s in batch}
+            smaller = halves(batch)
+            user = "\n".join(f"{s['id']}: {s['text']}" for s in batch)
             try:
                 r = ask_json(
                     prov,
                     system,
-                    "\n".join(f"{s['id']}: {s['text']}" for s in batch),
+                    user,
                     schema,
-                    check=lambda d: [f"unknown id {x}" for x in d if not str(x).isdigit() or int(x) not in ids],
+                    check=lambda d, ids=ids: [f"unknown id {x}" for x in d if x not in ids],
+                    splits=bool(smaller),
                 )
-                for sid, labs in r.items():
-                    for lab in labs:
-                        if lab not in flags[int(sid)]:
-                            flags[int(sid)].append(lab)
+            except NoRoom as e:
+                if not smaller:
+                    decisions.clear()
+                    log(f"retakes: stopped ({e}); deterministic flags kept")
+                    break
+                batches[:0] = smaller  # each part carries the skills
+                continue
             except LLMError as e:
                 log(f"retakes: LLM batch skipped ({e}); deterministic flags kept")
+                continue
+            decisions.append((batch, r, prov.choice(system, user, schema)))
+        for batch, reply, choice in decisions:
+            added: dict[str, list[str]] = {}
+            for sid, labs in reply.items():
+                for lab in labs:
+                    if lab not in flags[int(sid)]:
+                        flags[int(sid)].append(lab)
+                        added.setdefault(sid, []).append(lab)
+            by_model |= added
+            ctx.events.decided(
+                f"retake labels (sentences {batch[0]['id']}-{batch[-1]['id']})",
+                f"the model labelled {len(added)} of {len(batch)} sentences; the rules' flags are kept",
+                chosen={"tier": "llm", "labels": added, **choice},
+            )
+    script = script_file(ctx)
+    plan = pick_takes(ctx, script, sents, flags) if script is not None else None
     out = {str(k): v for k, v in flags.items() if v}
-    write_artifact(ctx.w("flags.json"), "flags", out)
+    model = {k: kept for k, labs in by_model.items() if (kept := [x for x in labs if x in out.get(k, [])])}
+    doc = {"flags": out} | ({"script": plan} if plan else {}) | ({"model": model} if model else {})
+    write_artifact(ctx.w("flags.json"), "flags", doc)
     counts: dict[str, int] = {}
     for v in out.values():
         for f in v:

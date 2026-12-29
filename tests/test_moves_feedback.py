@@ -5,7 +5,7 @@ import json
 import pytest
 
 from rushes import feedback as fb
-from rushes.artifacts import read_artifact
+from rushes.artifacts import read_artifact, write_artifact
 from rushes.contract import RushesError
 from rushes.pipeline import load_stages
 
@@ -29,10 +29,10 @@ def test_reject_a_move_writes_a_veto_and_applying_twice_changes_nothing(tmp_path
     ctx = _run_folder(tmp_path)
     _events(ctx)
     p = _pack(ctx, tmp_path)
-    m = next(e for e in p["moves"] if e["kind"] == "push-in")
+    m = next(e for e in p["moves"] if e["kind"] == "punch-in")
     doc = {"schema": "rushes.feedback/1", "decisions": [{"id": m["id"], "action": "reject", "rev": m["rev"]}]}
     r = fb.apply(p, doc, {}, graphics_anchors={})
-    assert r["edits"]["moves"] == [{"kind": "push-in", "t": round(m["src"], 3), "hide": True}]
+    assert r["edits"]["moves"] == [{"kind": "punch-in", "t": round(m["src"], 3), "hide": True}]
     assert fb.apply(p, doc, r["edits"], graphics_anchors={})["edits"] == r["edits"]
 
 
@@ -131,14 +131,14 @@ def test_the_stage_honours_a_veto_and_keeps_the_other_ids(tmp_path):
     ctx = _run_folder(tmp_path)
     _events(ctx)
     before = read_artifact(ctx.w("moves.json"), "moves")["moves"]
-    push = next(m for m in before if m["kind"] == "push-in")
+    first, *rest = [m for m in before if m["kind"] == "punch-in"]
     (ctx.take / "edits.json").write_text(
-        json.dumps({"schema": "rushes.edits/2", "moves": [{"kind": "push-in", "t": round(push["src0"], 3), "hide": True}]})
+        json.dumps({"schema": "rushes.edits/2", "moves": [{"kind": "punch-in", "t": round(first["src0"], 3), "hide": True}]})
     )
     evs = _events(ctx)
     after = read_artifact(ctx.w("moves.json"), "moves")["moves"]
-    assert push["id"] not in {m["id"] for m in after}
-    assert {m["id"] for m in before if m["kind"] == "punch-in"} <= {m["id"] for m in after}
+    assert rest and first["id"] not in {m["id"] for m in after}
+    assert {m["id"] for m in rest} <= {m["id"] for m in after}
     assert any(e["type"] == "decided" and "vetoed in review" in e["reason"] for e in evs)
 
 
@@ -158,8 +158,8 @@ def test_moves_key_follows_only_the_move_vetoes(tmp_path):
 
 @pytest.mark.parametrize("stage", ["plan", "cut", "scan", "graphics", "thumbnails", "shorts", "render"])
 def test_a_move_veto_rekeys_no_stage_that_reads_edits_json(tmp_path, stage):
-    """edits.json is keyed without its moves section: a veto reaches only the moves stage (work/edits_moves.json),
-    and through work/moves.json the stages after it; any other edit still re-keys the stages that read the file."""
+    """A stage is keyed on the sections of edits.json it reads: a veto reaches only the moves stage
+    (work/edits_moves.json), and through work/moves.json the stages after it (tests/test_edit_keys.py: the rest)."""
     from rushes.pipeline import _input_fps
 
     st = load_stages()[stage]
@@ -171,5 +171,35 @@ def test_a_move_veto_rekeys_no_stage_that_reads_edits_json(tmp_path, stage):
     a = _input_fps(ctx, paths, stage)
     ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1], "moves": [{"kind": "push-in", "t": 1.0, "hide": True}]}))
     assert _input_fps(ctx, paths, stage) == a
-    ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1, 2]}))
+    section = st.edits[0].rstrip("?")  # "redact?": the stage reads only whether there is any
+    ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1], section: [{"another": "one"}]}))
     assert _input_fps(ctx, paths, stage) != a
+
+
+@pytest.mark.parametrize("kind", ["pull-out", "drift"])
+def test_a_flow_move_can_be_vetoed_in_edits(tmp_path, kind):
+    """Flow moves (pull-out, drift) are vetoable like every other move kind:
+    the edits and edits_moves schemas accept a hide entry naming each (#733)."""
+    veto = {"kind": kind, "t": 1.0, "hide": True}
+    ed = tmp_path / "edits.json"
+    write_artifact(ed, "edits", {"moves": [veto]})
+    assert read_artifact(ed, "edits")["moves"] == [veto]
+    em = tmp_path / "edits_moves.json"
+    write_artifact(em, "edits_moves", {"moves": [veto]})
+    assert read_artifact(em, "edits_moves")["moves"] == [veto]
+
+
+def test_energetic_reaction_reaches_review_and_accepts_a_veto(tmp_path, monkeypatch):
+    ctx = _run_folder(tmp_path, ["moves.style=energetic", "screen.source=camera"])
+    monkeypatch.setattr("rushes.stages.moves.delivery", lambda *_: {0: {"peak_t": 4.5, "energy_z": 3}})
+    sal = read_artifact(ctx.w("salience.json"), "salience")
+    sal["sentences"][0]["score"] = 0
+    write_artifact(ctx.w("salience.json"), "salience", sal)
+    _events(ctx)
+    pack = _pack(ctx, tmp_path)
+    reaction = next(m for m in pack["moves"] if m["kind"] == "reaction-punch-in")
+    assert "loudness peak" in reaction["reason"]
+    doc = {"schema": "rushes.feedback/1", "decisions": [{"id": reaction["id"], "action": "reject"}]}
+    assert fb.apply(pack, doc, {}, graphics_anchors={})["edits"]["moves"] == [
+        {"kind": reaction["kind"], "t": round(reaction["src"], 3), "hide": True}
+    ]

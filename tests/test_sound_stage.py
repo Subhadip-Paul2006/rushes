@@ -31,6 +31,7 @@ def _values(**over):
     v["audio.target_lufs"] = -14.0
     v["qa.max_true_peak"] = -1.0
     v["qa.min_crest"] = 6.0  # the synthetic voice is denser than speech
+    v["sound.sfx_source"] = "pack"  # the pack sounds these tests measure, even where a sound generator is installed
     return v | over
 
 
@@ -102,6 +103,11 @@ def test_beds_in_the_mix_with_decisions_and_events(ctx_factory, take):
     assert types.count("considering") >= 2 and types.count("decided") >= 2
     dec = [e for e in ev if e["type"] == "decided"]
     assert {e["decision_id"].split(":")[0] for e in dec} == {"music", "ambience"}
+    # #460: "body" is the main section of the video, never the speaker's body
+    music = [e for e in ev if e["type"] in ("considering", "decided") and str(e.get("message", "")).startswith("music")]
+    assert {e["type"] for e in music} == {"considering", "decided"}
+    assert all("body" not in json.dumps(e) for e in music), music
+    assert all(e["message"].startswith("music under the main section") for e in music)
     # the mix never drops under the ambience (fades at the very ends aside)
     y, _ = sf.read(str(ctx.w("mix.wav")), dtype="float32", always_2d=True)
     w = round(0.4 * SR)
@@ -114,11 +120,13 @@ def test_explicit_unlicensed_track_is_used_and_recorded_unlicensed(ctx_factory, 
     lib = tmp_path / "lib"
     lib.mkdir()
     sf.write(str(lib / "mine.wav"), np.random.default_rng(1).standard_normal((SR * 4, 2)).astype(np.float32) * 0.05, SR)
+    (lib / "mine.wav.json").write_text('{"generated": true, "capability": "music"}')
     ctx = _ctx(ctx_factory, x, words, **{"sound.library": str(lib), "sound.music": "mine", "sound.ambience": "none"})
     assert run_stage(ctx, load_stages()["audio"])
     snd = read_artifact(ctx.w("audio.json"), "audio")["sound"]
     mine = [a for a in snd["assets"] if a["id"] == "mine"]
     assert mine and not mine[0]["licensed"] and mine[0]["problem"] == "no licence file"
+    assert mine[0]["made"] == "music"  # its record says it was generated (#1063)
 
 
 def test_music_swap_reruns_audio_only_among_the_early_stages(ctx_factory, take):
@@ -133,7 +141,22 @@ def test_music_swap_reruns_audio_only_among_the_early_stages(ctx_factory, take):
     for name, s in st.items():
         if name in ("audio", "sfx"):
             continue
-        assert a.profile.subset(s.reads) == b.profile.subset(s.reads), name
+        assert _key_values(a, s) == _key_values(b, s), name
+
+
+def _key_values(ctx, s):  # noqa: ANN001, ANN202
+    values = ctx.profile.subset(s.reads)
+    return s.key_values(ctx, values) if s.key_values else values
+
+
+@pytest.mark.parametrize("on_beat, same", [("auto", False), ("off", True)])
+def test_a_music_swap_makes_a_new_cut_only_when_the_cuts_are_laid_on_the_music(ctx_factory, take, on_beat, same):
+    x, words = take
+    keys = {"cut.engine": "highlights", "cut.on_beat": on_beat}
+    a = _ctx(ctx_factory, x, words, **keys)
+    b = _ctx(ctx_factory, x, words, **keys, **{"sound.music": "warm-keys"})
+    cut = load_stages()["cut"]
+    assert (_key_values(a, cut) == _key_values(b, cut)) is same
 
 
 def test_measured_master_voice_to_music_while_speaking(ctx_factory, take):
@@ -295,7 +318,9 @@ def test_sfx_on_picture_events_within_the_cap_never_on_a_cut(ctx_factory):
     diff = np.abs(y - x).max(1)
     near = np.zeros(len(diff), bool)
     for t in ts:
-        near[round(t * SR) : round((t + 0.7) * SR)] = True
+        a, b = round((t - 0.7) * SR), round((t + 0.7) * SR)
+        near[a:b] = True
+        assert abs((a + ss.accent_peak(diff[a:b], SR)) / SR - t) < 0.08
     assert diff[~near].max() < 1e-3 and diff[near].max() > 1e-3  # sound only on its events (the plain cut at 20 s
     # carries one only because a punch-in is there)
     ev = _lines(buf)
@@ -369,15 +394,39 @@ def test_qa_refuses_an_unlicensed_track_with_a_fix(ctx_factory, take, tmp_path):
     assert "sound_licence" not in r3.gates
 
 
+@pytest.mark.parametrize("family,large", [("off", 0), ("soft", 0), ("soft", 1)])
+def test_rejecting_a_sound_leaves_its_frame_empty(ctx_factory, family, large):
+    from rushes import feedback, review_pack
+
+    ctx = _sfx_ctx(ctx_factory, events_at=(5.0, 5.0, 15.0), **{"sound.sfx_family": family, "sound.sfx_max_per_min": 2})
+    graphics = read_artifact(ctx.w("graphics.json"), "graphics")
+    graphics["cues"][large]["box"].update(w=0.9, h=0.9)
+    write_artifact(ctx.w("graphics.json"), "graphics", graphics)
+    stage = load_stages()["sfx"]
+    assert run_stage(ctx, stage)
+    first, second = read_artifact(ctx.w("sfx.json"), "sfx")["events"]
+    assert first["id"].endswith("-2") == bool(large)
+    pack = review_pack.build(ctx.outdir)
+    assert [e["id"] for e in pack["sound"]] == [first["id"], second["id"]]
+    doc = {"schema": "rushes.feedback/1", "decisions": [{"id": first["id"], "action": "reject"}]}
+    result = feedback.apply(pack, doc, {"schema": "rushes.edits/2"})
+    ctx.profile.values.update(result["edits"]["profile"])
+    assert run_stage(ctx, stage)
+    after = read_artifact(ctx.w("sfx.json"), "sfx")
+    assert [e["id"] for e in after["events"]] == [second["id"]]
+    assert len({e["id"] for e in after["skipped"]}) == 2
+
+
 def test_review_pack_lists_sound_decisions_with_the_stage_ids(ctx_factory, take):
     from rushes.review_pack import build
 
     x, words = take
     ctx = _ctx(ctx_factory, x, words)
     assert run_stage(ctx, load_stages()["audio"])
-    doc = {"engine": "test", "reason": None, "cues": [_gfx(0, 3.0), _gfx(1, 11.0)], "skipped": []}
+    doc = {"engine": "test", "reason": None, "cues": [_gfx(0, 3.85), _gfx(1, 11.4)], "skipped": []}  # in pauses
     write_artifact(ctx.w("graphics.json"), "graphics", doc)
     assert run_stage(ctx, load_stages()["sfx"])
+    assert len(read_artifact(ctx.w("sfx.json"), "sfx")["events"]) == 1  # the cap keeps one, placed in its pause
     p = build(ctx.outdir)  # validated against rushes.review_pack/1 on write
     snd = p["sound"]
     assert p["counts"]["sound"] == len(snd)
@@ -453,3 +502,105 @@ def test_gap_over_under_is_clamped_with_a_notice(ctx_factory, take):
     snd = read_artifact(ctx.w("audio.json"), "audio")["sound"]
     assert any("clamped" in n for n in snd["notices"])
     assert snd["levels"]["music"]["gap_db"] == 12.0 and snd["levels"]["music"]["duck_db"] == 0.0
+
+
+def test_ambience_excludes_mapped_prohibited_spans(ctx_factory, monkeypatch):
+    from rushes.audio import chain, soundrun
+
+    ctx = ctx_factory(**_values(**(OFF | {"sound.ambience": "roomtone"})))
+    _two_piece_edl(ctx, 4.0, 2.0)
+    monkeypatch.setattr("rushes.privacy.prohibited_spans", lambda ctx: [(1.0, 4.5)])
+    beds, _ = soundrun.plan_beds(ctx, {}, [], read_artifact(ctx.w("edl.json"), "edl"))
+    original = chain.room_tone
+    seen = []
+
+    def record(*args, **kwargs):
+        seen.extend(kwargs.get("exclude") or [])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(chain, "room_tone", record)
+    beds(np.zeros(SR * 4, dtype=np.float32), SR, [])
+    assert seen == [(1.0, 2.0), (2.0, 2.5)]
+
+
+@pytest.mark.parametrize("name", ["music/licence.json", "rushes-tags.csv"])
+def test_library_metadata_invalidates_mix(ctx_factory, take, tmp_path, name):
+    from rushes.pipeline import cache_key
+
+    folder = tmp_path / "library"
+    (folder / "music").mkdir(parents=True)
+    ctx = _ctx(ctx_factory, *take, **{"sound.library": str(folder), "sound.music": "auto"})
+    stage = load_stages()["audio"]
+    (folder / name).write_text("before")
+    before = cache_key(ctx, stage)
+    (folder / name).write_text("after")
+    assert cache_key(ctx, stage) != before
+
+
+@pytest.mark.parametrize("chain", ["simple", "voice"])
+def test_noise_keeps_music_at_gap_level(ctx_factory, chain):
+    from rushes import toolreport
+
+    noise = np.random.default_rng(3).normal(0, 0.05, SR * 6).astype("float32")
+    ctx = _ctx(
+        ctx_factory,
+        noise,
+        [],
+        **{
+            "audio.chain": chain,
+            "audio.eq": [[500, 1, 2]],
+            "audio.denoise": "afftdn",
+            "sound.music": "auto",
+            "sound.music_gap_db": 10,
+            "sound.ambience": "pack",
+        },
+    )
+    load_stages()["audio"].fn(ctx)
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert rep["pass"] and rep["gates"]["true_peak"] and rep["gates"]["integrated"]
+    y, _ = sf.read(ctx.w("mix.wav"))
+    # Only the music has a substantial stereo image over the centred noise and quiet room air.
+    assert ss.rms_db(y[:, 0] - y[:, 1]) > -50
+    levels = rep["sound"]["levels"]
+    assert levels["music"]["gap_db"] == 10
+    assert levels["music"]["ducked_pct"] == levels["ambience"]["ducked_pct"] == 0
+    assert "no speech in this edit" in rep["stages"]["denoise"]
+    assert not {"deplosive", "expander", "warmth", "deesser", "leveler", "tone_match", "boom_match"} & rep["stages"].keys()
+    assert any(s.startswith("high-pass") for s in rep["steps"])
+    assert any(s.startswith("eq 500") for s in rep["steps"])
+    if chain == "simple":
+        assert toolreport._loudness(ctx.outdir, ctx.p, {})["status"] == "idle"
+
+
+def test_simple_speech_reports_skipped_bed_without_changing_samples(ctx_factory):
+    from rushes.stages import qa
+
+    x, words = speechlike(4.0, seed=4, room_db=-62.0)
+    mixes = []
+    for music in ("none", "auto"):
+        ctx = _ctx(
+            ctx_factory,
+            x,
+            words,
+            **{**OFF, "audio.chain": "simple", "audio.denoise": "off", "audio.target_lufs": -18, "sound.music": music},
+        )
+        load_stages()["audio"].fn(ctx)
+        mixes.append(sf.read(ctx.w("mix.wav"))[0])
+        r = qa.QARun(ctx, {}, ctx.w("mix.wav"), {})
+        qa.sound_licence_gates(r)
+        assert any("audio.chain" in s and "music" in s for s in r.notices) == (music == "auto")
+    np.testing.assert_array_equal(*mixes)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_unknown_transcript_keeps_voice_processing_and_level_ducking(ctx_factory, broken):
+    noise = np.random.default_rng(3).normal(0, 0.05, SR * 3).astype("float32")
+    ctx = _ctx(ctx_factory, noise, [], **{"audio.chain": "voice", "audio.denoise": "off", "sound.music": "auto"})
+    if broken:
+        ctx.w("words.json").write_text("{")
+    else:
+        ctx.w("words.json").unlink()
+    load_stages()["audio"].fn(ctx)
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert "leveler" in rep["stages"]
+    assert rep["sound"]["levels"]["music"]["ducked_pct"] > 95

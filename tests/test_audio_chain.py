@@ -233,8 +233,8 @@ def _filters(calls: list[list]) -> list[str]:
     return out
 
 
-def test_simple_chain_unchanged(ctx_factory, monkeypatch):
-    """audio.chain = "simple" runs exactly the v0.1 ffmpeg chain and never touches the voice finish chain."""
+def test_simple_chain_runs_its_ffmpeg_steps(ctx_factory, monkeypatch):
+    """audio.chain = "simple" runs its own short ffmpeg chain and never the voice finish chain."""
     import rushes.audio.chain as chain
     import rushes.stages.audio as stage_mod
     from rushes.pipeline import load_stages, run_stage
@@ -256,10 +256,10 @@ def test_simple_chain_unchanged(ctx_factory, monkeypatch):
     assert f[0].startswith("[0:a]atrim=start=0.0000:end=6.0000,asetpts=PTS-STARTPTS,afade=t=in:d=0.0300")
     assert f[1:3] == [  # this quiet take's room tone sits close enough under its speech for v0.1's afftdn (end padded
         # so the tail survives the latency compensation)
-        "apad=pad_len=8192,highpass=f=70.0:poles=2,afftdn=nr=10:nf=-50:tn=1,acompressor=threshold=-24dB:ratio=2:attack=20:release=300:knee=2.8:detection=rms:makeup=1",
+        "apad=pad_len=8192,highpass=f=70.0:poles=2,afftdn=nr=10:nf=-50:tn=1",
         "loudnorm=I=-16.0:TP=-1.5:LRA=11:<m>:<m>:<m>:<m>:<m>:linear=true,aresample=48000",
     ]
-    assert len(f) == 3 or f[3].startswith("volume=")  # v0.1 adds one linear trim when loudnorm misses by > 0.5 LU
+    assert len(f) == 3  # nothing pushes the level again after the normaliser
     rep = read_artifact(ctx.w("audio.json"), "audio")
     assert "loudness: ffmpeg loudnorm two-pass (linear)" in rep["steps"]
     from rushes.audiolab import lag_samples
@@ -356,6 +356,7 @@ def test_denoise_keeps_the_voice_on_its_words(tmp_path):
 
 def test_qa_audio_offset_catches_a_delayed_master(tmp_path):
     """Synthetic clicks: a master whose audio runs 25 ms late (after one AAC encode) is caught; an aligned one is not."""
+    from rushes.render import ff
     from rushes.stages.qa import audio_offset_ms
 
     x = np.zeros(4 * SR, np.float32)
@@ -374,13 +375,15 @@ def test_qa_audio_offset_catches_a_delayed_master(tmp_path):
                 "-y",
                 "-i",
                 tmp_path / f"{name}.wav",
-                "-c:a",
-                "aac",
+                *ff.AAC,  # as a master: FFmpeg 9.1 never ends a mono encode of these clicks at 192k
                 "-b:a",
-                "192k",
+                "384k",
+                "-ac",
+                "2",
                 tmp_path / f"{name}.m4a",
             ],
             check=True,
+            timeout=60,
         )
         run_(
             ["ffmpeg", "-v", "error", "-y", "-i", tmp_path / f"{name}.m4a", "-c:a", "pcm_f32le", tmp_path / f"{name}_d.wav"],
@@ -388,3 +391,80 @@ def test_qa_audio_offset_catches_a_delayed_master(tmp_path):
         )
     assert abs(audio_offset_ms(tmp_path / "ref.wav", tmp_path / "ok_d.wav")) <= 1.0
     assert audio_offset_ms(tmp_path / "ref.wav", tmp_path / "late_d.wav") == pytest.approx(25.0, abs=1.0)
+
+
+def test_the_stage_tells_the_chain_the_limits_of_the_final_check(ctx_factory, monkeypatch):
+    """The chain ends the voice within the limits qa asks for, so it has to know the ones of this profile."""
+    from rushes.audio import chain
+    from rushes.stages.audio import audio
+
+    class Seen(Exception):
+        pass
+
+    def finish(_voice, _words, cfg, *_a, **_k):
+        assert (cfg["max_harshness"], cfg["max_boom"]) == (0.4, -7.0)
+        raise Seen
+
+    monkeypatch.setattr(chain, "finish", finish)
+    x, words = speechlike(6.0, seed=3, level=0.1)
+    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "voice", "qa.max_harshness": 0.4, "qa.max_boom": -7.0})
+    with pytest.raises(Seen):
+        audio(ctx)
+
+
+def test_limiter_fallback(ctx_factory, monkeypatch):
+    from rushes.audio import chain
+    from rushes.pipeline import cache_key, load_stages
+    from rushes.profiles import load
+    from rushes.stages import audio, qa
+
+    ctx = _stage_ctx(ctx_factory, *speechlike(4, level=0.1))
+    ctx.profile = load("talking-head", overrides=["sound.music=none", "sound.ambience=none"])
+    notices = []
+    monkeypatch.setattr(ctx.events, "notice", lambda kind, message: notices.append(message))
+    shares = iter([0.077, 0.065, 0.05, 0.04])
+    monkeypatch.setattr(chain, "limiter_share", lambda *args: next(shares))
+    audio.audio(ctx)
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert rep["pass"] and rep["target_lufs"] == -15.5 and rep["requested_lufs"] == -14
+    assert len(notices) == 1 and "LUFS" in notices[0] and "peaks" in notices[0]
+    assert ctx.p("audio.target_lufs") == -14
+    r = qa.QARun(ctx, ctx.profile.section("qa"), ctx.w("mix.wav"), {})
+    qa.sound_gates(r)
+    assert r.gates["loudness"] and r.info["loudness"]["target"] == -15.5
+    stage = load_stages()["audio"]
+    key = cache_key(ctx, stage)
+    ctx.profile.source["audio.target_lufs"] = "--set"
+    assert key != cache_key(ctx, stage)
+
+
+@pytest.mark.parametrize("case", ["profile", "override", "floor", "clipped"])
+def test_limiter_fallback_limits(ctx_factory, monkeypatch, case):
+    from rushes.pipeline import StageFailed
+    from rushes.profiles import load
+    from rushes.stages import audio
+
+    ctx = _stage_ctx(ctx_factory, *speechlike(2))
+    own = ctx.take / "own.toml"
+    own.write_text('extends = "talking-head"\n[audio]\ntarget_lufs = -14.0\n')
+    overrides = ["sound.music=none", "sound.ambience=none"]
+    if case == "override":
+        overrides.append("audio.target_lufs=-14")
+    ctx.profile = load(str(own) if case == "profile" else "talking-head", overrides=overrides)
+    tried = []
+
+    def finish(edit, words, cfg, *args, **kwargs):
+        tried.append(cfg["target_lufs"])
+        return {
+            "in": {"I": -24.7},
+            "voice": {"crest": 20},
+            "steps": [],
+            "stages": {},
+            "limiter_share": 0.077,
+            "out": {"I": tried[-1], "TP": -1.5, "floor_pause": -60, "clipped": int(case == "clipped")},
+        }
+
+    monkeypatch.setattr(audio.voice_chain, "finish", finish)
+    with pytest.raises(StageFailed, match="limiter works too often"):
+        audio.audio(ctx)
+    assert tried == ([-14 - i / 2 for i in range(9)] if case == "floor" else [-14])

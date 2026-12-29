@@ -2,7 +2,10 @@
 
 One decode of each rush makes a low-rate proxy (``[analyze] fps`` frames per second, at most ``width`` px wide); the
 ``face`` port runs on it, and the same proxy at half width gives screen activity (mean absolute luma difference between
-samples, 0..1) per second and hard cuts (refined to the source frame). Everything is in **Take time**
+samples, 0..1) per second and hard cuts (refined to the source frame; where ``ingest.clips`` joined recordings, the
+known joins as well, whatever the picture says). The same decode writes every source frame as a
+tiny grey picture, on which ``rushes.damage`` finds black and banded frames: they are listed under ``damaged`` and left
+out of the activity, the cuts and the light samples. Everything is in **Take time**
 (rush time minus the rush's sync offset from ingest).
 
 The face track follows the largest face per sample, median-filtered over about one second that never crosses a scene
@@ -15,43 +18,48 @@ an engine named explicitly that cannot run fails the stage with that fix.
 Writes ``work/analysis.json`` (``rushes.analysis/1``). Informational: no gates; ``face_stats`` and ``frontal`` give
 coverage numbers. Consumers: plan (face share), matte (skip pieces without a face), camoverlay (framing, corners),
 captions (placement), thumbnails (frame picking), shorts (reframe).
+
+Invariants:
+- Face tracking must not smooth across a scene cut. Test: tests/test_analyze.py::test_track_window_stops_at_scene_cuts
+- Damaged source frames are no scenes, no activity and no light samples. Test: tests/test_damage.py::test_analyze_records_black_and_banded_frames
+- The expected sample count follows ffmpeg's clock in rational arithmetic, at every frame rate. Test: tests/test_analyze.py::test_every_length_and_start_passes_the_sample_count_check
+- Reject a proxy that contains too few samples even if encoding succeeded. Test: tests/test_analyze.py::test_proxy_validation_rejects_successful_truncated_output
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os  # noqa: F401 - compatibility for callers/tests that patch analyze.os.cpu_count
 import shutil
 import subprocess
 import threading
+from collections.abc import Collection, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-from .. import ffprogress
+from .. import damage, ffprogress
 from ..artifacts import read_artifact, write_artifact
-from ..cache import code_fingerprint, hashes_memo, rush_hash
-from ..contract import RushesError
+from ..cache import code_fingerprint, hashes_memo, read_text_shared, rush_hash
+from ..contract import RushesError, storage_error
 from ..engines.face import FaceReq, decode, display_size, missing_models, proxy_size, unavailable_reason
 from ..events import relay
+from ..exposure_match import samples
 from ..hardware import max_memory_gb, workers_for
-from ..media import fps_of, fps_rational, probe, video_stream
+from ..media import cfr_filter, fps_of, fps_rational, probe, source_rate, video_stream
 from ..models import degraded
 from ..pipeline import Ctx, StageFailed, stage, tool_fingerprint
+from ..scene_cuts import cut_samples, frame_diffs
+from ..timeline import video_offset_s
 from ..util import jsave, log, run, vhash
 
 ROLES = ("main", "cam")
 # Frontal: nose within this share of the half eye span from the eyes' midpoint, and the pitch proxy within its bound.
 YAW_FRONTAL = 0.35
 PITCH_FRONTAL = 0.5
-# Hard cut: the luma difference between two samples is at least SCENE_MIN (0..1) and SCENE_RATIO times the median
-# difference of the samples around it (so steady motion such as scrolling is not a cut).
-SCENE_MIN = 0.08
-SCENE_RATIO = 3.0
-SCENE_CONTEXT = 5  # samples on each side for that median
 # Two boxes in one track window are the same face when their centres are within GATE x the larger box side.
 GATE = 0.5
 ANALYZE_JOB_MEMORY_GB = 2.0  # one source decoder plus its scaled frames and FFmpeg buffers
@@ -68,7 +76,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     f = ctx.w("ingest.json")
     paths = [f]
     try:
-        ing = json.loads(f.read_text())
+        ing = json.loads(read_text_shared(f))
     except (OSError, ValueError):
         return paths
     return paths + [Path(ing[r]) for r in ROLES if ing.get(r) and Path(ing[r]).is_file()]
@@ -164,7 +172,7 @@ def face_stats(rows: list[dict], track: list[dict]) -> dict:
 def read_rows(path: Path) -> list[dict]:
     """Stream the engine's JSONL, keeping only what the track needs (the largest face, its pose, the face count)."""
     rows = []
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
                 r = json.loads(line)
@@ -174,16 +182,6 @@ def read_rows(path: Path) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------------------------- activity
-def frame_diffs(frames) -> np.ndarray:  # noqa: ANN001
-    """Mean absolute luma difference to the previous frame, 0..1 (0 for the first frame)."""
-    out, prev = [], None
-    for g in frames:
-        f = g.astype(np.int16)
-        out.append(0.0 if prev is None else float(np.abs(f - prev).mean()) / 255.0)
-        prev = f
-    return np.array(out, float)
-
-
 def activity_per_second(diffs: np.ndarray, fps: float) -> list[float]:
     """Mean sample difference within each whole second of the rush (a sample's difference belongs to its own time)."""
     if not len(diffs):
@@ -195,15 +193,15 @@ def activity_per_second(diffs: np.ndarray, fps: float) -> list[float]:
     return [round(float(v), 5) for v in np.divide(tot, np.maximum(cnt, 1))]
 
 
-def cut_samples(diffs: np.ndarray) -> list[int]:
-    """Sample indices that start a new scene (hard cuts)."""
-    cuts = []
-    for i in range(1, len(diffs)):
-        ctxv = np.concatenate([diffs[max(1, i - SCENE_CONTEXT) : i], diffs[i + 1 : i + 1 + SCENE_CONTEXT]])
-        base = float(np.median(ctxv)) if len(ctxv) else 0.0
-        if diffs[i] >= SCENE_MIN and diffs[i] >= SCENE_RATIO * base:
-            cuts.append(i)
-    return cuts
+def join_samples(joins: Sequence[float], fps: float, first: int, n: int) -> dict[int, float]:
+    """``{sample index: time}`` of the first sample each joined recording gives (``ingest.clips``): the fps filter rounds
+    a picture's time to its grid, so the recording that starts at ``t`` first shows in sample ``near(t * fps)``."""
+    return {k: t for t in joins if 0 < (k := damage.near(Fraction(t) * fps_rational(fps)) - first) < n}
+
+
+def with_joins(cuts: list[int], joins: Collection[int]) -> list[int]:
+    """The detected cuts and the known joins of the take, in order; a detected cut beside a join is that join."""
+    return sorted({c for c in cuts if not any(abs(c - j) <= 1 for j in joins)} | set(joins))
 
 
 def _thread_caps(threads: int | tuple[int, int, int]) -> tuple[int, int, int]:
@@ -238,10 +236,24 @@ def _ffmpeg(
         ).stdout
     except subprocess.CalledProcessError as e:
         err = (e.stderr or b"").decode(errors="replace").strip()[-400:]
-        raise StageFailed(f"ffmpeg failed in analyze: {err}", fix="check that the rush plays; re-run ingest") from e
+        log(f"analyze: ffmpeg could not read the picture: {err}")
+        raise StageFailed(
+            "the picture of the recording is damaged: a part of it cannot be read",
+            fix=DAMAGED_FIX,
+            detail="Check that the main recording plays and shows a picture.",
+        ) from e
     finally:
         if slots is not None:
             slots.release()
+
+
+def cut_span(i: int, fps: float) -> tuple[float, float]:
+    """The source times a cut between samples ``i - 1`` and ``i`` can lie in. The proxy's ``fps`` filter rounds to the
+    nearest sample, so sample ``k`` holds a source frame from anywhere in ``[(k - 0.5) / fps, (k + 0.5) / fps)``: the
+    change lies between the earliest frame sample ``i - 1`` can hold and the latest sample ``i`` can. The plain
+    ``[(i - 1) / fps, i / fps]`` misses a cut in the last half sample, and the refine then picks a frame of the old shot
+    (the next shot's frames enter the pieces that end, or start, on that cut)."""
+    return max(0.0, (i - 1.5) / fps), (i + 0.5) / fps
 
 
 def refine_cut(
@@ -311,8 +323,11 @@ def proxy_args(
     size: tuple[int, int],
     dec: str,
     threads: int | tuple[int, int, int] = FFMPEG_THREADS,
+    src_fps: float | None = None,
 ) -> list[str]:
-    """The deterministic software proxy command with explicit full-range normalization and area scaling."""
+    """The deterministic software proxy command with explicit full-range normalization and area scaling.
+
+    With ``src_fps`` the same decode also writes every source frame, tiny and grey, to `grey_file` (`rushes.damage`)."""
     if dec != "cpu":
         raise ValueError(f"analysis decoder must be cpu, got {dec}")
     w, h = size
@@ -339,11 +354,27 @@ def proxy_args(
         "-vf",
         vf,
     ]
-    return [*head, "-c:v", "mjpeg", "-q:v", "2", "-threads", str(encode_threads), str(out)]
+    args = [*head, "-c:v", "mjpeg", "-q:v", "2", "-threads", str(encode_threads), str(out)]
+    if src_fps is None:
+        return args
+    tiny = f"{cfr_filter(src_fps)},scale={damage.WIDTH}:{damage.HEIGHT}:in_range=auto:out_range=full:flags=area,format=gray"
+    grey = ["-map", "0:v:0", "-an", "-filter_threads", str(filter_threads), "-vf", tiny, "-fps_mode", "passthrough"]
+    return [*args, *grey, "-f", "rawvideo", str(grey_file(out))]
 
 
-def validate_proxy(path: Path, *, expected_samples: int, fps: float) -> None:
-    """Reject a successful FFmpeg run that omitted samples or produced a broken sample timeline."""
+def grey_file(proxy: Path) -> Path:
+    """Every source frame as `damage.WIDTH` x `damage.HEIGHT` grey bytes (about 0.6 GB for an hour at 30 fps), beside the
+    proxy while the stage runs."""
+    return proxy.with_suffix(".gray")
+
+
+DAMAGED_FIX = "copy the recording again from the camera; if it is broken there too, cut the damaged part out with a video program"
+
+
+def validate_proxy(path: Path, *, expected_samples: int | range, fps: float) -> None:
+    """Reject a successful FFmpeg run that omitted samples or produced a broken sample timeline. ``expected_samples``: the
+    count, or every count a whole decode can give (`sample_range`)."""
+    allowed = expected_samples if isinstance(expected_samples, range) else range(expected_samples, expected_samples + 1)
     try:
         r = run(
             [
@@ -360,22 +391,34 @@ def validate_proxy(path: Path, *, expected_samples: int, fps: float) -> None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         pts = [float(line.strip().strip(",")) for line in r.stdout.splitlines() if line.strip().strip(",")]
     except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        log(f"analyze: the small copy of the picture cannot be read ({e})")
         raise StageFailed(
-            f"ffmpeg produced an invalid analyze proxy ({e})", fix="check that the rush plays; re-run ingest"
+            "the picture of the recording cannot be read",
+            fix=DAMAGED_FIX,
+            detail="Check that the main recording plays and shows a picture.",
         ) from e
-    if len(pts) != expected_samples:
+    if len(pts) not in allowed:
+        wanted = " or ".join(map(str, allowed))
+        log(f"analyze: ffmpeg produced {len(pts)} analyze samples; expected {wanted}")
         raise StageFailed(
-            f"ffmpeg produced {len(pts)} analyze samples; expected {expected_samples}",
-            fix="check the rush for corrupt frames; re-run ingest",
+            "the picture of the recording is damaged: a part of it cannot be read",
+            fix=DAMAGED_FIX,
+            detail="Check that the main recording plays and shows a picture.",
         )
     step = 1.0 / fps
     start = pts[0] if pts else 0.0
     tolerance = max(0.002, step / 50)
     if any(abs((t - start) - i * step) > tolerance for i, t in enumerate(pts)):
-        raise StageFailed("ffmpeg produced irregular analyze sample timestamps", fix="check that the rush plays; re-run ingest")
+        raise StageFailed(
+            "ffmpeg produced irregular analyze sample timestamps",
+            fix="check that the rush plays; re-run ingest",
+            detail="Check that the main recording plays and shows a picture.",
+        )
 
 
 def _proxy(
@@ -385,10 +428,10 @@ def _proxy(
     fps: float,
     size: tuple[int, int],
     tried: list[str],
-    expected_samples: int,
     slots: threading.Semaphore,
     threads: int | tuple[int, int, int] = FFMPEG_THREADS,
     cancel: threading.Event | None = None,
+    src_fps: float | None = None,
 ) -> Path:
     """One decode of the rush: ``fps`` samples at ``size``, MJPEG 4:2:0 at high quality (about 50-100 kB a sample at
     960 px, so a one-hour rush needs 1-2 GB in the run folder while the stage runs; removed after). The decoder used
@@ -398,16 +441,26 @@ def _proxy(
     errors = []
     for dec in decoders("cpu"):
         with slots:
-            r = ffprogress.run(proxy_args(rush, out, fps, size, dec, threads), text=True, scratch=ctx.w("scratch"), cancel=cancel)
+            r = ffprogress.run(
+                proxy_args(rush, out, fps, size, dec, threads, src_fps), text=True, scratch=ctx.w("scratch"), cancel=cancel
+            )
             if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
-                validate_proxy(out, expected_samples=expected_samples, fps=fps)
+                validate_proxy(out, expected_samples=sample_range(rush, fps), fps=fps)
                 tried.append(dec)
                 return out
             if cancel is not None and cancel.is_set():
                 out.unlink(missing_ok=True)
+                grey_file(out).unlink(missing_ok=True)
                 raise _RestartDecode
+        if error := storage_error(subprocess.CalledProcessError(r.returncode, "ffmpeg", stderr=r.stderr), ctx.outdir):
+            raise error
         errors.append(f"{dec}: {(r.stderr or '').strip()[-300:]}")
-    raise StageFailed(f"ffmpeg failed in analyze: {'; '.join(errors)[-600:]}", fix="check that the rush plays; re-run ingest")
+    log(f"analyze: ffmpeg could not read the picture: {'; '.join(errors)[-600:]}")
+    raise StageFailed(
+        "the picture of the recording is damaged: a part of it cannot be read",
+        fix=DAMAGED_FIX,
+        detail="Check that the main recording plays and shows a picture.",
+    )
 
 
 class _Progress:
@@ -483,11 +536,12 @@ def role_key(
     )
 
 
-def _role_key(ctx: Ctx, rush: Path, offset: float, bound) -> str:  # noqa: ANN001
+def _role_key(ctx: Ctx, rush: Path, offset: float, bound, screen: bool = False, joins: Sequence[float] = ()) -> str:  # noqa: ANN001
     return role_key(
         source_hash=f"{rush.name}:{rush_hash(rush, hashes_memo(ctx.outdir))}",
         offset=offset,
-        settings={"fps": float(ctx.p("analyze.fps")), "width": int(ctx.p("analyze.width"))},
+        settings={"fps": float(ctx.p("analyze.fps")), "width": int(ctx.p("analyze.width")), "screen": screen}
+        | ({"joins": list(joins)} if joins else {}),
         engine_fp=bound.fingerprint() if bound is not None else None,
         engine_params=bound.params(ctx, record=False) if bound is not None else {},
         ffmpeg_fp=tool_fingerprint("ffmpeg"),
@@ -502,7 +556,7 @@ def _checkpoint(ctx: Ctx, role: str) -> Path:
 
 def _load_checkpoint(ctx: Ctx, role: str, key: str) -> dict | None:
     try:
-        doc = json.loads(_checkpoint(ctx, role).read_text())
+        doc = json.loads(read_text_shared(_checkpoint(ctx, role)))
     except (OSError, ValueError):
         return None
     result = doc.get("result")
@@ -517,7 +571,6 @@ def _decode_rush(
     ctx: Ctx,
     rush: Path,
     role: str,
-    expected_samples: int,
     prog: _Progress,
     slots: threading.Semaphore,
     ffmpeg_threads: int | tuple[int, int, int] = FFMPEG_THREADS,
@@ -526,12 +579,12 @@ def _decode_rush(
     fps, width = float(ctx.p("analyze.fps")), int(ctx.p("analyze.width"))
     vs = video_stream(probe(rush))
     if vs is None:
-        raise StageFailed(f"{rush.name} has no video stream")
+        raise StageFailed(f"{rush.name} has no video stream", detail="Check that the main recording plays and shows a picture.")
     disp = display_size(rush)
     size = proxy_size(disp, width)
     used: list[str] = []
     with prog.step(role, "decode"):
-        proxy = _proxy(ctx, rush, role, fps, size, used, expected_samples, slots, ffmpeg_threads, cancel)
+        proxy = _proxy(ctx, rush, role, fps, size, used, slots, ffmpeg_threads, cancel, fps_of(vs))
     prog.finish(role, "decode")
     return {
         "rush": rush,
@@ -604,27 +657,67 @@ def _decode_roles(
     return prepared
 
 
-def _sample_count(rush: Path, fps: float) -> int:
-    """Samples on the source duration, using the fps filter's default nearest rounding.
+def picture_start(rush: Path) -> Fraction:
+    """Seconds from the file's own zero to its first picture, exactly. ffmpeg's clock starts at the file's first stream, so
+    a picture that starts after the sound begins part-way into a sample grid."""
+    pr = probe(rush)
+    vs = video_stream(pr) or {}
+    if vs.get("start_pts") is None or not vs.get("time_base"):
+        return Fraction(0)
+    zero = (pr.get("format") or {}).get("start_time") or 0
+    return max(Fraction(0), int(vs["start_pts"]) * Fraction(vs["time_base"]) - Fraction(str(zero)))
 
-    A stream duration reported on its timestamp grid may include a positive stream start (notably Matroska's
-    ``DURATION`` tag), so remove that start. A format duration is already the container's duration and is used as-is.
+
+def damaged_spans(rush: Path, grey: Path, src_fps: float, offset: float, camera: bool) -> list[dict]:
+    """The rush's damaged stretches: source frames (at ``fps``, counted from the file's zero) and Take time."""
+    size = damage.HEIGHT * damage.WIDTH
+    n = grey.stat().st_size // size
+    if not n:
+        return []
+    frames = np.memmap(grey, np.uint8, "r", shape=(n, damage.HEIGHT, damage.WIDTH))
+    rate = source_rate(src_fps)
+    first = damage.near(picture_start(rush) * rate)
+    out = []
+    for s in damage.detect(frames, src_fps, camera):
+        a, b = first + s["frame"], first + s["frame"] + s["frames"]
+        t0, t1 = (round(float(k / rate) - offset, 6) for k in (a, b))
+        out.append({"t0": t0, "t1": t1, "frame": a, "frames": b - a, "fps": src_fps, "kinds": s["kinds"]})
+    return out
+
+
+def sample_range(rush: Path, fps: float) -> range:
+    """The sample counts a whole decode can give, in exact arithmetic (a float is a sample off now and then, #428).
+
+    The fps filter rounds the first picture's time and the end of the last one to its grid, so the count depends on
+    where the picture starts on ffmpeg's clock and not only on how long it lasts. How long the last frame lasts is the
+    container's guess (milliseconds in Matroska, the next sample's in MP4), so the end may lie one source frame either
+    way: a second count is allowed only where that crosses a sample.
     """
     pr = probe(rush)
     vs = video_stream(pr) or {}
-    raw = vs.get("duration")
-    if raw not in (None, "N/A"):
-        start = vs.get("start_time")
-        raw = max(0.0, float(raw) - max(0.0, float(start or 0.0)))
+    fmt = pr.get("format") or {}
+    start, rate = picture_start(rush), fps_rational(fps)
+    own = Fraction(str(vs.get("start_time") or 0))
+    tagged = str((vs.get("tags") or {}).get("DURATION") or "").split(":")
+    if vs.get("duration_ts") and vs.get("time_base"):
+        end = start + int(vs["duration_ts"]) * Fraction(vs["time_base"])
+    elif vs.get("duration") not in (None, "N/A"):
+        end = start + Fraction(str(vs["duration"]))
+    elif len(tagged) == 3:  # Matroska: when the stream ends, not how long it is
+        hours, minutes, seconds = map(Fraction, tagged)
+        end = start + hours * 3600 + minutes * 60 + seconds - max(Fraction(0), own)
     else:
-        tagged = (vs.get("tags") or {}).get("DURATION")
-        try:
-            hours, minutes, seconds = map(float, str(tagged).split(":"))
-            raw = hours * 3600 + minutes * 60 + seconds - max(0.0, float(vs.get("start_time") or 0.0))
-        except (TypeError, ValueError):
-            fmt = pr.get("format") or {}
-            raw = fmt.get("duration") or 0.0
-    return max(1, math.floor(float(raw) * fps + 0.5))
+        end = Fraction(str(fmt.get("duration") or 0))
+    source = fps_of(vs) if vs.get("avg_frame_rate") or vs.get("r_frame_rate") else 0
+    frame = 1 / source_rate(source) if source else Fraction(0)
+    counts = [damage.near(max(start, t) * rate) - damage.near(start * rate) for t in (end - frame, end + frame)]
+    return range(max(1, counts[0]), max(1, counts[1]) + 1)
+
+
+def _sample_count(rush: Path, fps: float) -> int:
+    """The likeliest sample count (progress is counted against it)."""
+    counts = sample_range(rush, fps)
+    return counts[len(counts) // 2]
 
 
 def analyze_rush(
@@ -638,6 +731,8 @@ def analyze_rush(
     refine_pool: ThreadPoolExecutor,
     slots: threading.Semaphore,
     ffmpeg_threads: int | tuple[int, int, int] = FFMPEG_THREADS,
+    screen: bool = False,
+    joins: Sequence[float] = (),
 ) -> dict:  # noqa: ANN001
     fps, width = float(ctx.p("analyze.fps")), int(ctx.p("analyze.width"))
     rush, proxy = prepared["rush"], prepared["proxy"]
@@ -654,20 +749,42 @@ def analyze_rush(
                 scratch = Path(res.path).parent
                 if scratch.parent == ctx.work / "scratch":
                     shutil.rmtree(scratch, ignore_errors=True)
-        diffs = frame_diffs(decode(proxy, fps, max(2, width // 2), "gray"))
+        # a screen recording, or a picture nobody can call a camera's, gets the cautious test only
+        camera = not screen and (role == "cam" or any(r["boxes"] for r in rows))
+        spans = damaged_spans(rush, grey_file(proxy), src_fps, offset, camera)
+        first = damage.near(picture_start(rush) * fps_rational(fps))
+        ranges = damage.frame_ranges({"damaged": spans}, fps)
+        bad = {k - first for a, b in ranges for k in range(a, b)}
+        rows = [r | {"boxes": []} if i in bad else r for i, r in enumerate(rows)]
+        diffs = frame_diffs(decode(proxy, fps, max(2, width // 2), "gray"), bad)
+        known = join_samples(joins, fps, first, len(diffs))
+        cuts = with_joins(cut_samples(diffs), known)
+        track = build_track(rows, fps, cuts)
+        for s in track:
+            s["t"] = round(s["t"] - offset, 4)
+        light = (
+            samples(decode(proxy, min(fps, 5), 160), track, min(fps, 5), offset)
+            if role == "cam" or (role == "main" and any(r.get("box") for r in track))
+            else []
+        )
+        reach = 0.5 / min(fps, 5)
+        light = [s for s in light if not damage.hits(damage.take_spans({"damaged": spans}), s[0] - reach, s[0] + reach)]
     finally:
         proxy.unlink(missing_ok=True)
-    cuts = cut_samples(diffs)
-    track = build_track(rows, fps, cuts)
-    for s in track:
-        s["t"] = round(s["t"] - offset, 4)
+        grey_file(proxy).unlink(missing_ok=True)
     stats = face_stats(rows, track)
     fr = [s for s in track if s["box"]]
-    refined = list(
-        refine_pool.map(lambda i: refine_cut(rush, (i - 1) / fps, i / fps, src_fps, disp, slots, ffmpeg_threads), cuts)
+    seen = [i for i in cuts if i not in known]
+    refined = dict(
+        zip(seen, refine_pool.map(lambda i: refine_cut(rush, *cut_span(i, fps), src_fps, disp, slots, ffmpeg_threads), seen))
     )
+    # two recordings joined into one take: the cut is known, however alike the pictures are
+    refined |= {i: (damage.near(Fraction(t) * source_rate(src_fps)), 0.0) for i, t in known.items()}
     scenes = []
-    for i, (frame, score) in zip(cuts, refined):
+    for i in cuts:
+        frame, score = refined[i]
+        # the new view starts where the damage between the two samples ends
+        frame = next((s["frame"] + s["frames"] for s in spans if s["frame"] <= frame <= s["frame"] + s["frames"]), frame)
         scenes.append({"t": round(frame / src_fps - offset, 4), "frame": frame, "score": round(max(score, float(diffs[i])), 4)})
     act = activity_per_second(diffs, fps)
     return {
@@ -678,6 +795,7 @@ def analyze_rush(
         "face_engine": bound.manifest.id if bound is not None else None,
         "face_reason": reason,
         "faces": track,
+        "light": light,
         "face_stats": stats,
         "frontal": {
             "share": round(sum(s["frontal"] for s in fr) / len(track), 4) if track else 0.0,
@@ -687,6 +805,7 @@ def analyze_rush(
         },
         "activity": [{"t": round(s - offset, 4), "value": v} for s, v in enumerate(act)],
         "scenes": scenes,
+        "damaged": spans,
     }
 
 
@@ -722,7 +841,6 @@ def analyze(ctx: Ctx) -> None:
     if reason:
         log(f"analyze: no face engine ({reason}); face tracks stay empty")
         ctx.state.setdefault("stages", {}).setdefault("analyze", {})["face_reason"] = reason
-    offsets = ing.get("offsets") or {}
     roles = [r for r in ROLES if ing.get(r)]
     fps = float(ctx.p("analyze.fps"))
     plan = {r: (_sample_count(Path(ing[r]), fps), bound is not None) for r in roles}
@@ -735,7 +853,10 @@ def analyze(ctx: Ctx) -> None:
     _, *ffmpeg_threads = split((1, 1, 1, 1), total=per_job)
     ffmpeg_threads = tuple(ffmpeg_threads)
     slots = threading.BoundedSemaphore(jobs)
-    keys = {role: _role_key(ctx, Path(ing[role]), float(offsets.get(role, 0.0) or 0.0), bound) for role in roles}
+    offsets = {role: video_offset_s(ing, role) for role in roles}
+    screen = {role: role == "main" and bool(ing.get("cam")) for role in roles}  # a separate camera: main is the screen
+    joins = {role: [float(c["t0"]) for c in (ing.get("clips") or [])[1:]] if role == "main" else [] for role in roles}
+    keys = {role: _role_key(ctx, Path(ing[role]), offsets[role], bound, screen[role], joins[role]) for role in roles}
     results: dict[str, dict] = {}
     pending = []
     for role in roles:
@@ -751,7 +872,7 @@ def analyze(ctx: Ctx) -> None:
             prog.finish(role, "face")
 
     def decode_role(role: str, threads: tuple[int, int, int], cancel: threading.Event) -> dict:
-        return _decode_rush(ctx, Path(ing[role]), role, plan[role][0], prog, slots, threads, cancel)
+        return _decode_rush(ctx, Path(ing[role]), role, prog, slots, threads, cancel)
 
     prepared: dict[str, dict] = {}
     if pending:
@@ -766,10 +887,13 @@ def analyze(ctx: Ctx) -> None:
         for role in roles:  # stable order: shared face sessions and fallback state are coordinator-thread only
             if role in results:
                 continue
-            offset = float(offsets.get(role, 0.0) or 0.0)
-            result = analyze_rush(ctx, prepared[role], role, offset, bound, reason, prog, refine_pool, slots, ffmpeg_threads)
+            offset = offsets[role]
+            result = analyze_rush(
+                ctx, prepared[role], role, offset, bound, reason, prog, refine_pool, slots, ffmpeg_threads, screen[role],
+                joins[role],
+            )  # fmt: skip
             results[role] = result
-            final_key = _role_key(ctx, Path(ing[role]), offset, bound)
+            final_key = _role_key(ctx, Path(ing[role]), offset, bound, screen[role], joins[role])
             _save_checkpoint(ctx, role, final_key, result)
     out: dict[str, dict] = {}
     for role in roles:
@@ -780,6 +904,8 @@ def analyze(ctx: Ctx) -> None:
             f"analyze: {role} {r['samples']} samples, face {st['present']:.0%} (raw {st['found']:.0%}),"
             f" frontal {r['frontal']['share']:.0%}, {len(r['scenes'])} cut(s)"
         )
+        for s in r["damaged"]:
+            log(f"analyze: {role} {s['frames']} damaged frame(s) ({', '.join(s['kinds'])}) at {s['t0']:.2f}-{s['t1']:.2f}s")
     shutil.rmtree(ctx.w("analyze"), ignore_errors=True)
     doc = {"fps": float(ctx.p("analyze.fps")), "width": int(ctx.p("analyze.width")), "rushes": out}
     write_artifact(ctx.w("analysis.json"), "analysis", doc)

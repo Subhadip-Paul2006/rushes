@@ -36,7 +36,7 @@ class FakeAgent:
     @classmethod
     def from_file(cls, path: Path, **kw: Any) -> FakeAgent:
         """A JSON list of [tool, arguments] calls, or {"calls": [...], "pass_env": [names]}."""
-        data = json.loads(Path(path).read_text())
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
         if isinstance(data, dict):
             kw.setdefault("pass_env", data.get("pass_env") or ())
             data = data.get("calls") or []
@@ -65,7 +65,11 @@ class FakeAgent:
             if on_event:
                 on_event(ev)
 
-        cmd = self.server_command or session.mcp_command or [sys.executable, "-m", "rushes", "mcp", "--root", str(session.cwd)]
+        cmd = (
+            self.server_command
+            or session.mcp_command
+            or [sys.executable, "-P", "-m", "rushes", "mcp", "--root", str(session.cwd)]
+        )
         try:
             error = anyio.run(self._play_within, session.timeout_s, cmd, Path(session.cwd), emit)
         except TimeoutError:

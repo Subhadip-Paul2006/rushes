@@ -151,6 +151,73 @@ def test_ingest_index_override(tmp_path):
     assert ing["audio_track"]["mode"] == "index"
 
 
+@ffmpeg_only
+def test_picture_delay_override_wins_and_is_recorded_without_a_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr("rushes.models.model_path", lambda _model: pytest.fail("override must not need a model"))
+    _ctx, ing = _ingest(tmp_path, **{"rushes.main.video_delay_ms": 250})
+    assert ing["video_delays"]["main"] == {
+        "video_delay_ms": 250.0,
+        "source": "override",
+        "reason": "profile override",
+    }
+
+
+def test_confident_auto_picture_delay_record_uses_natural_lead(tmp_path, monkeypatch):
+    from rushes.stages.ingest import delay_record
+
+    rows = [{"t": i * 12, "lag_frames": 6, "lag_ms": 200, "corr": 0.4, "peak_ratio": 3.0, "face": 0.9} for i in range(6)]
+    result = {
+        "windows": rows,
+        "used": 6,
+        "lag_ms": 200,
+        "spread_frames": 0,
+        "low_confidence": False,
+        "signal": "jawOpen",
+    }
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_args, **_kwargs: result)
+    rec = delay_record("auto", tmp_path / "cam.mp4", 30.0, tmp_path / "face_landmarker.task")
+    assert rec["source"] == "measured" and rec["video_delay_ms"] == 333
+    assert rec["measurement"]["strong_windows"] == 6 and rec["measurement"]["spread_frames"] == 0
+
+
+def _probe(strong: int, total: int, lag_frames: int = -10, spread: int = 0):
+    rows = [
+        {"t": i * 12, "lag_frames": lag_frames, "lag_ms": round(lag_frames * 1000 / 30), "corr": 0.4 if i < strong else 0.05,
+         "peak_ratio": 3.0, "face": 0.9}
+        for i in range(total)
+    ]  # fmt: skip
+    return {
+        "windows": rows,
+        "used": strong,
+        "lag_ms": round(lag_frames * 1000 / 30) if strong else None,
+        "spread_frames": spread if strong else None,
+        "low_confidence": False,
+        "signal": "jawOpen",
+    }
+
+
+@pytest.mark.parametrize(
+    ("strong", "total", "spread", "advice"),
+    [
+        (3, 4, 0, "rushes.cam.video_delay_ms = -200"),  # most windows agree: advice, not applied (needs four)
+        (2, 6, 0, None),  # two of six: the source reading does not agree across most windows
+        (1, 1, 0, None),  # one window is no agreement
+        (5, 6, 3, None),  # most windows strong but three frames apart
+    ],
+)
+def test_the_source_reading_is_advice_only_when_most_windows_agree(tmp_path, monkeypatch, strong, total, spread, advice):
+    """#425: the source's absolute reading (-333 ms here, 200 ms past the natural lead) is advice at ingest, never a
+    QA failure, and only when it agrees across most windows."""
+    from rushes.stages.ingest import delay_record
+
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: _probe(strong, total, spread=spread))
+    rec = delay_record("auto", tmp_path / "cam.mp4", 30.0, tmp_path / "face_landmarker.task", role="cam")
+    assert rec["video_delay_ms"] == 0 and rec.get("advice") == advice
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: _probe(6, 6))
+    applied = delay_record("auto", tmp_path / "cam.mp4", 30.0, tmp_path / "face_landmarker.task", role="cam")
+    assert applied["source"] == "measured" and "advice" not in applied  # applied already: nothing to advise
+
+
 def test_audio_track_is_a_reviewed_safe_set_key():
     from rushes.schema import SPEC
     from rushes.setkeys import is_safe_set_key
@@ -158,6 +225,7 @@ def test_audio_track_is_a_reviewed_safe_set_key():
     assert is_safe_set_key("ingest.audio_track")
     typ, _desc, _extra = SPEC["ingest"]["audio_track"]
     assert typ == ["integer", "string"]
+    assert is_safe_set_key("rushes.main.video_delay_ms") and is_safe_set_key("rushes.cam.video_delay_ms")
 
 
 @ffmpeg_only

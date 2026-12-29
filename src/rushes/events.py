@@ -2,8 +2,8 @@
 
 A run is ``run_start``, then per stage ``start``, any number of ``progress`` / ``preview`` / ``gate`` (and the agent-mind
 ``considering`` / ``decided`` pairs a stage reports about its choices), exactly one
-terminal event (``done`` with the cache outcome, or ``error`` with the kind and fix), and finally ``run_end``. The
-schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
+terminal event (``done`` with the cache outcome, ``error`` with the kind and fix, or ``held``: it waits for a person,
+nothing failed), and finally ``run_end``. The schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
 
 Stages run concurrently in a ``dag`` run (ADR 0020): their events interleave, each stage's events still lie between
 its ``start`` and its terminal event, and a stage may announce ``waiting`` (``waits_on``: the missing inputs, or the
@@ -12,7 +12,8 @@ calling thread started; a piece (``Events.piece``) and a call with ``stage=`` ca
 
 Stages never see the transport: they call ``ctx.events.progress(...)``, ``ctx.events.preview(path)`` and
 ``ctx.events.gate(name, ok)``; the runner (``rushes.pipeline``) emits the stage and run events. An ``Events`` writes to
-``work/events.ndjson`` of the run (truncated when a run starts, so a late reader gets the whole current run) and to any
+``work/events.ndjson`` of the run (a new file when a run starts, so a late reader gets the whole current run; the
+previous run's stream moves to ``work/events/<run>.ndjson``, so no pass is lost) and to any
 extra sinks (``rushes run --events -|fd:N|PATH``). A sink that fails (a reader that went away) is dropped with a log
 line; it never fails the run. Outside a run every call is a no-op, so stages can report unconditionally.
 """
@@ -25,6 +26,7 @@ import functools
 import io
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -41,9 +43,42 @@ from .util import log
 SCHEMA_ID = "rushes.event/1"
 SCHEMA_FILE = Path(__file__).parent / "data" / "schema" / "event.schema.json"
 WORK_FILE = "events.ndjson"  # work/events.ndjson
-TERMINAL = ("done", "error")
+HISTORY_DIR = "events"  # work/events/<run>.ndjson: the event streams of earlier runs (passes) in this folder
+HISTORY_KEEP = 20
+
+
+def keep_previous(work: Path) -> Path | None:
+    """Move the previous run's work/events.ndjson to work/events/<its run id>.ndjson before a new run truncates it, so
+    every pass (a qa auto-fix re-run included) stays reviewable; only the newest ``HISTORY_KEEP`` are kept. The run id
+    is read from the file's first line (``run_start``); a file without one keeps its modification time as the name.
+    Never raises: the stream is a convenience."""
+    cur = work / WORK_FILE
+    try:
+        if not cur.is_file() or cur.stat().st_size == 0:
+            return None
+        with open(cur, encoding="utf-8") as f:
+            first = f.readline()
+        try:
+            run = str(json.loads(first).get("run") or "")
+        except (ValueError, AttributeError):
+            run = ""
+        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", run):
+            run = time.strftime("%Y%m%dT%H%M%S", time.localtime(cur.stat().st_mtime)) + "-unknown"
+        hist = work / HISTORY_DIR
+        hist.mkdir(exist_ok=True)
+        dst = hist / f"{run}.ndjson"
+        os.replace(cur, dst)
+        old = sorted(hist.glob("*.ndjson"), key=lambda p: p.stat().st_mtime)
+        for p in old[: max(0, len(old) - HISTORY_KEEP)]:
+            p.unlink(missing_ok=True)
+        return dst
+    except OSError as e:
+        log(f"events: could not keep the previous work/{WORK_FILE} ({e})")
+        return None
+
+
+TERMINAL = ("done", "error", "held")
 IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice", "considering", "decided")
-NOTICE_KINDS = ("warning", "notice")
 MODES = ("serial", "dag")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
@@ -73,7 +108,7 @@ def _plain(v: Any) -> Any:
 
 @functools.lru_cache(maxsize=1)
 def load_schema() -> dict:
-    return json.loads(SCHEMA_FILE.read_text())
+    return json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
 
 
 @functools.lru_cache(maxsize=1)
@@ -99,10 +134,20 @@ def _validation_on() -> bool:
 def open_target(spec: str) -> TextIO:
     """``--events`` target: ``-`` is stdout, ``fd:N`` an inherited file descriptor (left open on close; never 1 or 2:
     stdout is ``-``), anything else a file path, appended to (never truncated: opened before the run lock, and a
-    reader tells runs apart by ``run``). Bad specs are usage errors."""
+    reader tells runs apart by ``run``). Bad specs are usage errors.
+
+    ``handle:N`` is the studio's own form on Windows, where a program inherits handles and not descriptors."""
     if spec == "-":
         return sys.stdout
     fix = "use --events - (stdout), --events fd:N or --events <path>"
+    if sys.platform == "win32" and spec.startswith("handle:"):
+        import msvcrt  # noqa: PLC0415
+
+        try:
+            fd = msvcrt.open_osfhandle(int(spec[7:]), 0)
+            return os.fdopen(fd, "w", buffering=1, encoding="utf-8", newline="\n")
+        except (ValueError, OverflowError, OSError) as e:
+            raise RushesError("usage", f"--events {spec}: not an open handle ({e})", fix=fix) from None
     if spec.startswith("fd:"):
         try:
             fd = int(spec[3:])
@@ -110,11 +155,11 @@ def open_target(spec: str) -> TextIO:
                 raise ValueError(fd)
             if fd in (1, 2):
                 raise RushesError("usage", f"--events {spec}: stdout and stderr are not event targets", fix=fix)
-            return os.fdopen(fd, "w", buffering=1, encoding="utf-8", closefd=False)
+            return os.fdopen(fd, "w", buffering=1, encoding="utf-8", newline="\n", closefd=False)
         except (ValueError, OSError) as e:
             raise RushesError("usage", f"--events {spec}: not an open file descriptor ({e})", fix=fix) from None
     try:
-        return open(spec, "a", buffering=1, encoding="utf-8")  # noqa: SIM115 (closed by Events.close)
+        return open(spec, "a", buffering=1, encoding="utf-8", newline="\n")  # noqa: SIM115 (closed by Events.close)
     except OSError as e:
         raise RushesError("usage", f"--events {spec}: cannot write ({e.strerror})", fix=fix) from None
 
@@ -199,6 +244,7 @@ class Events:
         self._run: str | None = None
         self._outdir: Path | None = None
         self._stages: list[str] = []
+        self._unneeded: dict[str, str] = {}
         self._seq = 0
         self._t_run = 0.0
         self._open: dict[str, float] = {}  # open stages (start emitted, no terminal yet) -> their start clock
@@ -208,11 +254,18 @@ class Events:
         self._started = 0
         self._last_progress: dict[str, float] = {}
         self._high: dict[str, float] = {}  # per stage, its highest fraction so far: progress never runs backwards
+        self._last_event: dict[str, float] = {}  # per open stage, monotonic time of its last emitted event
+        self._last_fraction: dict[str, float] = {}  # per stage, its last known progress fraction
+        self._last_message: dict[str, str] = {}  # per stage, its last non-empty progress message
         self._last_frame: dict[str, float] = {}
         self._live_busy = False  # a live frame is being read back from a video in the background
         self._live_thread: threading.Thread | None = None
         self._kept: dict[str, int] = {}  # frames kept so far per stage in this run (the frame history)
         self._devices: set[tuple] = set()
+        self._ended: set[str] = set()  # stages whose last message no longer holds (`end_message`)
+        self._errored: list[str] = []  # stages that failed in this run, in order
+        self._made: set[str] = set()  # stages whose result this run made or reused
+        self._held: dict[str, dict] = {}  # stages that wait for a person -> what the ``held`` event said
 
     # ------------------------------------------------------------------------------------------------ transport
 
@@ -274,7 +327,33 @@ class Events:
                 validate(ev)
             self._seq += 1
             self._write(json.dumps(ev, separators=(",", ":"), default=str) + "\n")
+            if stage is not None:
+                self._last_event[stage] = _clock()
+                if type_ == "progress":
+                    if ev.get("fraction") is not None:
+                        self._last_fraction[stage] = float(ev["fraction"])
+                    if ev.get("message"):
+                        self._last_message[stage] = str(ev["message"])
             return ev
+
+    def heartbeat(self, stage: str, interval: float) -> float | None:
+        """Repeat an open stage's last known progress if it has been silent for ``interval`` seconds. Returns the seconds
+        until the next check is due, ``None`` once the stage is closed. The check and the event share one lock hold, so
+        progress reported meanwhile is never followed by a heartbeat that repeats the older state."""
+        with self._lock:
+            if stage not in self._open:
+                return None
+            remaining = interval - (_clock() - self._last_event[stage])
+            if remaining > 0:
+                return remaining
+            self.progress(
+                fraction=self._last_fraction.get(stage),
+                message=self._last_message.get(stage) or "working",
+                force=True,
+                stage=stage,
+                heartbeat=True,
+            )
+            return interval
 
     def close(self) -> None:
         """Close the work file and every sink this emitter opened from a path or fd (never stdout / stderr)."""
@@ -302,6 +381,8 @@ class Events:
         mode: str | None = None,
         deps: dict[str, list[str]] | None = None,
         stage_plan: dict[str, dict] | None = None,
+        unneeded: dict[str, str] | None = None,
+        cut_mode: str | None = None,
     ) -> None:
         with self._lock:
             self._outdir = Path(outdir)
@@ -311,15 +392,19 @@ class Events:
                 try:
                     w = self._outdir / "work"
                     w.mkdir(parents=True, exist_ok=True)
-                    self._work = open(w / WORK_FILE, "w", buffering=1, encoding="utf-8")  # noqa: SIM115
+                    keep_previous(w)
+                    self._work = open(w / WORK_FILE, "w", buffering=1, encoding="utf-8", newline="\n")  # noqa: SIM115
                 except OSError as e:  # the stream is a convenience: never fail the run over it
                     log(f"events: cannot write work/{WORK_FILE} ({e}); continuing without it")
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._started = 0, _clock(), list(stages), 0
             self._open, self._lane, self._last_progress, self._high = {}, {}, {}, {}
-            self._last_frame, self._devices, self._kept = {}, set(), {}
+            self._last_event, self._last_fraction, self._last_message = {}, {}, {}
+            self._last_frame, self._devices, self._kept, self._ended = {}, set(), {}, set()
+            self._errored, self._held, self._made = [], {}, set()
             self._mode = mode
+            self._unneeded = dict(unneeded or {})
             graph = {k: list(v) for k, v in deps.items()} if deps is not None else None
             self.emit(
                 "run_start",
@@ -331,6 +416,8 @@ class Events:
                 mode=mode,
                 deps=graph,
                 stage_plan=stage_plan or {},
+                unneeded=unneeded or {},
+                cut_mode=cut_mode,
             )
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
@@ -380,22 +467,97 @@ class Events:
             self._mine.stage = None
         return self._secs(t0)
 
-    def done(self, cache: str, note: str | None = None, *, stage: str | None = None) -> None:
+    def unneeded(self) -> dict[str, str]:
+        """The same exclusions sent to progress readers, including later discoveries."""
+        with self._lock:
+            return self._unneeded.copy()
+
+    def done(
+        self, cache: str, note: str | None = None, *, nothing_to_do: dict[str, str] | None = None, stage: str | None = None
+    ) -> None:
+        """The stage's terminal ``done``: ``cache`` is ``hit`` (reused), ``miss`` (ran) or ``skip`` (the profile leaves
+        it off: ``stages.skip`` or ``<stage>.enabled = false``, named in ``note``)."""
         with self._lock:
             s = self._current(stage)
             if s is None:
                 return
             lane = self._lane.get(s)
-            self.emit("done", s, secs=self._close(s), cache=cache, note=note, lane=lane)
+            if cache != "skip":
+                self._made.add(s)
+            nothing_to_do = {
+                n: reason for n, reason in (nothing_to_do or {}).items() if n in self._stages and n not in self._unneeded
+            }
+            self._unneeded.update(nothing_to_do)
+            self.emit(
+                "done",
+                s,
+                secs=self._close(s),
+                cache=cache,
+                note=note,
+                lane=lane,
+                **({"nothing_to_do": nothing_to_do} if nothing_to_do else {}),
+            )
 
-    def error(self, kind: str, message: str, fix: str = "", *, stage: str | None = None) -> None:
+    def error(
+        self,
+        kind: str,
+        message: str,
+        fix: str = "",
+        *,
+        stage: str | None = None,
+        title: str = "",
+        detail: str = "",
+        reportable: bool = False,
+        failed_checks: list[dict] | None = None,
+    ) -> None:
         with self._lock:
             s = self._current(stage)
             if s is None:
                 return
             kind = kind if kind in ERROR_KINDS else "internal"
             lane = self._lane.get(s)
-            self.emit("error", s, kind=kind, message=(message or kind)[:2000], fix=fix, secs=self._close(s), lane=lane)
+            self._errored.append(s)
+            self.emit(
+                "error",
+                s,
+                kind=kind,
+                message=message or kind,
+                fix=fix,
+                secs=self._close(s),
+                lane=lane,
+                title=title or None,
+                detail=detail or None,
+                reportable=reportable or None,
+                failed_checks=failed_checks,
+            )
+
+    def held(self, waits_for: str, message: str, fix: str = "", *, group: str | None = None, stage: str | None = None) -> None:
+        """The stage's terminal ``held``: it did not start because a person decides first. ``waits_for`` is ``signoff``
+        (``group``: the sign-off that comes next) or ``storyboard``; nothing failed."""
+        with self._lock:
+            s = self._current(stage)
+            if s is None:
+                return
+            said = {"waits_for": waits_for, "group": group, "message": message, "fix": fix}
+            self._held[s] = said
+            lane = self._lane.get(s)
+            self.emit("held", s, **said, secs=self._close(s), lane=lane)
+
+    def made(self, stage: str) -> bool:
+        """Whether what ``stage`` left is the answer to this run: it ran, or its result was reused."""
+        with self._lock:
+            return stage in self._made
+
+    def really_failed(self, stage: str | None) -> str | None:
+        """``stage`` ended a run early. When it only waits for a person and another stage failed, that other one."""
+        with self._lock:
+            return self._errored[0] if stage in self._held and self._errored else stage
+
+    def waits_for(self, stage: str | None) -> dict | None:
+        """What a person has to do before ``stage`` starts (``waits_for``, and ``group`` for a sign-off), or None."""
+        with self._lock:
+            said = self._held.get(stage or "")
+            return {k: said[k] for k in ("waits_for", "group") if said[k]} if said else None
 
     def abort(self, exc: BaseException) -> None:
         """An exception left the runner while stages were open: give every open stage its ``error`` event."""
@@ -409,13 +571,16 @@ class Events:
             for s in list(self._open):
                 self.error(kind, message, fix, stage=s)
 
-    def end_run(self, ok: bool, failed: str | None) -> None:
+    def end_run(self, ok: bool, failed: str | None, **fields: Any) -> None:
         with self._lock:
             if self._run is None:
                 return
             for s in list(self._open):
                 self.error("internal", f"{s} never finished", stage=s)
-            self.emit("run_end", None, ok=ok, failed=None if ok else failed, secs=self._secs(self._t_run))
+            failed = self.really_failed(failed)
+            if not ok and failed in self._held and not self._errored:  # it waits for a person: nothing failed
+                fields, failed = {**self._held[failed], **fields}, None
+            self.emit("run_end", None, ok=ok, failed=None if ok else failed, secs=self._secs(self._t_run), **fields)
             self._run = None
             if self._work:
                 self._work.close()
@@ -438,6 +603,7 @@ class Events:
         message: str | None = None,
         force: bool = False,
         stage: str | None = None,
+        heartbeat: bool = False,
     ) -> None:
         """Report progress of the running stage. Without ``fraction``, ``piece`` of ``pieces`` (0-based, the piece just
         finished) gives it; without ``fps`` / ``eta_s``, frames and the stage's elapsed time give them. Throttled to
@@ -464,7 +630,28 @@ class Events:
                 eta_s = round(elapsed * (1 - fraction) / fraction, 1)
             fields = {"fraction": None if fraction is None else round(fraction, 4), "piece": piece, "pieces": pieces}
             lane = self._lane.get(stage)
-            self.emit("progress", stage, **fields, frames=frames, fps=fps, eta_s=eta_s, message=message, lane=lane)
+            if stage in self._ended:  # a view keeps the last message it got: an empty one takes it off the screen
+                self._ended.discard(stage)
+                message = message if message is not None else ""
+            self.emit(
+                "progress",
+                stage,
+                **fields,
+                frames=frames,
+                fps=fps,
+                eta_s=eta_s,
+                message=message,
+                lane=lane,
+                heartbeat=heartbeat or None,
+            )
+
+    def end_message(self) -> None:
+        """The running stage's last progress message no longer holds (a wait is over): heartbeats do not repeat it,
+        and its next progress event sends an empty one when it has none of its own."""
+        with self._lock:
+            stage = self._current()
+            if stage is not None and self._last_message.pop(stage, None) is not None:
+                self._ended.add(stage)
 
     def preview(self, path: str | Path, kind: str | None = None, piece: int | None = None) -> None:
         """A file the running stage wrote for people to look at (a still, a contact sheet, a short clip)."""
@@ -487,15 +674,35 @@ class Events:
                 return
             self.emit("gate", stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
 
-    def notice(self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None) -> None:
+    def notice(
+        self,
+        kind: str,
+        message: str,
+        *,
+        fix: str = "",
+        models: list[str] | None = None,
+        stage: str | None = None,
+        video_t: float | None = None,
+    ) -> bool:
         """Something the user should know or fix while the running stage goes on in a degraded way (a missing model):
-        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names."""
+        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names.
+        ``stage`` names the stage when the caller is a thread it started (a remote worker's warning, relayed).
+        A new wording needs its plain sentence for the studio: tests/data/notices.json, ui/src/lib/noticeLines.ts.
+        False when no stage runs, so nobody was told."""
         with self._lock:
-            stage = self._current()
+            stage = self._current(stage)
             if stage is None:
-                return
-            extra = {"models": list(models)} if models else {}
+                return False
+            extra: dict[str, Any] = {"models": list(models)} if models else {}
+            if video_t is not None:
+                extra["video_t"] = video_t
             self.emit("notice", stage, kind=kind, message=message[:2000], fix=fix, **extra)
+            return True
+
+    def model(self, state: str, secs: float) -> None:
+        """The local model the run will ask: ``loading`` (a sleeping server loads it again), then ``ready`` or ``down``;
+        ``secs`` since it was asked. It belongs to the run, not to a stage."""
+        self.emit("model", None, state=state, secs=round(secs, 1))
 
     def device(self, backend: str, engine: str | None = None) -> None:
         """Where the running stage's engine runs (``cpu``, ``gpu:<backend>``, ``remote:<machine>``); once per engine
@@ -507,13 +714,20 @@ class Events:
             self._devices.add((stage, engine, backend))
             self.emit("device", stage, backend=backend, engine=engine)
 
+    def set_lane(self, lane: str) -> None:
+        """Update the running stage's reported lane when it uses a mixed in-stage compute path."""
+        with self._lock:
+            stage = self._current()
+            if stage is not None:
+                self._lane[stage] = lane
+
     @contextlib.contextmanager
     def piece(
         self,
         *,
         piece: int | None,
         pieces: int | None,
-        before: int,
+        before: int | Callable[[], int],
         frames: int,
         total: int,
         span: tuple[float, float] = (0.0, 1.0),
@@ -522,14 +736,18 @@ class Events:
         kind: str = "frame",
         source: Path | None = None,
         src_t0: float = 0.0,
+        check: Callable[[float], None] | None = None,
     ) -> Iterator[None]:
         """Open a piece for `tick`: code inside it (an engine's frame loop, an ffmpeg call of render) reports frames
         done in the piece with ``tick(n, image=...)``, and the stage gets ``progress`` (fraction and frames, no
         ``piece``: that field means a piece just finished) at most every ``PIECE_EVERY_S`` and a live ``frame`` at
-        most every ``FRAME_EVERY_S``. ``before`` frames of ``total`` were done before the piece; the stage's fraction
-        runs over ``span``. Without an image a tick's frame comes from ``source`` at ``src_t0 + n / fps`` (a remote
-        engine's piece), else none. Never changes what the stage computes: reporting only."""
-        tok = _PIECE.set(_Piece(self, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0))
+        most every ``FRAME_EVERY_S``. ``before`` frames of ``total`` were done before the piece (a function: by the pieces
+        beside it, asked at every report); the stage's fraction runs over ``span``. Without an image a tick's frame comes from ``source`` at ``src_t0 + n / fps`` (a remote
+        engine's piece), else none. Never changes what the stage computes: reporting only. ``check(n)`` is called at every
+        tick; what it raises ends the piece (`rushes.engines.frames.Superseded`)."""
+        opened = _Piece(self, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0)
+        opened.check = check
+        tok = _PIECE.set(opened)
         try:
             yield
         finally:
@@ -546,12 +764,14 @@ class Events:
         alpha: Path | None = None,
         alpha_t: float | None = None,
         stage: str | None = None,
+        captioned: bool | None = None,
     ) -> None:
         """A live frame of the running stage: written as work/live/<stage>.jpg (about 480 px wide, atomically) and
         announced with a ``frame`` event. At most one per ``FRAME_EVERY_S`` per stage: when throttled nothing is
         decoded, so stages call it after every piece. ``source`` is a video or image path (read at ``t`` seconds), a
         PIL image or an RGB array; ``alpha`` (a matte video, at ``alpha_t``) is laid over it (kind ``matte``). A
-        frame that cannot be made is logged and skipped: it never fails the run."""
+        frame that cannot be made is logged and skipped: it never fails the run. ``captioned`` says whether the captions are
+        already burned into the picture (the studio then hides its own caption layer); omitted when not known."""
         with self._lock:
             stage, outdir = self._current(stage), self._outdir
             if stage is None or outdir is None:
@@ -563,7 +783,7 @@ class Events:
         dst = outdir / "work" / LIVE_DIR / f"{stage}.jpg"
         if not LIVE_SAFE:
             return
-        args = (source, t, kind, t_out, piece, alpha, alpha_t, stage, outdir, dst)
+        args = (source, t, kind, t_out, piece, alpha, alpha_t, stage, outdir, dst, captioned)
         if isinstance(source, (str, Path)) or isinstance(alpha, (str, Path)):
             # Reading a frame back from a video seeks and decodes it (seconds on a long 4K recording): never in the
             # caller's thread, which is often a stage's data path (a remote worker's stream). One grab at a time;
@@ -603,6 +823,7 @@ class Events:
         stage: str,
         outdir: Path,
         dst: Path,
+        captioned: bool | None = None,
     ) -> None:
         try:
             img = _live_image(source, t, alpha, t if alpha_t is None else alpha_t)
@@ -625,6 +846,8 @@ class Events:
         with self._lock:
             if stage in self._open:
                 extra = {"kept": kept} if kept is not None else {}
+                if captioned is not None:
+                    extra["captioned"] = bool(captioned)
                 self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece, **extra)
 
     def _keep(self, live: int, stage: str, data: bytes) -> int | None:
@@ -681,16 +904,37 @@ class _Piece:
         self.stage = ev.open_stage  # the stage that opened the piece: a tick from its worker threads still counts for it
         self.last = float("-inf")
         self.last_n = 0
+        self.check: Callable[[float], None] | None = None
+        self.ready_at: float | None = None
+        self.ready_n: int | None = None  # frames already done when the rate clock started
+
+    def model_ready(self) -> None:
+        """Start the frame-rate clock after a remote model's one-time startup/load delay."""
+        self.ready_at, self.ready_n = _clock(), None
 
     def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
+        if self.check is not None:
+            self.check(n)
         n = min(int(n), self.frames)
         now = _clock()
         if n < self.last_n or (not force and (n <= self.last_n or now - self.last < PIECE_EVERY_S)):
             return
         self.last, self.last_n = now, n
-        done = self.before + n
+        done = (self.before() if callable(self.before) else self.before) + n
         lo, hi = self.span
-        self.ev.progress(fraction=lo + (hi - lo) * done / max(1, self.total), frames=done, stage=self.stage)
+        rate = None
+        if self.ready_at is not None and self.ready_n is None:  # the first batch lands with the marker: it is the base
+            self.ready_at, self.ready_n = now, n
+        elif self.ready_at is not None and now > self.ready_at:
+            rate = (n - self.ready_n) / (now - self.ready_at)
+        eta = (self.total - done) / rate if rate else None
+        self.ev.progress(
+            fraction=lo + (hi - lo) * done / max(1, self.total),
+            frames=done,
+            fps=rate,
+            eta_s=eta,
+            stage=self.stage,
+        )
         t = (n if at is None else at) / self.fps if self.fps else None
         t_out = None if self.t_out0 is None or t is None else round(self.t_out0 + t, 3)
         if image is not None:
@@ -742,6 +986,13 @@ def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None, 
         p.tick(n, image, alpha, at, force=force)
 
 
+def model_ready() -> None:
+    """A remote model has loaded; exclude the preceding delay from this piece's progress fps and ETA."""
+    p = _PIECE.get()
+    if isinstance(p, _Piece):
+        p.model_ready()
+
+
 @contextlib.contextmanager
 def relay(send: Callable[[dict], None]) -> Iterator[None]:
     """On a remote worker: ticks inside go to ``send`` as ``{"frames": n}`` (the client turns them into progress)."""
@@ -767,8 +1018,10 @@ def piece_scratch() -> Path | None:
 def check_sequence(events: list[dict]) -> list[str]:
     """Problems with one run's events (empty: well formed). Every event validates; ``run_start`` first, ``run_end``
     last, one run id, ``seq`` 0, 1, 2 ...; each stage starts at most once and has exactly one terminal event;
-    ``progress`` / ``preview`` / ``gate`` only inside their open stage, ``waiting`` only before it starts; ``run_end.ok``
-    is false exactly when a stage errored, and then names one that did.
+    ``progress`` / ``preview`` / ``gate`` only inside their open stage, ``waiting`` only before it starts, ``notice`` inside
+    it or before it; ``run_end.ok``
+    is false exactly when a stage errored or was held. It names one that errored in ``failed``, else what the run waits
+    for in ``waits_for``.
 
     Serial runs (``mode`` absent or ``serial``): stages never overlap and start in ``run_start.stages`` order. ``dag``
     runs (ADR 0020): stages may overlap, and a stage starts only after every stage ``run_start.deps`` lists for it has
@@ -795,6 +1048,7 @@ def check_sequence(events: list[dict]) -> list[str]:
     started: list[str] = []
     ended: set[str] = set()
     errored: list[str] = []
+    held: list[str] = []
     for i, e in enumerate(events[1:-1], 1):
         t, s = e.get("type"), e.get("stage")
         if t in ("run_start", "run_end"):
@@ -813,11 +1067,14 @@ def check_sequence(events: list[dict]) -> list[str]:
             if s in started:
                 out.append(f"#{i}: waiting for {s} after it started")
         elif t in IN_STAGE + TERMINAL:
-            if s not in open_:
+            ahead = t == "notice" and s in (events[0].get("stages") or []) and s not in started  # a warning before slow work
+            if s not in open_ and not ahead:
                 out.append(f"#{i}: {t} for {s} outside its stage (open: {open_ or None})")
             if t in TERMINAL and s in open_:
                 if t == "error":
                     errored.append(s)
+                elif t == "held":
+                    held.append(s)
                 open_.remove(s)
                 ended.add(s)
     for s in open_:
@@ -830,10 +1087,14 @@ def check_sequence(events: list[dict]) -> list[str]:
     end = events[-1]
     if end.get("type") == "run_end":
         all_ran = sorted(started) == sorted(planned) if dag else started == planned
-        if end.get("ok") and (errored or not all_ran):
+        if end.get("ok") and (errored or held or not all_ran):
             out.append("run_end ok although a stage errored or did not run")
         if errored and (end.get("ok") or end.get("failed") not in (errored if dag else errored[-1:])):
             out.append(f"run_end does not report the failed stage {errored[-1]}")
+        if held and not errored and (end.get("failed") or not end.get("waits_for")):
+            out.append(f"run_end does not say what {held[-1]} waits for")
+        if end.get("waits_for") and (errored or not held):
+            out.append("run_end waits for a person although no stage was held, or one failed")
     return out
 
 

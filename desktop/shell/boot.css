@@ -1,0 +1,77 @@
+/* The studio's palette, which ui/src/lib/tokens.ts computes (THEMES.dark and THEMES.light).
+   ui/tests/unit/desktop-start-page.test.ts fails when a value here is not the one there, and tests/test_desktop_sync.py
+   when a colour of this page is outside these three blocks. With the studio's theme on System the page follows the
+   system; Dark or Light chosen in the studio is data-theme, which boot.js sets from what the app read (#725). */
+:root {
+  color-scheme: dark;
+  --bg: #0b0c0f;
+  --raised: #18191c;
+  --hover: #202225;
+  --line: #26282b;
+  --lineStrong: #67696c;
+  --text: #ecedef;
+  --muted: #afb1b5;
+  --accent: #ecedef;
+  --accentText: #0b0c0f;
+  --you: #6cc5ff;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    color-scheme: light;
+    --bg: #f9fafb;
+    --raised: #f4f5f7;
+    --hover: #e8e9ee;
+    --line: #dedfe4;
+    --lineStrong: #85868a;
+    --text: #151619;
+    --muted: #515256;
+    --accent: #151619;
+    --accentText: #ffffff;
+    --you: #0066a8;
+  }
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f9fafb;
+  --raised: #f4f5f7;
+  --hover: #e8e9ee;
+  --line: #dedfe4;
+  --lineStrong: #85868a;
+  --text: #151619;
+  --muted: #515256;
+  --accent: #151619;
+  --accentText: #ffffff;
+  --you: #0066a8;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/20px system-ui, -apple-system, 'Segoe UI', sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+main { width: min(520px, 100vw - 48px); padding: 32px 0; display: grid; gap: 16px; justify-items: start; }
+h1 { margin: 8px 0 0; font-size: 24px; line-height: 32px; font-weight: 650; letter-spacing: -0.01em; text-wrap: balance; outline: none; }
+p { margin: 0; color: var(--muted); white-space: pre-line; text-wrap: pretty; -webkit-user-select: text; user-select: text; }
+p:empty, #buttons:empty { display: none; }
+pre { width: 100%; margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); font: 12px/18px ui-monospace, Consolas, monospace; -webkit-user-select: text; user-select: text; }
+pre { min-height: 96px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+label { display: flex; gap: 8px; align-items: start; cursor: pointer; color: var(--muted); }
+input { accent-color: var(--accent); margin: 3px 0 0; }
+#buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+button { min-height: 36px; padding: 0 14px; border: 1px solid var(--lineStrong); border-radius: 10px; background: var(--raised); color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+button:hover { background: var(--hover); }
+button.primary { border-color: transparent; background: var(--accent); color: var(--accentText); font-weight: 600; }
+button:disabled { opacity: 0.45; cursor: default; }
+:focus-visible { outline: 2px solid var(--you); outline-offset: 2px; }
+h1:focus-visible { outline: none; }
+.busy { width: 100%; height: 2px; overflow: hidden; border-radius: 2px; background: var(--line); }
+.busy span { display: block; width: 30%; height: 100%; background: var(--accent); animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(434%); } }
+@media (prefers-reduced-motion: reduce) { .busy span { width: 100%; animation: none; opacity: 0.4; } }

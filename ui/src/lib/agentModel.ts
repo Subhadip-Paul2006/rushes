@@ -1,3 +1,4 @@
+import { plainChoice, plainRejected } from './decisionText';
 // The agent's mind, from structured events only (never logs): what it is doing now, what is next, what it prepares,
 // what it is deciding between, what it decided and why, what it waits on, and what it is unsure about.
 // Event types (planned D1 additions, DESIGN.md "North Star / Agent mind"): now, next, preparing, considering,
@@ -7,6 +8,10 @@ export interface Candidate {
   id: string;
   label: string;
   score?: number;
+  recommended?: boolean;
+  source?: string;
+  start?: number;
+  duration?: number;
   evidence?: string;
   preview?: string; // run-relative image or audio path
 }
@@ -25,9 +30,20 @@ export interface Decided {
   rejected: { label: string; why?: string }[];
   confidence: number | null;
   decision: string | null; // the R2 decision id it wrote, when it maps to one
+  raw?: string; // the recorded choice text before it was put into plain words
   stage: string | null;
   t: number;
+  video_t?: number;
+  takes?: Considering;
 }
+/** A reversible choice with an explanation, as opposed to a record of how the engine ran. */
+export function videoChoice(d: Decided, unneeded?: Record<string, string>): boolean {
+  if (d.stage && unneeded?.[d.stage]) return false;
+  if (/^(chapter titles|topic line):|: (off|none|false)$/i.test(d.choice)) return false;
+  if (!d.choice || !d.why || !(d.decision || d.rejected.length || d.takes)) return false;
+  return !/\btier\b|\w+\.\w+\s*=|\bnone of them\b|\w+_\w+/i.test(d.choice + ' ' + d.why);
+}
+
 export interface Uncertain {
   id: string;
   question: string;
@@ -45,12 +61,13 @@ export interface AgentView {
   decisions: Decided[];
   waiting: { on: string; text: string } | null;
   uncertain: Uncertain[];
+  resolved: { question: string; answer: string; t: number }[];
   seen: boolean; // any agent event at all (else the panel explains it is quiet)
   run: string | null;
 }
 
 export function emptyAgent(): AgentView {
-  return { now: null, next: [], preparing: [], considering: null, decisions: [], waiting: null, uncertain: [], seen: false, run: null };
+  return { now: null, next: [], preparing: [], considering: null, decisions: [], waiting: null, uncertain: [], resolved: [], seen: false, run: null };
 }
 
 type Loose = { type: string; run: string; stage: string | null; t: number; seq: number; [k: string]: unknown };
@@ -64,6 +81,7 @@ const items = (v: unknown): { text: string; reason: string | null }[] =>
 const candidates = (v: unknown): Candidate[] =>
   Array.isArray(v)
     ? v.filter(obj).filter((x) => typeof x.label === 'string').map((x, i) => ({
+        recommended: x.recommended === true, source: str(x.source) || undefined, start: num(x.start), duration: num(x.duration),
         id: str(x.id, `o${i}`), label: x.label as string, score: num(x.score), evidence: str(x.evidence) || undefined, preview: str(x.preview) || undefined,
       }))
     : [];
@@ -128,8 +146,19 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
         choice: str(e.choice) || (e.chosen == null ? (e.type === 'decided' && 'chosen' in e ? 'none of them' : '') : describe(e.chosen)),
         why: str(e.why) || str(e.reason), rejected: rejectedAny(e.rejected),
         confidence: num(e.confidence) ?? null, decision: str(e.decision) || str(e.decision_id) || null, stage: e.stage, t: e.t,
+        ...(num(e.video_t) != null ? { video_t: num(e.video_t) } : {}),
       };
       if (str(e.message) && !str(e.choice)) d.choice = d.choice ? `${str(e.message)}: ${d.choice}` : str(e.message);
+      const plain = plainChoice(str(e.message), e.chosen);
+      if (plain) { d.raw = d.choice; d.choice = plain; }
+      // Stage events usually put the output time in the subject, without a separate video_t.
+      const when = str(e.message).match(/ at (\d+(?:\.\d+)?)\s?s$/);
+      if (d.video_t == null && when) d.video_t = Number(when[1]);
+      d.rejected = d.rejected.map((x) => ({ ...x, label: plainRejected(x.label) }));
+      const line = str(e.message).match(/^take of line (\d+)$/)?.[1];
+      if (line && Array.isArray(e.candidates) && e.candidates.length > 1) {
+        d.takes = { id: str(e.of) || d.id, stage: e.stage, t: e.t, question: `Script line ${line}`, criteria: [], candidates: options(e.candidates, e.scores) };
+      }
       // A decided closes the open considering (the one it names with `of`, when it names one).
       const closes = s.considering && (!str(e.of) || s.considering.id === str(e.of));
       const considering = closes ? null : s.considering;
@@ -150,19 +179,18 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
           ...s.uncertain.filter((u) => u.id !== str(e.id)),
           {
             id: str(e.id, `u${e.seq}`), question: str(e.question ?? e.text), default: str(e.default) || null,
-            options: (e.options as string[]) ?? [], assumption: e.type === 'assumption' || e.assumption === true, stage: e.stage, t: e.t,
+            options: strings(e.options), assumption: e.type === 'assumption' || e.assumption === true, stage: e.stage, t: e.t,
           },
         ],
       };
-    case 'resolved':
-      return { ...s, uncertain: s.uncertain.filter((u) => u.id !== str(e.id)) };
+    case 'resolved': {
+      const item = s.uncertain.find(u => u.id === str(e.id));
+      if (!item) return s;
+      const answer = str(e.answer) || str(e.text) || item.default || 'Decided';
+      return { ...s, uncertain: s.uncertain.filter(u => u !== item), resolved: [...s.resolved, { question: item.question, answer, t: e.t }] };
+    }
     case 'run_end':
-      // The run is over: the agent waits on the user. A `waiting` event after run_end (or one already set by the
-      // agent for the review) wins; this is the fallback when none comes.
-      return {
-        ...s, now: null, next: [], preparing: [], considering: null,
-        waiting: s.waiting && s.waiting.on === 'user' ? s.waiting : { on: 'user', text: e.ok === false ? 'Waiting for you: the run stopped' : 'Waiting for your review' },
-      };
+      return { ...s, now: null, next: [], preparing: [], considering: null, waiting: null };
     default:
       return s;
   }

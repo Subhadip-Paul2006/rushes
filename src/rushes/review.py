@@ -24,7 +24,7 @@ from pathlib import Path
 from .artifacts import read_artifact
 from .contract import RushesError
 from .media import probe
-from .timeline import from_dicts, output_fps
+from .timeline import from_dicts, master_offset_s, output_fps
 from .util import log
 
 WINDOW_S = 1.5  # seconds either side of a cut
@@ -36,6 +36,7 @@ DETAIL_KEYS: dict[str, tuple[str, tuple[str, ...]]] = {
     "av_sync": ("durations", ()),
     "frame_count": ("frame_count", ()),
     "audio_offset": ("audio_offset_ms", ()),
+    "cuts_on_beat": ("cuts_on_beat", ("worst_ms", "share", "limit_ms", "problem")),
     "loudness": ("loudness", ("I", "target")),
     "true_peak": ("loudness", ("TP",)),
     "no_clipping": ("loudness", ("clipped",)),
@@ -45,7 +46,7 @@ DETAIL_KEYS: dict[str, tuple[str, tuple[str, ...]]] = {
     "sound_licence": ("sound_licence", ()),
     "no_black": ("black_runs", ()),
     "no_freeze": ("freeze_starts", ()),
-    "pauses": ("long_pauses", ()),
+    "pauses": ("pauses", ("over",)),
     "scan_clean": ("redactions", ()),
     "captions": ("caption_lint", ()),
     "lint": ("lint_hard", ()),
@@ -77,7 +78,7 @@ def _detail(name: str, info: dict) -> object:
     return {f: v.get(f) for f in fields if f in v} if fields and isinstance(v, dict) else v
 
 
-def gate_table(qa: dict | None, warn_only: set[str]) -> dict:
+def gate_table(qa: dict | None, warn_only: set[str], *, offset: float = 0) -> dict:
     """``{"pass", "failed", "warned", "gates": [{name, pass, warn_only, status, detail}], "notes"}`` from qa.json."""
     if not qa:
         return {"pass": None, "failed": [], "warned": [], "gates": [], "notes": ["qa has not run on this master"]}
@@ -85,9 +86,13 @@ def gate_table(qa: dict | None, warn_only: set[str]) -> dict:
     rows = []
     for name, ok in (qa.get("gates") or {}).items():
         wo = name in warn_only or name in (qa.get("warned") or [])
+        detail = _detail(name, info)
+        if name == "static_stretch" and detail:
+            spans = [{**s, "t0": round(s["t0"] + offset, 3), "t1": round(s["t1"] + offset, 3)} for s in detail["stretches"]]
+            detail = {**detail, "timebase": "master", "stretches": spans}
         rows.append(
             {"name": name, "pass": bool(ok), "warn_only": wo, "status": "pass" if ok else ("warn" if wo else "fail"),
-             "detail": _detail(name, info)}
+             "detail": detail}
         )  # fmt: skip
     notes = [f"{k}: {v}" for k, v in info.items() if isinstance(v, str) and ("not " in v or "unavailable" in v)]
     return {"pass": qa.get("pass"), "failed": qa.get("failed", []), "warned": qa.get("warned", []), "gates": rows, "notes": notes}
@@ -105,6 +110,19 @@ def gates_markdown(t: dict) -> str:
     head = {True: "PASS", False: "FAIL", None: "NOT RUN"}[t["pass"]]
     lines = [f"# QA gates: {head}", "", "| gate | status | warn only | detail |", "|---|---|---|---|"]
     lines += [f"| {r['name']} | {r['status']} | {'yes' if r['warn_only'] else ''} | {_short(r['detail'])} |" for r in t["gates"]]
+    for row in t["gates"]:
+        detail = row["detail"] or {}
+        if row["name"] == "static_stretch" and detail.get("stretches"):
+            lines += ["", "### No picture change (master time)", ""]
+            lines += [f"- {s['t0']:.3f}–{s['t1']:.3f} s ({s['s']:g} s)" for s in detail["stretches"]]
+        if row["name"] == "shot_rhythm" and detail.get("warnings"):
+            lines += ["", "### Shot rhythm", ""]
+            if "low_spread" in detail["warnings"]:
+                lines.append(f"- Shot lengths vary little (p90/p10 = {detail['p90_p10']:g}).")
+            if start := detail.get("run_start_piece"):
+                lines.append(f"- Visible pieces {start}–{start + 3} have nearly equal lengths.")
+            if "short_final" in detail["warnings"]:
+                lines.append(f"- The final shot lasts {detail['final_s']:g} s. An end card needs {detail['end_card_min_s']:g} s.")
     lines += ["", *(f"- {n}" for n in t["notes"])]
     return "\n".join(lines).rstrip() + "\n"
 
@@ -127,7 +145,7 @@ def _transcript_md(outdir: Path, edl: dict) -> str:
 def _words_file(words_out: list, intro_s: float, dst: Path) -> Path:
     """The output-time words in the transcript shape timeline_view reads."""
     words = [{"type": "word", "start": w[0] + intro_s, "end": w[1] + intro_s, "text": w[2]} for w in words_out]
-    dst.write_text(json.dumps({"words": words}))
+    dst.write_text(json.dumps({"words": words}), encoding="utf-8")
     return dst
 
 
@@ -190,6 +208,8 @@ def build(outdir: Path, warn_only: set[str] | None = None, n_frames: int = STRIP
     intro_frames = int(mj.get("intro_frames") or 0)
     dur = float(probe(master)["format"]["duration"])
     dest = outdir / "out" / "review"
+    if dest.is_symlink():
+        raise RushesError("usage", f"{dest} is a link to another folder", fix=f"remove the link {dest} and run this again")
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -211,10 +231,10 @@ def build(outdir: Path, warn_only: set[str] | None = None, n_frames: int = STRIP
         from .stages.qa import contact_sheet  # noqa: PLC0415
 
         contact_sheet(str(master), str(dest / "contact.jpg"), dur)
-    table = gate_table(qa, set(warn_only or ()))
-    (dest / "gates.json").write_text(json.dumps(table, indent=1, default=str) + "\n")
-    (dest / "gates.md").write_text(gates_markdown(table))
-    (dest / "transcript.md").write_text(_transcript_md(outdir, edl))
+    table = gate_table(qa, set(warn_only or ()), offset=master_offset_s(edl, mj))
+    (dest / "gates.json").write_text(json.dumps(table, indent=1, default=str) + "\n", encoding="utf-8")
+    (dest / "gates.md").write_text(gates_markdown(table), encoding="utf-8")
+    (dest / "transcript.md").write_text(_transcript_md(outdir, edl), encoding="utf-8")
     summary = {
         "pieces": sum(1 for p in from_dicts(edl["pieces"], fps) if p.frames > 0),
         "runtime": edl.get("runtime"),
@@ -237,8 +257,8 @@ def build(outdir: Path, warn_only: set[str] | None = None, n_frames: int = STRIP
         "engines": (qa or {}).get("engines", []),
         "plugins": (qa or {}).get("plugins", []),
     }
-    (dest / "review.json").write_text(json.dumps(index, indent=1, default=str) + "\n")
-    (dest / "review.md").write_text(_review_md(index, table))
+    (dest / "review.json").write_text(json.dumps(index, indent=1, default=str) + "\n", encoding="utf-8")
+    (dest / "review.md").write_text(_review_md(index, table), encoding="utf-8")
     log(f"review: {len(cuts)} cut strips, {len(table['gates'])} gates -> {dest}")
     return index
 

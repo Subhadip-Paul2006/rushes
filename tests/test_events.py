@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from rushes import events as events_mod
 from rushes.contract import ERROR_KINDS, RushesError
 from rushes.events import SCHEMA_ID, Events, check_sequence, load_schema, open_target, validate
 
@@ -141,6 +142,41 @@ def test_work_file_written_and_truncated_per_run(tmp_path):
     assert [e["type"] for e in got] == ["run_start", "start", "done", "run_end"]  # only the latest run
 
 
+def test_every_earlier_run_is_kept_beside_the_current_one(tmp_path):
+    """A second pass in the same folder (qa's auto-fix re-run) never loses the first pass's events: the previous
+    stream moves to work/events/<its run id>.ndjson; work/events.ndjson is the current run's only."""
+    runs = []
+    for _ in range(3):
+        ev = Events()
+        ev.start_run(tmp_path, ["ingest"], take="t", profile="t")
+        ev.stage_start("ingest", "source")
+        ev.done("miss")
+        ev.end_run(True, None)
+        ev.close()
+        runs.append(json.loads((tmp_path / "work" / "events.ndjson").read_text().splitlines()[0])["run"])
+    hist = tmp_path / "work" / "events"
+    assert sorted(p.name for p in hist.glob("*.ndjson")) == sorted(f"{r}.ndjson" for r in runs[:2])
+    for r in runs[:2]:
+        kept = [json.loads(x) for x in (hist / f"{r}.ndjson").read_text().splitlines()]
+        assert [e["type"] for e in kept] == ["run_start", "start", "done", "run_end"] and kept[0]["run"] == r
+
+
+def test_history_keeps_only_the_newest_runs(tmp_path, monkeypatch):
+    from rushes import events as E
+
+    monkeypatch.setattr(E, "HISTORY_KEEP", 2)
+    work = tmp_path / "work"
+    work.mkdir()
+    for k in range(4):
+        (work / "events.ndjson").write_text(json.dumps({"type": "run_start", "run": f"r{k}"}) + "\n")
+        os.utime(work / "events.ndjson", (1000 + k, 1000 + k))
+        E.keep_previous(work)
+    assert sorted(p.name for p in (work / "events").glob("*.ndjson")) == ["r2.ndjson", "r3.ndjson"]
+    (work / "events.ndjson").write_text("not json\n")
+    assert E.keep_previous(work).name.endswith("-unknown.ndjson")
+    assert E.keep_previous(work) is None  # nothing left to keep
+
+
 def test_events_without_a_run_are_dropped(tmp_path):
     ev = Events()  # a Ctx outside `run` (tests, review): stage calls must be harmless no-ops
     ev.progress(piece=0, pieces=2)
@@ -193,6 +229,15 @@ def test_check_sequence_rejects_bad():
     assert check_sequence([rs, _start(1, "a"), {**re_, "seq": 2}])  # start without a terminal event
     assert check_sequence([rs, _start(1, "a"), _done(2, "a"), _done(3, "a"), {**re_, "seq": 4}])  # two terminals
     assert check_sequence([rs, _ev(1, "progress", "a"), {**re_, "seq": 2}])  # progress outside a stage
+    early = _ev(1, "notice", "a", kind="warning", message="slow here", fix="")
+    assert check_sequence([rs, early, _start(2, "a"), _done(3, "a"), {**re_, "seq": 4}]) == []  # a warning ahead of the work
+    late = _ev(3, "notice", "a", kind="warning", message="slow here", fix="")
+    assert (
+        "outside its stage" in check_sequence([rs, _start(1, "a"), _done(2, "a"), late, {**re_, "seq": 4}])[0]
+    )  # a notice after the stage ended
+    assert (
+        "outside its stage" in check_sequence([rs, {**early, "stage": "b"}, _start(2, "a"), _done(3, "a"), {**re_, "seq": 4}])[0]
+    )  # not in this run
     assert check_sequence([rs, _start(1, "a"), _start(2, "b"), _done(3, "b"), {**re_, "seq": 4}])  # overlap
     assert check_sequence([rs, _start(1, "a"), _done(1, "a"), {**re_, "seq": 3}])  # seq not increasing
     assert check_sequence([_start(0, "a"), _done(1, "a")])  # no run_start / run_end
@@ -315,6 +360,33 @@ def test_property_dag_runner_sequences_well_formed(plan, monkeypatch):
             assert started == set(names)  # no dependencies: a failure cancels nothing else
 
 
+def test_a_stage_the_profile_switches_off_reports_skip_with_the_profile_key(tmp_path, monkeypatch):
+    """``<stage>.enabled = false``: the stage still runs as before (it writes its empty record), but its ``done`` says
+    ``cache: skip`` with the profile key as the note, on the first run and on the cached re-run (#77); a stage without
+    the key, or with it on, still reports miss, then hit."""
+    from rushes import pipeline
+    from rushes.pipeline import Stage
+    from rushes.profiles import Profile
+
+    calls: list[str] = []
+    stages = {n: Stage(n, lambda ctx, n=n: calls.append(n), [], [], [], f"fake {n}") for n in ("matte", "bokeh", "cut")}
+    monkeypatch.setattr(pipeline, "load_stages", lambda: stages)
+    take = tmp_path / "take"
+    take.mkdir()
+    values = {"matte.enabled": False, "bokeh.enabled": True, "hardware.accel": "cpu", "hardware.schedule": "serial"}
+    prof = Profile(name="t", path=tmp_path / "t.toml", values=values)
+    for want in ("miss", "hit"):
+        ctx = pipeline.Ctx(take=take, outdir=tmp_path / "out", profile=prof)
+        assert pipeline.run(ctx, only=list(stages)) is True
+        evs = _read_events(ctx.outdir)
+        assert check_sequence(evs) == []
+        for e in evs:
+            validate(e)
+        done = {e["stage"]: (e["cache"], e.get("note")) for e in evs if e["type"] == "done"}
+        assert done == {"matte": ("skip", "profile: matte.enabled = false"), "bokeh": (want, None), "cut": (want, None)}
+    assert calls == ["matte", "bokeh", "cut"]  # the off stage ran once, like the others: only its event changed
+
+
 # ------------------------------------------------------------------------------------------------ contract and CLI
 
 from rushes.cli import main  # noqa: E402
@@ -362,6 +434,13 @@ def test_sample_run_events_every_stage_in_order(sample_run):
     assert sorted(e["stage"] for e in evs if e["type"] == "done") == sorted(STAGE_NAMES)
     assert all(e.get("lane") for e in evs if e["type"] in ("start", "done"))
     assert all(e["cache"] in ("miss", "skip") for e in evs if e["type"] == "done")  # a fresh run folder
+    for e in evs:
+        validate(e)
+    # the stages talking-head leaves off report skip with their profile key (#77); every other stage ran (broll too: it
+    # is on in base and places nothing without inserts)
+    off = {e["stage"]: e["note"] for e in evs if e["type"] == "done" and e["cache"] == "skip"}
+    stages_off = ("matte", "skin", "bokeh", "layout", "graphics", "cards", "scenes", "camoverlay")
+    assert off == {s: f"profile: {s}.enabled = false" for s in stages_off}
     assert any(e["type"] == "gate" and e["stage"] == "qa" for e in evs)
     prog = [e for e in evs if e["type"] == "progress" and e["stage"] == "render"]
     assert prog and prog[-1]["fraction"] == 1.0
@@ -454,6 +533,9 @@ def _assert_in_piece(evs: list[dict], *, live: bool = True) -> None:
     assert all(0 < e["frames"] for e in inner)
     if live:
         frames = [e for e in evs if e["type"] == "frame"]
+        if not events_mod.LIVE_SAFE:  # Windows: no live frames, since a link could send them outside the run
+            assert frames == []
+            return
         assert len(frames) > 2 and all(f.get("t_out") is not None for f in frames)
 
 
@@ -640,7 +722,7 @@ def test_matte_reports_progress_inside_a_piece(ctx_factory, tmp_path, fake_matte
     ctx, _ = test_matte._ctx(ctx_factory, main, 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
     evs = _stage_events(ctx, "matte")
     _assert_in_piece(evs)
-    assert any(f["kind"] == "matte" for f in evs if f["type"] == "frame")
+    assert any(f["kind"] == "matte" for f in evs if f["type"] == "frame") or not events_mod.LIVE_SAFE  # Windows: no live frames
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -655,3 +737,107 @@ def test_bokeh_reports_progress_inside_a_piece(ctx_factory, tmp_path, every_tick
     main = test_bokeh._clip(tmp_path / "take.mkv", 30)
     ctx, _ = test_bokeh._ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)], face=lambda t: t < 0.55)
     _assert_in_piece(_stage_events(ctx, "bokeh"))
+
+
+def test_internal_error_keeps_the_innermost_traceback_frames(tmp_path, monkeypatch):
+    """A crash deep inside an engine or library records where it was raised, not only how the pipeline got there."""
+    from rushes import pipeline
+    from rushes.pipeline import Stage
+    from rushes.profiles import Profile
+
+    def deep(n):
+        if n == 0:
+            raise IndexError("raised_in_the_innermost_frame")
+        return deep(n - 1)
+
+    def fn(ctx):
+        deep(10)
+
+    monkeypatch.setattr(pipeline, "load_stages", lambda: {"s0": Stage("s0", fn, [], [], [], "fake s0")})
+    take = tmp_path / "take"
+    take.mkdir()
+    prof = Profile(name="t", path=tmp_path / "t.toml", values={"hardware.accel": "cpu", "hardware.schedule": "serial"})
+    ctx = pipeline.Ctx(take=take, outdir=tmp_path / "out", profile=prof)
+    assert pipeline.run(ctx, only=["s0"]) is False
+    (err,) = [e for e in _read_events(ctx.outdir) if e["type"] == "error"]
+    assert err["kind"] == "internal"
+    tb = err["message"]
+    assert "Traceback" in tb and "line" in tb and "in deep" in tb
+    assert tb.index("raise IndexError") > tb.index("in deep")  # the raising line is there, after its frames
+
+
+# ------------------------------------------------------------------------------------------------ waiting for a person
+def test_a_real_failure_beside_a_held_stage_is_the_failure(tmp_path):
+    """The render waits for a sign-off while a stage beside it fails: the run failed, and it says at which one."""
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("ingest")
+    ev.held("signoff", "cut (not signed)", "rushes signoff cut", group="cut")
+    ev.stage_start("render")
+    ev.error("stage_failed", "no space left", stage="render")
+    assert ev.really_failed("ingest") == "render" and ev.waits_for("ingest") == {"waits_for": "signoff", "group": "cut"}
+    ev.end_run(False, "render")
+    got = _lines(buf)
+    assert got[-1]["failed"] == "render" and "waits_for" not in got[-1]
+    assert check_sequence(got) == []
+
+
+def test_check_sequence_knows_a_held_run(tmp_path):
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("ingest")
+    ev.held("storyboard", "The storyboard is waiting for your approval.", "rushes storyboard approve")
+    ev.end_run(False, "ingest")
+    got = _lines(buf)
+    assert check_sequence(got) == [] and got[-1]["waits_for"] == "storyboard" and "group" not in got[-1]
+    silent = [*got[:-1], {k: v for k, v in got[-1].items() if k != "waits_for"}]
+    assert any("does not say what ingest waits for" in p for p in check_sequence(silent))
+    assert any("ok although" in p for p in check_sequence([*got[:-1], {**got[-1], "ok": True}]))
+    with pytest.raises(RushesError):
+        validate({k: v for k, v in got[-2].items() if k != "waits_for"})
+    with pytest.raises(RushesError):  # a sign-off names its group
+        validate({**got[-2], "waits_for": "signoff"})
+
+
+@pytest.mark.parametrize("how", ["ctrl-c", "in the step"])
+def test_an_interrupt_beside_a_held_render_names_the_interrupted_step(tmp_path, monkeypatch, how):
+    """Ctrl-C while the Shorts are made and the render waits for a sign-off: the run ends at the Shorts, not at the render
+    that only waits."""
+    import _thread
+    import time
+
+    from rushes import pipeline
+    from rushes.profiles import Profile
+
+    def shorts(ctx):
+        end = time.monotonic() + 20
+        while "render" not in ctx.events._held:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        if how == "in the step":
+            raise KeyboardInterrupt
+        _thread.interrupt_main()
+        while not pipeline.cancelled(ctx) and time.monotonic() < end:
+            time.sleep(0.01)
+
+    stages = {n: pipeline.Stage(n, fn, [], [], [], n) for n, fn in (("render", lambda ctx: None), ("shorts", shorts))}
+    monkeypatch.setattr(pipeline, "load_stages", lambda: stages)
+    (tmp_path / "take").mkdir()
+    values = {"review.signoff": True, "hardware.accel": "cpu", "hardware.parallel": 2}
+    prof = Profile(name="t", path=tmp_path / "t.toml", values=values)
+    ctx = pipeline.Ctx(take=tmp_path / "take", outdir=tmp_path / "out", profile=prof)
+    monkeypatch.setattr("rushes.signoff.asks_for_the_cut", lambda ctx: False)  # the cut is signed: only the render waits
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.run(ctx, only=list(stages))
+    evs = _read_events(ctx.outdir)
+    assert check_sequence(evs) == []
+    assert (evs[-1]["failed"], evs[-1].get("waits_for"), ctx.failed) == ("shorts", None, "shorts")
+    assert [e["type"] for e in evs if e["stage"] == "render"][-1] == "held"
+
+
+def test_a_step_that_never_finished_is_the_failure_not_the_one_that_waits(tmp_path):
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("ingest")
+    ev.held("signoff", "cut (not signed)", "rushes signoff cut", group="cut")
+    ev.stage_start("render")
+    ev.end_run(False, "ingest")
+    got = _lines(buf)
+    assert got[-1]["failed"] == "render" and "waits_for" not in got[-1] and check_sequence(got) == []

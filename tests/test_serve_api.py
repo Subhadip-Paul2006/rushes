@@ -19,6 +19,7 @@ from rushes.serve.app import Config, build_app  # noqa: E402
 from rushes.serve.guard import allowed_hosts  # noqa: E402
 
 from .conftest import has_ffmpeg  # noqa: E402
+from .programs import set_home
 
 PORT = 8765
 TOKEN = "test-token-0123456789"
@@ -181,9 +182,9 @@ def test_post_needs_json_content_type(root):
 
 
 def test_lan_bind_hosts(root):
-    c = make_client(root, host="192.168.1.20", client=("192.168.1.30", 5000))
+    c = make_client(root, host="169.254.1.20", client=("169.254.1.30", 5000))
     assert c.get("/api/takes", headers=AUTH).status_code == 200
-    assert c.get("/api/takes", headers={**AUTH, "Origin": f"http://192.168.1.20:{PORT}"}).status_code == 200
+    assert c.get("/api/takes", headers={**AUTH, "Origin": f"http://169.254.1.20:{PORT}"}).status_code == 200
     assert c.get("/api/takes", headers={**AUTH, "Host": f"127.0.0.1:{PORT}"}).status_code == 421
     assert c.get("/api/takes", headers={**AUTH, "Origin": f"http://127.0.0.1:{PORT}"}).status_code == 403
 
@@ -199,8 +200,29 @@ def test_static_ui_needs_token(tmp_path, root):
     assert c.get("/assets/app.js").status_code == 200  # cookie
 
 
+def test_studio_files_keep_their_types_when_the_system_has_wrong_ones(tmp_path, root, monkeypatch):
+    """On Windows Python reads file types from the registry. A script sent as text/plain left the window black."""
+    import mimetypes
+
+    mimetypes.init()
+    monkeypatch.setattr(mimetypes, "_db", mimetypes.MimeTypes())
+    monkeypatch.setattr(mimetypes, "types_map", dict(mimetypes.types_map))
+    for ext in (".js", ".css", ".svg"):
+        mimetypes.add_type("text/plain", ext)
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    (ui / "index.html").write_text("<html>ui</html>")
+    for name in ("app.js", "app.css", "icon.svg"):
+        (ui / name).write_text("1")
+    c = make_client(root, ui_dir=ui)
+    c.get(f"/?t={TOKEN}")
+    sent = {n: c.get(f"/{n}").headers["content-type"].split(";")[0] for n in ("app.js", "app.css", "icon.svg")}
+    assert sent == {"app.js": "text/javascript", "app.css": "text/css", "icon.svg": "image/svg+xml"}
+
+
 def test_profile_builder_endpoints_preview_save_and_confine(tmp_path, root, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    set_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # the home folder on Windows
 
     async def scenario():
         cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
@@ -234,7 +256,7 @@ def test_profile_builder_endpoints_preview_save_and_confine(tmp_path, root, monk
             assert saved.status_code == 200
             path = Path(saved.json()["data"]["path"])
             assert path == tmp_path / "home" / ".config" / "rushes" / "profiles" / "my-channel.toml"
-            assert path.stat().st_mode & 0o777 == 0o644
+            assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o644  # no file modes on Windows
             again = await c.post("/api/profile/save", json={"answers": answers}, headers=AUTH)
             assert again.status_code == 409 and again.json()["error"]["kind"] == "locked"
             overwritten = await c.post("/api/profile/save", json={"answers": answers, "overwrite": True}, headers=AUTH)
@@ -243,6 +265,56 @@ def test_profile_builder_endpoints_preview_save_and_confine(tmp_path, root, monk
             escaped = await c.post("/api/profile/save", json={"answers": answers | {"name": "../outside"}}, headers=AUTH)
             assert escaped.status_code == 400
             assert not (tmp_path / "home" / ".config" / "rushes" / "outside.toml").exists()
+
+    asyncio.run(scenario())
+
+
+def test_profile_draft_and_save_take_reviewed_keys(tmp_path, root, monkeypatch):
+    """capabilities.profile_keys (#723): the studio's profile editor sends "set", reviewed keys written after the answers."""
+    import tomllib  # noqa: PLC0415
+
+    from rushes import profiles  # noqa: PLC0415
+    from rushes.profile_builder import defaults  # noqa: PLC0415
+
+    set_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # the home folder on Windows
+    answers = defaults() | {"name": "Graded", "base_profile": "talking-head"}
+    base = profiles.load(str(profiles.BUILTIN / "talking-head.toml"), extra=[str(profiles.BUILTIN)]).values
+    look = {"skin.enabled": True, "skin.strength": 0.3, "bokeh.enabled": True, "moves.style": "off", "cut.max_pause": 0.5}
+
+    async def scenario():
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+        transport = httpx.ASGITransport(app=build_app(cfg), client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+            caps = (await c.get("/api/contract", headers=AUTH)).json()["data"]["serve"]["capabilities"]
+            assert caps["profile_keys"] is True
+
+            draft = (await c.post("/api/profile/draft", json={"answers": answers, "set": look}, headers=AUTH)).json()
+            assert draft["data"]["errors"] == []
+            written = base | profiles.flatten(tomllib.loads(draft["data"]["toml"]))  # the layer keeps what differs
+            assert {k: written[k] for k in look} == look  # a set key wins over the answers' own (pacing: cut.max_pause)
+            assert any(base.get(k) != v for k, v in look.items())
+
+            for bad, why in (
+                ({"brand_values.font_dir": "/elsewhere"}, "not a key the studio may set"),
+                ({"skin.strength": "lots"}, "skin.strength"),
+                ({"skin.enabled": [True]}, "skin.enabled"),
+                (["skin.enabled=true"], "object"),
+            ):
+                r = await c.post("/api/profile/draft", json={"answers": answers, "set": bad}, headers=AUTH)
+                assert r.status_code == 200 and r.json()["data"]["toml"] is None, bad
+                assert why in r.json()["data"]["errors"][0], (bad, r.json()["data"]["errors"])
+
+            saved = await c.post("/api/profile/save", json={"answers": answers, "set": look}, headers=AUTH)
+            assert saved.status_code == 200, saved.text
+            on_disk = base | profiles.flatten(tomllib.loads(Path(saved.json()["data"]["path"]).read_text(encoding="utf-8")))
+            assert {k: on_disk[k] for k in look} == look
+            refused = await c.post(
+                "/api/profile/save",
+                json={"answers": answers, "overwrite": True, "set": {"brand_values.font_dir": "/x"}},
+                headers=AUTH,
+            )
+            assert refused.status_code == 400 and "not a key the studio may set" in refused.json()["error"]["message"]
 
     asyncio.run(scenario())
 
@@ -430,7 +502,7 @@ def test_contract_serve_section(root, capsys):
     assert caps["feedback"] is True and caps["outputs"] is True and caps["frame_history"] is True and "draft" in caps
     paths = {(e["method"], e["path"]) for e in sv["endpoints"]}
     assert ("GET", "/api/takes/{take}/status") in paths and ("WS", "/api/events/{take}") in paths
-    c = make_client(root, client=("192.168.1.30", 5000), host="192.168.1.20")
+    c = make_client(root, client=("169.254.1.30", 5000), host="169.254.1.20")
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is False
     c = make_client(root)
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is True
@@ -444,6 +516,7 @@ def test_openapi_lists_every_route(root):
 
     spec = yaml.safe_load((Path(__file__).resolve().parents[1] / "docs" / "reference" / "serve-api.yaml").read_text())
     assert spec["openapi"].startswith("3.1")
+    assert {"checking", "waiting"} <= set(spec["components"]["schemas"]["Run"]["properties"]["state"]["enum"])
     app = make_client(root).app
     routes = {r.path for r in app.routes if hasattr(r, "path") and r.path not in ("/", "")}
     spec_paths = set(spec["paths"])
@@ -537,7 +610,7 @@ def test_open_folder(root, monkeypatch):
     assert r.status_code == 200 and opened[-1] == (root / "take1").resolve()
     assert c.post("/api/takes/take1/open", json={"what": "/etc"}, headers=AUTH).status_code == 400
     assert c.post("/api/takes/..%2F..%2Fetc/open", json={"what": "take"}, headers=AUTH).status_code == 404
-    lan = make_client(root, host="192.168.1.20", client=("192.168.1.30", 5000))
+    lan = make_client(root, host="169.254.1.20", client=("169.254.1.30", 5000))
     r = lan.post("/api/takes/take1/open", json={"what": "out"}, headers=AUTH)
     assert r.status_code == 403 and str(run) not in r.text and r.json()["error"]["file"] is None  # nothing disclosed
     r = lan.post("/api/takes/no-such-take/open", json={"what": "out"}, headers=AUTH)
@@ -678,3 +751,59 @@ def test_status_serves_lane_and_waits_on_per_stage(served):
     for s in STAGE_NAMES:
         row = data["stages"][s]
         assert row["lane"] == "cpu" and row["waits_on"] == [] and row["schedule"] == "done", (s, row)
+
+
+def test_studio_choices_across_ports(root, tmp_path, monkeypatch):
+    monkeypatch.setenv("RUSHES_SETTINGS", str(tmp_path / "settings.toml"))
+    url = "/api/studio/choices"
+    first = make_client(root)
+    assert first.post(url, json={}).status_code == 401
+    for store, values in [
+        ("devices", {"take1": {"render": "gpu"}}),
+        ("profiles", {"wide": {"answers": {"name": "wide"}, "set": {}}}),
+    ]:
+        body = {"store": store, "values": values}
+        assert first.post(url, headers=AUTH, json=body).status_code == 200
+        port = PORT + 1
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", port), port=port)
+        second = TestClient(build_app(cfg), base_url=f"http://127.0.0.1:{port}")
+        assert second.post(url, headers=AUTH, json={"store": store}).json()["data"] == values
+    stale = {"store": "devices", "values": {"take1": {"render": "cpu"}, "other": {}}, "migrate": True}
+    assert second.post(url, headers=AUTH, json=stale).json()["data"] == {"take1": {"render": "gpu"}, "other": {}}
+    assert second.post(url, headers=AUTH, json={"store": "devices", "values": {"take1": {}}}).json()["data"]["take1"] == {}
+    assert first.post(url, headers=AUTH, json={"store": "devices", "values": {"take1": {"render": "bad"}}}).status_code == 400
+    assert not (tmp_path / "settings.toml").exists()
+
+
+def test_devices_follow_the_root_but_saved_profiles_follow_the_user(root, tmp_path, monkeypatch):
+    monkeypatch.setenv("RUSHES_SETTINGS", str(tmp_path / "settings.toml"))
+    other = tmp_path / "other"
+    other.mkdir()
+    first, second = make_client(root), make_client(other)
+    url = "/api/studio/choices"
+    for store, values in [("devices", {"take1": {"skin": "cpu"}}), ("profiles", {"wide": {"answers": {}, "set": {}}})]:
+        assert first.post(url, headers=AUTH, json={"store": store, "values": values}).status_code == 200
+        assert second.post(url, headers=AUTH, json={"store": store}).json()["data"] == (values if store == "profiles" else {})
+
+
+def test_desktop_replaces_install_commands_in_diagnostics_only(monkeypatch):
+    from rushes.serve.app import _ok
+
+    command = "pip install 'rushes[cut]'"
+    data = {"message": command, "fix": command, "warnings": [command], "title": command}
+    assert json.loads(_ok("test", data).body)["data"] == data
+    monkeypatch.setenv("RUSHES_DESKTOP", "external")
+    shown = json.loads(_ok("test", data).body)["data"]
+    assert shown.pop("title") == command
+    assert "pip install" not in str(shown)
+
+
+def test_the_studio_says_that_it_drew(root):
+    """The desktop app must not take a loaded but empty page for an open studio (desktop/core/src/drawn.rs)."""
+    client, url = make_client(root), "/api/studio/shown"
+    assert client.get(url).status_code == client.post(url, json={}).status_code == 401
+    assert client.get("/", headers=AUTH).status_code == 200  # the page alone says nothing
+    assert client.get(url, headers=AUTH).json()["data"] == {"shown": False}
+    assert client.post(url, headers=AUTH, json={"shown": False}).status_code == 400
+    assert client.post(url, headers=AUTH, json={}).json()["data"] == {"shown": True}
+    assert client.get(url, headers=AUTH).json()["data"] == {"shown": True}

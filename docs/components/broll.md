@@ -2,6 +2,18 @@
 
 Generated from `components/registry.yaml`. Licence tiers: **core** (may be a hard dependency or a called program), **plugin** (opt-in, user-installed, out of process), **reference** (ideas only), **exclude** (not used).
 
+## WanGP (user-run generation server for B-roll, stills, music and voice)
+
+- **Tier:** plugin (flags: source-available, weights-separate)
+- **Licence:** WanGP Community License 2.0 (free use incl. companies; no embedding in a paid product, no paid hosted access); each model has its own licence
+- **Pinned:** `MCP API 2.1 (server 1.30.0, 2026-12)`  **Update source:** `github-commits:deepbeepmeep/WanGP`
+- **Repo:** https://github.com/deepbeepmeep/WanGP  **Home:** https://github.com/deepbeepmeep/WanGP
+- **Install:** `optional, user-installed and user-run; Rushes talks to its MCP server over HTTP (generate provider local:wangp)`
+- **Used by:** broll, audio, thumbnails  **Formats:** all  **Hardware:** cuda, rocm
+- **Fallback:** inserts without a clip are left out; no generated bed; next image provider
+
+Never bundled or redistributed (its licence forbids embedding in paid products). docs/how-to/wangp.md. Issue 259.
+
 ## PySceneDetect
 
 - **Tier:** core
@@ -20,9 +32,9 @@ Mature (since 2014). `scenedetect -i in.mp4 detect-adaptive list-scenes`.
 - **Licence:** MIT (open_clip); SigLIP 2 weights Apache-2.0
 - **Pinned:** `open_clip_torch 4.2.2; transformers 5.27.0`  **Update source:** `pypi:open_clip_torch`
 - **Repo:** https://github.com/mlfoundations/open_clip  **Home:** https://huggingface.co/google/siglip2-base-patch16-224
-- **Install:** `pip install open_clip_torch sqlite-vec`
-- **Used by:** broll  **Formats:** vlog, explainer, product-demo  **Hardware:** cpu, cuda, rocm, apple
+- **Install:** `pip install rushes[generate-local]`
+- **Used by:** broll, log  **Formats:** vlog, explainer, product-demo  **Hardware:** cpu, cuda, rocm, apple
 - **Fallback:** transcript keyword match against filenames/tags
 
-Embed sampled frames of the user's own library, match transcript phrases. Stock APIs (Pexels 200/h, Pixabay 100/min) allow per-project lookup only; never ship a pre-indexed stock library.
+rushes log --shot scores frames with local SigLIP 2 through Transformers. Embed sampled frames of the user's own library, match transcript phrases. Stock APIs (Pexels 200/h, Pixabay 100/min) allow per-project lookup only; never ship a pre-indexed stock library.
 

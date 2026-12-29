@@ -5,20 +5,21 @@ import { expect, test } from '@playwright/test';
 
 test('a run stopped by a restart says so plainly and resumes; while it runs, the take leads with it (#16, #18)', async ({ page }) => {
   await page.goto('#/take/sample-take/screen-tutorial/run');
-  const notice = page.getByRole('status').filter({ hasText: 'before it finished' });
-  await expect(notice).toContainText('Stopped at matte');
-  await expect(notice).toContainText('when Rushes is restarted');
-  await expect(notice).toContainText('9 finished stages are kept');
-  await notice.getByRole('button', { name: 'Resume from matte' }).click();
-  await expect(notice).toBeHidden();
-  await expect(page.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  const strip = page.locator('.status-strip');
+  await expect(strip).toContainText('Stopped · Separating you from the background');
+  const resume = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
+  await strip.getByRole('button', { name: 'Resume' }).click();
+  const sent = (await resume).postDataJSON();
+  expect(sent).toMatchObject({ profile: 'screen-tutorial' });
+  expect(sent.from, 'every step is looked at again: an update may have changed one before the stop').toBeUndefined();
+  await expect(page.getByRole('status').filter({ hasText: 'Running' })).toBeVisible();
 
   // Another profile's view of the same take points at the live run.
   await page.goto('#/take/sample-take/talking-head/review');
-  const other = page.getByRole('status').filter({ hasText: 'A run is going on this take' });
-  await expect(other).toContainText('screen-tutorial');
-  await page.getByRole('button', { name: /^Run: talking-head/ }).click();
-  await expect(page.getByRole('option').first()).toContainText('screen-tutorial');
+  const other = page.getByRole('status').filter({ hasText: 'A run of this project is going' });
+  await expect(other).toContainText('Screen tutorial');
+  await page.getByRole('button', { name: /^Run: Talking head/i }).click();
+  await expect(page.getByRole('option').first()).toContainText('Screen tutorial');
   await expect(page.getByRole('option').first()).toContainText('Live');
   await page.keyboard.press('Escape');
 
@@ -26,21 +27,24 @@ test('a run stopped by a restart says so plainly and resumes; while it runs, the
   await page.goto('');
   const card = page.locator('.card').filter({ hasText: 'sample-take' });
   await expect(card).toContainText('Running');
-  await card.getByRole('button', { name: 'Open sample-take' }).click();
+  await card.getByRole('button', { name: 'Watch progress', exact: true }).click();
   await expect(page).toHaveURL(/#\/take\/sample-take\/screen-tutorial\/run/);
-  page.once('dialog', (d) => d.accept());
-  await page.getByRole('button', { name: 'Cancel' }).click();
-  await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'More: cancel run, output folder, shortcuts' }).click();
+  await page.getByRole('menuitem', { name: 'Cancel run' }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel run' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Stopped' })).toBeVisible();
 });
 
 test('outputs without the listing: probes media by name and names the text files it cannot send', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/outputs');
-  const video = page.getByRole('region', { name: 'Videos' });
-  await expect(video.locator('video')).toHaveAttribute('src', /\/master/);
-  await expect(page.getByRole('region', { name: 'Thumbnails' }).getByRole('img')).toHaveCount(3);
+  const pane = page.locator('section.pane');
+  await expect(pane.locator('video')).toHaveAttribute('src', /\/master/);
+  const list = page.getByRole('navigation', { name: 'Outputs' });
+  await list.getByRole('button', { name: /^Thumbnails/ }).click();
+  await expect(pane.locator('.grid3 img')).toHaveCount(3);
   const folder = page.getByRole('region', { name: 'Files in the output folder' });
   await expect(folder).toContainText('sends images and videos only');
   await expect(folder).toContainText('captions.srt');
-  await expect(folder).toContainText(/gates passed/);
+  await expect(list).toContainText(/checks passed/);
   await expect(folder.getByRole('button', { name: 'Open the output folder' })).toBeVisible();
 });

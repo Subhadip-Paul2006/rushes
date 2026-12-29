@@ -35,11 +35,22 @@ CHECK_NAME = "pr-review"
 BIG_LINES, BIG_FILES = 400, 15
 MAX_FILE_BYTES = 1_000_000
 LOCKFILES = {"uv.lock", "ui/package-lock.json"}
+MAX_LOCKFILE_BYTES = 5_000_000  # written by a tool, grows with every dependency
+TEXT_EXT = frozenset(
+    ".py .md .rst .txt .json .yml .yaml .toml .cfg .ini .sh .js .ts .tsx .jsx .css .html .ass .srt .vtt .ndjson".split()
+)
 MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg", ".jpg",
              ".jpeg", ".png", ".gif", ".webp", ".psd", ".zip", ".tar", ".gz", ".7z", ".bin", ".onnx", ".pt", ".pth",
              ".safetensors", ".ckpt", ".exe", ".dll", ".so", ".dylib", ".whl"}
 # Labels only a maintainer can add (contributors cannot label pull requests in this repository).
-SKIP_CHANGELOG, BINARY_OK, RELEASE_LABEL = "no-changelog", "binary-ok", "release"
+FONT_LICENCE = re.compile(r"src/rushes/data/fonts/OFL-[a-z0-9-]+\.txt")
+FONT_COPYRIGHT = re.compile(r"Copyright (?:\(c\) )?(?:19|20)\d\d\b", re.IGNORECASE)
+SKIP_CHANGELOG, BINARY_OK, RELEASE_LABEL, LICENCE_OK = "no-changelog", "binary-ok", "release", "licence-ok"
+# A LicenseRef- expression names a custom text, and a vendor's own terms are not permissive just because they have a name.
+CUSTOM_LICENCE = re.compile(r"LicenseRef-|proprietary", re.I)
+LOCK_FILES = ("uv.lock", "package-lock.json", "Cargo.lock")
+# Where a lock file repeats a package version: `version = "10.4.5.76"`, `"version": "10.4.5.76"`, `name-10.4.5.76-py3...whl`.
+LOCK_VERSION = re.compile(r"""("?version"?\s*[=:]\s*"|/[A-Za-z0-9_.]+-)\d+(?:\.\d+)+(?=["-])""")
 FRAGMENT_DIR = "changelog.d/"
 FRAGMENT_DIR_OK = {"changelog.d/README.md", "changelog.d/.gitignore", "changelog.d/template.md.jinja"}
 FRAGMENT_TYPES = ("added", "changed", "deprecated", "removed", "fixed", "security")  # pyproject [tool.towncrier]
@@ -56,9 +67,13 @@ AI_PATTERNS = [
     re.compile(r"\U0001f916 ?generated", re.I),
     re.compile(r"noreply@anthr" r"opic\.com", re.I),
 ]
+BOT_ENDING = re.compile(r" in the [\w.-]+ group(?: across \d+ director(?:y|ies))?$")
 PRIVATE_IP = re.compile(r"\b(10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d{1,3}){2})\b")
+# The reserved private ranges as a whole (RFC 1918, RFC 6598) name no computer: firewall code and its docs need them.
+PRIVATE_BLOCK = re.compile(r"(?<![\d.])(10\.0\.0\.0/8|172\.16\.0\.0/12|192\.168\.0\.0/16|100\.64\.0\.0/10)(?!\d)")
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-EMAIL_OK = re.compile(r"(@users\.noreply\.github\.com|@example\.(com|org|net)|@localhost|noreply@|@test\b)", re.I)
+# `name@3.toml` is a version of a shared style, not an address.
+EMAIL_OK = re.compile(r"(@users\.noreply\.github\.com|@example\.(com|org|net)|@localhost|noreply@|@test\b|@\d+\.(lock\.json|toml)$)", re.I)
 HOME_PATH = re.compile(r"(/ho" r"me/[a-z_][a-z0-9_-]*/|/Users/[A-Za-z][^/\s]*/|[A-Z]:\\Users\\[^\\\s]+\\)")
 KEYS = re.compile(r"(BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})")
 SCRUB_ALLOWED_FILES = {"scripts/scrub_check.sh", "scripts/pr_review.py", "tests/test_pr_review.py",
@@ -74,6 +89,15 @@ class Report:
     @property
     def ok(self) -> bool:
         return not self.must
+
+
+# The owner's cell of the README's Contributors table, as scripts/contributors.py writes it: the only line there that may
+# carry the handle this way. In fragments: this file must not hold the name.
+OWNER = "jor" "danallenlewis"
+OWNER_CELL = re.compile(
+    rf' *<td align="center" valign="top" width="20%"><a href="https://github\.com/{OWNER}">'
+    rf'<img src="https://github\.com/{OWNER}\.png\?size=100" width="100px;" alt="{OWNER}"/>')
+OWNER_WORK = re.compile(rf'<a href="https://github\.com/{OWNER}/rushes/pulls\?q=is%3Apr\+is%3Amerged\+author%3A{OWNER}" title=')
 
 
 def repo_scrub_patterns(text: str | None) -> tuple[re.Pattern | None, re.Pattern | None]:
@@ -151,7 +175,9 @@ def review(pr: dict, files: list[dict], commits: list[dict], *, behind_by: int =
     tests = [n for n in names if n.startswith("tests/") or n.startswith("ui/tests/") or re.search(r"\.(test|spec)\.[jt]s$", n)]
 
     # title
-    tp = title_problems(pr.get("title") or "")
+    # Dependabot ends its titles by itself with the group and the folder, and writes them anew with every rebase
+    title = pr.get("title") or ""
+    tp = title_problems(BOT_ENDING.sub("", title) if is_bot else title)
     if tp:
         r.must.append("**PR title** is not a Conventional Commit subject (`type(scope): subject`); the squash merge uses it "
                       "as the commit message on main. " + "; ".join(tp) + ". Example: `fix(captions): keep cards clear of the chapter strip`.")
@@ -235,15 +261,20 @@ def review(pr: dict, files: list[dict], commits: list[dict], *, behind_by: int =
                          "`uv run rushes profile schema --markdown > docs/profile-reference.md` (CONTRIBUTING).")
 
     # dependencies
-    ok_deps = []
+    ok_deps, reviewed = [], []
     for eco, name in new_dependencies(files):
         lic = (licences or {}).get((eco, name)) or "unknown"
-        if COPYLEFT.search(lic) or lic == "unknown":
+        if (COPYLEFT.search(lic) or CUSTOM_LICENCE.search(lic) or lic == "unknown") and LICENCE_OK in labels:
+            reviewed.append(f"`{name}` ({eco}, {lic})")
+        elif COPYLEFT.search(lic) or CUSTOM_LICENCE.search(lic) or lic == "unknown":
             r.must.append(f"**New dependency** `{name}` ({eco}) has licence **{lic}**. Core dependencies must be permissive "
                           "(MIT, BSD, Apache-2.0, ISC); copyleft or unclear licences only as opt-in plugins flagged in "
-                          "components/registry.yaml. A maintainer decides.")
+                          f"components/registry.yaml. A maintainer decides and adds the `{LICENCE_OK}` label.")
         else:
             ok_deps.append(f"`{name}` ({eco}, {lic})")
+    if reviewed:
+        r.suggest.append(f"**Not permissive, allowed by a maintainer** (label `{LICENCE_OK}`): " + ", ".join(reviewed)
+                         + ". Optional only, never part of what Rushes ships, and flagged in components/registry.yaml.")
     if ok_deps:
         r.suggest.append("**New dependencies** " + ", ".join(ok_deps) + ": permissive licences; a maintainer will check each "
                          "one is needed.")
@@ -254,11 +285,15 @@ def review(pr: dict, files: list[dict], commits: list[dict], *, behind_by: int =
             continue
         n = f["filename"]
         size = (sizes or {}).get(n)
-        if Path(n).suffix.lower() in MEDIA_EXT or (f.get("patch") is None and f.get("changes", 0) == 0) or (size or 0) > MAX_FILE_BYTES:
+        limit = MAX_LOCKFILE_BYTES if n in LOCKFILES else MAX_FILE_BYTES
+        # GitHub sends no patch (and counts 0 changes) for a text file whose diff is past its size limit, as in a very large
+        # PR; that is a truncated diff, not a binary, so only a file of a non-text type with no patch counts as binary
+        no_patch = f.get("patch") is None and f.get("changes", 0) == 0 and Path(n).suffix.lower() not in TEXT_EXT
+        if Path(n).suffix.lower() in MEDIA_EXT or no_patch or (size or 0) > limit:
             if BINARY_OK in labels:
                 continue
-            why = f"{size / 1e6:.1f} MB" if size and size > MAX_FILE_BYTES else "binary or media"
-            r.must.append(f"**File** `{n}` ({why}): no binaries, media or files over 1 MB in git. Link or describe it instead; "
+            why = f"{size / 1e6:.1f} MB" if size and size > limit else "binary or media"
+            r.must.append(f"**File** `{n}` ({why}): no binaries, media or files over {limit / 1e6:g} MB in git. Link or describe it instead; "
                           f"a maintainer can allow a reviewed CC0 asset with the `{BINARY_OK}` label.")
 
     # scrub: what the PR adds must not carry private data
@@ -269,13 +304,22 @@ def review(pr: dict, files: list[dict], commits: list[dict], *, behind_by: int =
         if n in SCRUB_ALLOWED_FILES:
             continue
         for line in added_lines(f.get("patch")):
+            if n == "README.md" and OWNER_CELL.match(line):  # same exact form scrub_check allows
+                line = OWNER_WORK.sub("<owner's work>", OWNER_CELL.sub("<owner's picture>", line, count=1))
             text = own.sub("<repo>", line) if own else line
             if n == ".github/CODEOWNERS":
                 text = re.sub(r"@[A-Za-z0-9-]+", "@owner", text)
+            text = re.sub(r"https://github\.com/sponsors/[A-Za-z0-9-]+(?![A-Za-z0-9_-])", "https://github.com/sponsors/owner", text)  # the Sponsors URL (same exact form scrub_check allows)
+            if n == ".github/FUNDING.yml":  # the Sponsor button names the owner's handle (same exact form scrub_check allows)
+                text = re.sub(r"^(github: \[)[A-Za-z0-9-]+(\])$", r"\1owner\2", text)
+            if n.rsplit("/", 1)[-1] in LOCK_FILES:
+                text = LOCK_VERSION.sub(r"\1<version>", text)
+            if FONT_LICENCE.fullmatch(n) and FONT_COPYRIGHT.match(text):  # the licence requires its author's notice word for word
+                text = EMAIL.sub("<author>", text)
             kinds = []
             if HOME_PATH.search(text):
                 kinds.append("a personal path")
-            if PRIVATE_IP.search(text):
+            if PRIVATE_IP.search(PRIVATE_BLOCK.sub("<private range>", text)):
                 kinds.append("a private IP address")
             if any(not EMAIL_OK.search(e) for e in EMAIL.findall(text)):
                 kinds.append("an email address")
@@ -321,10 +365,11 @@ def review(pr: dict, files: list[dict], commits: list[dict], *, behind_by: int =
 
 def render(r: Report, head_sha: str, author: str) -> str:
     out = [MARKER, "### Automated PR checks", ""]
+    who = author if author.lower() == OWNER else f"@{author}"  # an @ would notify the owner about every PR of their own
     if r.ok:
-        out.append(f"Thanks @{author}! Nothing blocking from the automated checks. A maintainer reviews the change itself.")
+        out.append(f"Thanks {who}! Nothing blocking from the automated checks. A maintainer reviews the change itself.")
     else:
-        out.append(f"Thanks @{author}! A few things to fix before review; the `{CHECK_NAME}` check passes once they are done.")
+        out.append(f"Thanks {who}! A few things to fix before review; the `{CHECK_NAME}` check passes once they are done.")
     if r.must:
         out += ["", "**Must fix**", ""] + [f"- {m}" for m in r.must]
     if r.suggest:
@@ -407,7 +452,7 @@ def gather(gh: GitHub, number: int) -> tuple[dict, dict]:
     kw = {
         "behind_by": behind,
         "licences": {d: licence(*d) for d in new_dependencies(files)},
-        "scrub_text": (HERE / "scrub_check.sh").read_text() if (HERE / "scrub_check.sh").exists() else None,
+        "scrub_text": (HERE / "scrub_check.sh").read_text(encoding="utf-8") if (HERE / "scrub_check.sh").exists() else None,
         "sizes": {f["filename"]: gh.size(f["filename"], head) for f in files
                   if f["status"] != "removed" and f.get("patch") is None},
     }
@@ -466,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     url = post(gh, a.pr, data["pr"], r, text)
     print(f"{'pass' if r.ok else 'fail'}: {url}")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        Path(summary).open("a").write(text.replace(MARKER, ""))
+        Path(summary).open("a", encoding="utf-8").write(text.replace(MARKER, ""))
     return 0  # the check run carries the verdict; this job itself only fails on an error
 
 

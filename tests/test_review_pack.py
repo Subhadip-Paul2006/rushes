@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+from pathlib import Path
 
 import jsonschema
 import pytest
@@ -15,7 +16,7 @@ from hypothesis import strategies as st
 from rushes import review_pack as rp
 from rushes.artifacts import SCHEMA_DIR
 from rushes.review_pack import Anchors, caption_cues, decision_key, ms, pack
-from rushes.stages.captions import Reading, chunk_words, cue_records, output_words, source_indices
+from rushes.stages.captions import Reading, _split_point, chunk_words, cue_frames, cue_records, output_words, source_indices
 from rushes.stages.cut import place, snap
 from rushes.timeline import from_dicts, to_output, to_take
 
@@ -666,17 +667,77 @@ def test_removed_sentences_say_why():
     edl = {"engine": "words", "fps": 30.0, "pieces": pieces, "kept_sentences": [0], "cut_sentences": [1, 2]}
     p = pack(edl, words=words, sentences=sents, flags={"1": ["retake", "said again later"]}, edits_cut={2})
     assert [(r["sid"], r["reasons"]) for r in p["removed"]] == [(1, ["retake"]), (2, ["edits.json"])]
-    # the silence engine keeps whole sentences only: one outside every piece is listed with the engine as its reason,
+    # the silence engine keeps whole sentences only: one outside every piece was too quiet to count,
     # one flagged but still inside a piece is kept (not removed)
     sil = {"engine": "silence", "fps": 30.0, "pieces": pieces, "kept_sentences": [0], "cut_sentences": [0]}
     q = pack(sil, words=words, sentences=sents, flags={"0": ["filler"]})
     assert [r["sid"] for r in q["removed"]] == [1, 2]
-    assert q["removed"][0]["reasons"] == ["not wholly inside a kept piece (silence engine)"]
+    assert q["removed"][0]["reasons"] == ["quiet"]
+
+
+@pytest.mark.parametrize(
+    ("engine", "warning", "more", "code"),
+    [
+        ("words", None, {"shortened": {1}}, "length"),
+        ("words", None, {"shortened": {1}, "scanned": {1}}, "scan"),
+        (
+            "words",
+            "dropped sentence 1 ('c d.'): the recording cuts it off at its end with the voice still sounding; keep it",
+            {},
+            "cut_off",
+        ),
+        (
+            "words",
+            "dropped sentence 1 ('c d.'): the source picture under it is damaged; keep it over a still picture",
+            {},
+            "damaged",
+        ),
+        ("words", "dropped sentence 1 (no_voice): no sound under it and no word aligned; keep it", {}, "no_voice"),
+        (
+            "words",
+            "ending trimmed to the last complete sentence: the source ends mid-sentence (dropped sentences 1, 2, ending 'e f.'); keep them",
+            {},
+            "fragment",
+        ),
+        ("words", "dropped sentence 1: its words overlap the next ones", {}, "no_clean_cut"),
+        ("words", "dropped sentence 12 (no_voice): no sound under it", {}, "unknown"),
+        ("words", "dropped sentences [1, 2]: no sound under them (only partly kept)", {}, "no_voice"),
+        ("words", None, {}, "unknown"),
+        ("highlights", None, {}, "not_chosen"),
+        ("auto-editor", None, {}, "quiet"),
+    ],
+)
+def test_a_removed_sentence_takes_its_reason_from_the_record_that_knows_it(engine, warning, more, code):
+    words, sents = _two_piece_take()
+    edl = {"engine": engine, "fps": 30.0, "pieces": make_pieces(sents, [0], 30.0, 4.0), "kept_sentences": [0]}
+    edl["warnings"] = [warning] if warning else []
+    r = pack(edl, words=words, sentences=sents, **more)["removed"][0]
+    assert (r["sid"], r["reasons"]) == (1, [code])
+    said = rp.WHY_REMOVED[code]
+    assert "engine" not in said and "_" not in said
+
+
+def test_a_part_of_a_sentence_and_a_filler_say_so():
+    words, sents = _two_piece_take()
+    pieces = place([{"src0": 0.9, "src1": 1.9, "sids": [0]}], 30.0)
+    p = pack({"engine": "silence", "fps": 30.0, "pieces": pieces, "kept_sentences": [0]}, words=words, sentences=sents)
+    assert [r["reasons"] for r in p["removed"]] == [["partly"], ["quiet"]]
+    sents[1]["text"] = "Um, uh."
+    p = pack({"engine": "words", "fps": 30.0, "pieces": pieces, "kept_sentences": [0]}, words=words, sentences=sents)
+    assert p["removed"][0]["reasons"] == ["filler"]
+
+
+def test_the_studio_says_every_reason_in_the_same_words():
+    ui = (Path(__file__).parents[1] / "ui/src/lib/decisionText.ts").read_text(encoding="utf-8")
+    steps = json.loads((Path(__file__).parents[1] / "ui/src/lib/step-names.json").read_text())
+    ui = ui.replace("`${stepInSentence('scan')} left it out`", f"'the {steps['scan']['name'].lower()} left it out'")
+    for code, said in rp.WHY_REMOVED.items():
+        assert re.search(rf"(?:\b|'){re.escape(code)}'?: '{re.escape(said)}'", ui), (code, said)
 
 
 # ------------------------------------------------------------------------------------------------ schema and content
 def _schema() -> dict:
-    return json.loads((SCHEMA_DIR / "review_pack.json").read_text())
+    return json.loads((SCHEMA_DIR / "review_pack.json").read_text(encoding="utf-8"))
 
 
 def test_schema_is_valid_and_matches_the_artifact_name():
@@ -803,7 +864,7 @@ def _write_run(run, e, gspecs=None, oks=None, state=True):
             "overlays/camoverlay.json": "camoverlay",
         }
         files = {f"work/{k}": {"stage": v, "key": "k", "id": [0, 0]} for k, v in prod.items()}
-        (run / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": {}, "files": files}))
+        (run / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": {}, "files": files}), encoding="utf-8")
     return inp
 
 
@@ -836,7 +897,7 @@ def test_build_writes_draft_review_from_work_files(tmp_path):
     assert {g["reason"] for g in doc["graphics"]} == {"placed after value landed"}
     assert doc["missing"] == [] and doc["warnings"] == [] and doc["links"] == {"draft": None, "review": None}
     assert not any(x["stale"] for k in KINDS for x in doc[k])
-    text = md.read_text()
+    text = md.read_text(encoding="utf-8")
     for x in doc["cuts"] + doc["captions"] + doc["graphics"]:
         assert f"`{x['id']}`" in text
     before = rj.read_bytes()
@@ -868,7 +929,7 @@ def test_entries_from_files_older_than_the_edl_are_stale(tmp_path):
     assert "work/graphics.json (graphics stage) is older than work/edl.json" in warn
     assert "--force --only graphics`" in warn and "--force --only camoverlay`" in warn  # a command that re-runs it
     assert "work/overlays/camoverlay.json (camoverlay stage)" in warn and "captions.json" not in warn
-    assert "(stale)" in (w / "draft" / "review.md").read_text()
+    assert "(stale)" in (w / "draft" / "review.md").read_text(encoding="utf-8")
     _bump(w / "edl.json", 30)  # now everything downstream is older
     assert all(x["stale"] for x in build(run)["captions"])
 
@@ -883,7 +944,7 @@ def test_stale_uses_the_edl_fingerprint_each_consumer_recorded(tmp_path):
     run = tmp_path / "run"
     _write_run(run, _fixed_edit(), GSPECS, [0])
     w = run / "work"
-    st = json.loads((run / "state.json").read_text())
+    st = json.loads((run / "state.json").read_text(encoding="utf-8"))
 
     def record_cut():
         st["files"]["work/edl.json"] = {"stage": "cut", "key": "cut-key-1", "id": _file_id(w / "edl.json")}
@@ -891,12 +952,12 @@ def test_stale_uses_the_edl_fingerprint_each_consumer_recorded(tmp_path):
     record_cut()
     fp = run_file_fp(run, st["files"], w / "edl.json", "graphics")
     st["stages"] = {s: {"status": "done", "key": s, "inputs": {"work/edl.json": fp}} for s in ("captions", "graphics")}
-    (run / "state.json").write_text(json.dumps(st))
+    (run / "state.json").write_text(json.dumps(st), encoding="utf-8")
     edl = read_artifact(w / "edl.json", "edl")
     write_artifact(w / "edl.json", "edl", edl)  # rushes run --force --only cut: same EDL, same key, newer file
     _bump(w / "edl.json", 50)
     record_cut()
-    (run / "state.json").write_text(json.dumps(st))
+    (run / "state.json").write_text(json.dumps(st), encoding="utf-8")
     p = build(run)
     assert not any(x["stale"] for x in p["captions"] + p["graphics"])
     assert all(x["stale"] for x in p["overlays"])  # camoverlay recorded no inputs: the mtime fallback still applies
@@ -946,7 +1007,7 @@ def test_edits_cut_from_the_take_folder_is_a_reason(tmp_path):
     take.mkdir()
     _write_run(run, e, [], [])
     sid = next(s["id"] for s in e[1] if s["id"] not in e[5])
-    (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [sid]}))
+    (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [sid]}), encoding="utf-8")
     p = build(run, take=take)
     assert "edits.json" in next(r for r in p["removed"] if r["sid"] == sid)["reasons"]
 
@@ -972,7 +1033,7 @@ def test_review_pack_cli_json(tmp_path, capsys):
     rc = main(["review-pack", str(take), "--out", str(run), "--json"])
     env = json.loads(capsys.readouterr().out)
     assert rc == 0 and env["rushes_json"] == 1 and env["ok"] and env["command"] == "review-pack"
-    assert env["data"]["path"].endswith("work/draft/review.json") and env["data"]["counts"]["cuts"] >= 2
+    assert Path(env["data"]["path"]).as_posix().endswith("work/draft/review.json") and env["data"]["counts"]["cuts"] >= 2
     assert env["data"]["cuts"][0]["id"].startswith("cut:")
     assert main(["review-pack", str(take), "--out", str(run)]) == 0
     assert "review pack:" in capsys.readouterr().out
@@ -1035,7 +1096,7 @@ def test_sample_run_changed_cut_changes_only_its_ids(sample_run, capsys):
     a = _sample_pack(sample_run, capsys)
     k = len(a["cuts"]) // 2
     sid = a["cuts"][k]["sids"][-1]
-    (sample_run.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [sid]}))
+    (sample_run.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [sid]}), encoding="utf-8")
     rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--only", "cut", "captions", "--json"])
     assert rc == 0, capsys.readouterr().out
     capsys.readouterr()
@@ -1073,19 +1134,96 @@ def cut_takes(draw):
     assume(idx)
     share = draw(st.sampled_from([0.2, 0.5, 1.0]))
     cuts = sorted(draw(st.permutations(idx))[: max(1, int(len(idx) * share))])
-    return ws, cuts
+    return ws, cuts, draw(st.integers(0, len(cuts) - 1))
+
+
+_TRIM_WORDS_732 = [
+    [0.383, 0.74, "so.", 0],
+    [1.455, 1.705, "so.", 1],
+    [1.805, 2.305, "so.", 2],
+    [2.805, 3.309, "so.", 3],
+    [3.875, 4.336, "so.", 4],
+    [4.336, 4.586, "so.", 5],
+    [4.586, 4.768, "so.", 6],
+    [4.788, 4.952, "so.", 7],
+    [4.972, 5.472, "so.", 8],
+    [5.749, 5.915, "so.", 9],
+    [5.915, 6.451, "so.", 10],
+    [6.451, 6.757, "so.", 11],
+    [6.757, 7.15, "so.", 12],
+    [7.17, 7.74, "so.", 13],
+    [7.76, 8.309, "works", 14],
+    [8.359, 8.771, "works", 15],
+    [8.821, 9.321, "works", 16],
+    [9.739, 10.301, "this", 17],
+    [10.301, 10.489, "works", 18],
+    [10.509, 10.759, "works", 19],
+    [10.759, 11.259, "so", 20],
+    [11.259, 11.759, "so", 21],
+    [11.759, 12.259, "works.", 22],
+]
+
+
+# #961: a limit met exactly before the trim was missed by the rounding after it (1 ms between two words, or a frame
+# where a time lies exactly half way). The first is the gap of 1.2 s, the others the room a cue has to be read.
+_PAUSE_961 = [
+    [4.291, 4.794, "it", 0],
+    [22.992, 23.587, "so.", 1],
+    [24.279, 24.853, "works", 2],
+    [25.415, 25.923, "save", 3],
+]
+_ROOM_961 = [
+    [4.906, 5.03, "then", 0],
+    [21.747, 22.199, "save", 1],
+    [22.808, 23.158, "then", 2],
+    [23.697, 24.205, "really", 3],
+]
+_HALF_961 = [
+    [3.675, 4.175, "so", 0],
+    [17.775, 17.895, "now", 1],
+    [20.11, 20.61, "watch", 2],
+    [21.41, 21.61, "really", 3],
+    [21.71, 21.96, "click", 4],
+]
+_END_961 = [  # the end of the video is not rounded with the words: here it decides whether the last word stands alone
+    [0.2, 0.6, "now.", 0],
+    [2.0, 2.5, "watch.", 1],
+    [3.5, 4.0, "click.", 2],
+    [5.0, 5.5, "save.", 3],
+    [6.5, 7.0, "here.", 4],
+    [8.0, 8.25, "so.", 5],
+    [8.35, 8.75, "works", 6],
+    [9.25, 9.783, "so.", 7],
+]
+_HALF_TWO_CUTS_961 = [
+    [3.108, 3.233, "so", 0],
+    [18.113, 18.313, "works.", 1],
+    [18.413, 18.538, "click", 2],
+    [19.338, 19.538, "it", 3],
+    [19.638, 19.888, "then.", 4],
+]
 
 
 @settings(max_examples=300, deadline=None)
-@given(cut_takes(), st.sampled_from([24000 / 1001, 30000 / 1001, 25.0, 60.0]), st.sampled_from([(32, 1), (18, 2)]), st.data())
-def test_trimming_a_cut_regroups_captions_only_at_that_cut(e, fps, shape, data):
+@given(
+    cut_takes(),
+    st.sampled_from([24000 / 1001, 30000 / 1001, 25.0, 60.0]),
+    st.sampled_from([(32, 1), (18, 2)]),
+    st.sampled_from([1, 2]),
+)
+@example(e=(_TRIM_WORDS_732, [0], 0), fps=24000 / 1001, shape=(32, 1), frames=1)
+@example(e=(_PAUSE_961, [0], 0), fps=60.0, shape=(32, 1), frames=1)
+@example(e=(_ROOM_961, [0], 0), fps=60.0, shape=(18, 2), frames=1)
+@example(e=(_HALF_961, [0], 0), fps=25.0, shape=(32, 1), frames=2)
+@example(e=(_END_961, [0], 0), fps=30000 / 1001, shape=(32, 1), frames=1)
+@example(e=(_HALF_TWO_CUTS_961, [0, 1], 0), fps=25.0, shape=(18, 2), frames=1)
+def test_trimming_a_cut_regroups_captions_only_at_that_cut(e, fps, shape, frames):
     """Trim the piece before one cut by 1-2 frames (every later word moves; output words are re-rounded to the
     millisecond): only the cues at that cut can change their first word (their review-pack id): the cue holding the
     last word before the cut, the one after it, and the one after that (a cue the cut's own cue had to give way to)."""
-    ws, cuts = e
+    ws, cuts, j = e
     rules = Reading(fps=fps)
-    j = data.draw(st.integers(0, len(cuts) - 1), label="cut")
-    d = data.draw(st.sampled_from([1, 2]), label="frames") / fps
+    d = frames / fps
     k = cuts[j]
     cut_t = [round((ws[i][1] + ws[i + 1][0]) / 2, 3) for i in cuts]
     assume(cut_t[j] - ws[k][1] >= d + 0.01)  # the trim takes silence, not the word
@@ -1105,3 +1243,71 @@ def test_trimming_a_cut_regroups_captions_only_at_that_cut(e, fps, shape, data):
         [[c[0][3], c[-1][3]] for c in a],
         [[c[0][3], c[-1][3]] for c in b],
     )
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    cut_takes(),
+    st.sampled_from([24000 / 1001, 25.0, 30000 / 1001, 30.0, 50.0, 60.0]),
+    st.sampled_from([(32, 1), (18, 2)]),
+    st.integers(1, 9),
+)
+@example(e=([[0.1, 0.2, "so.", 0], [1.05, 1.1, "save", 1], [1.25, 1.75, "click", 2]], [0], 0), fps=30.0, shape=(18, 2), frames=1)
+def test_moving_the_whole_edit_by_frames_moves_every_caption_with_it(e, fps, shape, frames):
+    """#961: times as the edit stores them (to the microsecond). The same words a few frames later make the same cues,
+    each exactly that many frames later, also where a time lies half way between two frames."""
+    ws, cuts, _ = e
+    rules = Reading(fps=fps)
+    cut_t = [(ws[i][1] + ws[i + 1][0]) / 2 for i in cuts]
+    d = frames / fps
+    moved = [[round(w[0] + d, 6), round(w[1] + d, 6), *w[2:]] for w in ws]
+    a = chunk_words(ws, *shape, rules=rules, cuts=cut_t)
+    b = chunk_words(moved, *shape, rules=rules, cuts=[c + d for c in cut_t])
+    assert [[w[3] for w in c] for c in a] == [[w[3] for w in c] for c in b]
+    assert [(f0 + frames, f1 + frames) for f0, f1, _ in cue_frames(a, rules)] == [(f0, f1) for f0, f1, _ in cue_frames(b, rules)]
+
+
+def test_a_limit_met_exactly_holds_when_a_time_is_rounded_the_other_way():
+    """#961: a pause on the limit, and two pauses of one length, decide alike when one word lies 1 ms to either side."""
+    rules = Reading(pause_s=0.5)
+
+    def groups(words):
+        return [[w[2] for w in c] for c in chunk_words(words, 18, 1, rules=rules)]
+
+    pause = [[0.0, 0.5, "save", 0], [1.0, 1.4, "the", 1], [1.4, 1.9, "work", 2]]
+    merge = [[0.0, 0.4, "okay", 0], [1.6, 2.0, "absolutely", 1]]  # a tiny cue joins the next one up to 1.2 s away
+    long = [[0.0, 0.6, "okay", 0], [0.7, 1.3, "absolutely", 1], [1.4, 2.0, "nothing", 2], [2.1, 2.7, "changes", 3]]
+    for words, k in ((pause, 1), (merge, 1), (long, 1), (long, 2), (long, 3)):
+        seen = []
+        for off in (-0.001, 0.0, 0.001):
+            shifted = [list(w) for w in words]
+            shifted[k][0] = round(shifted[k][0] + off, 3)
+            seen.append(groups(shifted))
+        assert seen[0] == seen[1] == seen[2], (k, seen)
+    # the same two limits where a caption never starts late: a tiny cue up to 1.2 s before the next, a lone word at 0.5 s
+    strict = lambda ws, fps: [len(c) for c in chunk_words(ws, 18, 1, rules=Reading(fps=fps, max_late_s=0))]  # noqa: E731
+    assert strict([[0.252, 0.752, "this", 0], [1.952, 2.452, "absolutely", 1]], 30.0) == [2]
+    assert strict([[0.252, 0.752, "this", 0], [1.953, 2.453, "absolutely", 1]], 30.0) == [2]  # rounded 1 ms further
+    lone = [[0.016, 0.316, "this", 0], [0.816, 1.266, "okay", 1], [1.766, 2.016, "absolutely", 2]]
+    assert strict(lone, 60.0) == [3]
+    # of two pauses of one length the first is taken, also when the other became 1 ms longer
+    even = [[0.0, 2.0, "okay", 0], [2.4, 4.0, "absolutely", 1], [4.4, 6.0, "nothing", 2]]
+    assert {_split_point([even[0], [2.4 + a, *even[1][1:]], [4.4 + b, *even[2][1:]]]) for a, b in ((0, 0), (0, 0.001))} == {1}
+
+
+def test_pack_lists_static_stretches_only_for_the_checked_edit(tmp_path):
+    from rushes.artifacts import write_artifact
+
+    run = tmp_path / "run"
+    _write_run(run, _fixed_edit(), GSPECS, [1])
+    info = {"static_stretch": {"stretches": [{"t0": 1, "t1": 4.5, "s": 3.5}, {"t0": 6, "t1": 9, "s": 3}]}}
+    report = {"pass": False, "failed": ["static_stretch"], "gates": {"static_stretch": False}, "info": info}
+    (run / "out").mkdir(exist_ok=True)
+    write_artifact(run / "out/qa.json", "qa", report)
+    got = rp.build(run)
+    assert "out/qa.json" in got["inputs"]
+    text = (run / "work/draft/review.md").read_text(encoding="utf-8")
+    assert "1.000–4.500 s" in text and "6.000–9.000 s" in text
+    assert "out/qa.json" not in rp.build(run, draft=True)["inputs"]
+    _bump(run / "work/edl.json", 60)
+    assert "out/qa.json" not in rp.build(run)["inputs"]

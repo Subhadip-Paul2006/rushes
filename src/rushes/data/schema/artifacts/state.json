@@ -24,6 +24,11 @@
       "description": "Effective dotted profile values for reproducible commands derived from this run.",
       "additionalProperties": true
     },
+    "shared_styles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Shared styles the profile is built from, handle/name@version, nearest first; absent when there is none."
+    },
     "created": {
       "type": "string"
     },
@@ -31,6 +36,19 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "detail": { "type": "string" },
+          "reportable": { "type": "boolean" },
+          "edits": {
+            "type": "string",
+            "description": "Digests of what edits.json asked of the stage when it finished, or when its result was last reused: a change that is not in it yet comes before a sign-off."
+          },
+          "made_for": {
+            "type": "object",
+            "description": "Of the render only, what the finished video answers: step -> its digests of edits.json, and `storyboard/<step>` -> the version of what the storyboard asked, when it was made, or last reused. `rushes publish` says which changes the video does not have by it."
+          }
+        },
         "additionalProperties": true
       }
     },

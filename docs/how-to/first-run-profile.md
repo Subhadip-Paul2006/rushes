@@ -1,4 +1,44 @@
-# Make your first profile
+# Set up Rushes and make your first profile
+
+## Choose your hardware and AI
+
+```bash
+rushes setup
+```
+
+Four short steps, the same ones as **Set up Rushes** in the menu of the studio's project list: the hardware Rushes may use, the AI service (or
+none), a short test that says what ran where, and how to add your footage. Enter takes the answer in brackets and `s`
+skips a step. None of it is needed before your first video: Rushes then uses what it finds and edits without further questions.
+
+The choices go to `~/.config/rushes/settings.toml` as profile keys. Run `rushes setup` again, or open Settings in the
+studio, to change them.
+
+To use another computer, [switch on sharing there](two-computers.md). In Hardware, choose **Add device** and
+**Find devices**, or enter `find` at the terminal prompt. Choose a result or type an address and enter the code
+shown there. In **Set up Rushes**, **Use another computer too** in the hardware step opens the same choice. You can also
+[set its address in the environment](../remote-workers.md).
+
+**Test these choices** runs the bundled sample through the first cut on the CPU, using its timed transcript and
+built-in rules. The estimate for ten minutes of similar footage covers ingest through cutting. Speech recognition,
+effects and finishing can add time. Rushes times a separate short 1080p encode to estimate export time.
+The sample stays on this computer. The check also asks paired devices whether they are available.
+
+## Install first-choice tools
+
+On the studio’s Hardware screen, review the download sizes and licences and choose **Install first-choice tools**.
+In **Set up Rushes** they are under **Tools on this computer** in the hardware step. The desktop app uses the same screen.
+In the terminal, `rushes setup` offers the same downloads during the check step. Press Enter to skip installation.
+
+Run `rushes tools status best` for the offline list. Run `rushes tools install best` to see it and confirm once,
+or add `--yes` for an unattended install. Rushes skips ready tools, tries the remaining downloads even if one
+fails, and names any failures. Run the same command to retry. Sizes marked with ~ are estimates.
+
+The list includes [DeepFilterNet](../stages/audio.md#installing-deepfilternet), the graphics engines, earshot,
+ffmpeg-normalize and the BiRefNet weights for this computer. The FLUX.2 Klein scene model needs a CUDA or ROCm
+GPU with at least 10 GB of memory. The desktop app uses its bundled uv to install Python packages in its private environment.
+For earshot and a first install of Cinetic, install Git and restart Rushes to see them in the list. [WanGP](wangp.md) needs a running server and is listed separately with its guide.
+
+## Make a profile
 
 A profile records the choices that should stay the same from video to video: font and accent colour, captions, camera
 overlay, voice track, room ambience, pacing, and optional intro or outro clips. The guided builder writes only the
@@ -19,9 +59,9 @@ can be used by name:
 rushes run ~/Videos/takes/my-take --profile my-channel
 ```
 
-The camera corner can be `auto`, `left`, or `right`. `auto` is normally best for a screen tutorial: Rushes scores both
-bottom corners between sentences and moves the camera only when the other corner is clearly calmer. A fixed side keeps
-the chosen corner, while still hiding the camera when both corners are too busy.
+The camera corner can be `auto`, `left`, or `right`. `auto` is normally best for a screen tutorial: Rushes puts the
+camera in the calmer bottom corner of the whole take, and moves it only when that corner stays busy for 20 seconds or
+more. A fixed side always keeps the chosen corner.
 
 For a repeatable or non-interactive setup, put the answers in a JSON object:
 
@@ -34,6 +74,7 @@ For a repeatable or non-interactive setup, put the answers in a JSON object:
   "accent_colour": "#ff8800",
   "caption_position": "bottom",
   "caption_style": "clean",
+  "caption_highlight": "spoken",
   "camoverlay_style": "rounded",
   "camoverlay_corner": "auto",
   "audio_track": "auto",
@@ -65,8 +106,18 @@ The JSON proposes the titled voice track, output frame rate and resolution. If i
 `analysis.json` beside the video or under a sibling `_rushes/<profile>/work/` folder, it also proposes the camera side
 from the median detected face position. Every proposal includes a confidence and a reason.
 
-This command never creates or changes a profile. Copy the proposals you want into `answers.json`, review them, and run
+In this form the command never creates or changes a profile ([with `--look --as`](copy-a-look.md) it makes one). Copy the proposals you want into `answers.json`, review them, and run
 `profile new --answers` to confirm them. It makes no network request and uses no new model.
+
+## Share a profile
+
+Run `rushes profile export my-channel` and send the two files it writes: `my-channel.rushes-profile.toml` and
+`my-channel@1.lock.json`. The recipient puts them in one folder and runs
+`rushes profile import my-channel.rushes-profile.toml`.
+
+The style holds only settings that shape the look. Export lists what stays on your computer, such as your logo, your
+texts, AI services and programs. If import names a setting that does not belong in a shared style, ask the sender for a
+fresh export. The rules are in [shared styles](../reference/shared-styles.md).
 
 ## Browser API
 
@@ -79,3 +130,9 @@ The local `rushes serve` API exposes the same flow for the studio:
 
 These routes use the same session token, Host and Origin checks as every other serve route. Profile answers never hold
 or read credentials.
+
+## Adjust captions
+
+The builder starts with one line and colours each word during speech. For two rows set `lines = 2` under
+`[captions]`. Set `highlight = "none"` for plain text or `highlight = "keywords"` with `accent_words` or
+`accent_numbers` for selected terms. Cards and lower thirds require [explicit graphics settings](graphics.md).

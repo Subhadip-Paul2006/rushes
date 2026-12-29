@@ -15,7 +15,9 @@ Every stage declares what it reads: the profile keys (`@stage(reads=...)`), the 
   as recorded in `state.json` when it was written (falling back to a content sample if you edited it by hand);
 - the engine fingerprint (id, version, weights, backend class) and the parameters its resolver chose, such as the
   concrete model behind `matte.params.model = "auto"`;
-- `edits.json` for the stages that read it.
+- the sections of `edits.json` the stage declares (`@stage(edits=...)`), so a changed caption never re-runs the cut. A
+  section that is missing and one that is empty are the same. [What each edit makes again](../reference/edits.md) is
+  printed from these declarations.
 
 Compute sizing (`hardware.threads`, `hardware.reserve_cores`, `hardware.parallel`) and utilization sampling affect
 only how work is scheduled and observed. They are deliberately absent from stage and range keys: changing a thread
@@ -39,6 +41,18 @@ GPU and CPU kernels can differ in the last bits, so a key holds the backend **cl
 run on another NVIDIA card reuses results, a CPU fallback does not. A machine whose "auto" resolves to another model
 (a 16 GB GPU picks BiRefNet `portrait`, an 8 GB one `general-lite`) gets another key, never someone else's result.
 
+### Finished work stays finished
+
+Devices come and go: a worker is switched off, a GPU is added. When a stage is done, `state.json` records what was
+decided from the devices present then, under `chosen`: the engine, its backend, its precision and the model behind
+`"auto"`. A later run first checks the stage with that record instead of deciding again. While the engine version, the
+inputs and your settings are the same, the stage is a cache hit and no device is needed for it, so a caption change
+with the worker off does not redo the matte. If the stage must run again, the device is chosen fresh.
+
+The same holds in the other direction: a result made on the CPU stays when a worker or a better engine appears. Use
+`--force` to redo it. The exception is a fallback from a busy worker or GPU, which is redone once the device is free
+(see [remote workers](../remote-workers.md)).
+
 ## The take store: "has another profile of this take made it already?"
 
 Run folders are per profile (`<take>/_rushes/<profile>/`), but some results depend only on the take and the stage's
@@ -52,6 +66,18 @@ profile to another never re-runs a 13-minute analyze unless a key it reads chang
 folder under a per-stage lock and renames it into place, so two profiles saving one key at once both succeed; the
 manifest records each file's size and SHA-256, and a stored file that no longer matches is a miss. Delete `_rushes/`
 to clear it.
+
+## Earlier results: "did this run make it before?"
+
+`state.json` holds one result per stage. Before a stage writes over its result, that result is copied to
+`<run>/.stages/<stage>/<key>/` in the format of the take store. When you undo an edit, every key is the earlier one
+again. The next run finds the copies, checks each file against its SHA-256 and puts them back before it chooses a device
+or a model. So an undo runs no stage, and neither does a redo. A copy that is gone or damaged only means that its stage
+runs, with the same result.
+
+One run folder keeps up to 20 GB of earlier results, and the ones used longest ago go first. `RUSHES_UNDO_CACHE_GB` sets
+another limit and `0` keeps nothing. Nothing is copied when less than 5 GB would stay free on the disk. Drafts keep
+nothing. You can delete `<run>/.stages/` at any time: it holds no decision, only results.
 
 ## Running at once without confusing the cache
 
@@ -72,6 +98,22 @@ every piece whose source range is unchanged is served from the range cache; only
 computed. The store keeps a small record per entry with its last use and prunes least recently used entries to
 `cache.range_max_gb` (20 GB by default; `rushes cache info`, `rushes cache gc`). Results are handed to a run as hard
 links, so pruning never pulls a file from under it.
+
+## Working files of a project: what goes by itself, and what stays
+
+Two folders of a project hold files that only a running step needs:
+
+- `work/scratch/`: files a step is just making, named after its process. A run that is stopped leaves them behind. The
+  next run removes those whose process is gone before its first step; files of a program that still runs stay.
+- `work/ranges/`: the matte and depth ranges the project was handed. The ones each step's last finished run asked for
+  stay (`work/ranges/used.json` lists them). Of the others the oldest go at the start of a run, until the folder is
+  within `cache.take_ranges_max_gb` (5 GB by default). A range that is wanted again comes from the range cache, or is
+  made again.
+
+The log names what goes before it goes. `rushes cache info <take>` shows both folders for every project of a take, and
+`rushes cache gc <take>` clears what no project needs any more (`--dry-run` only lists it). Neither touches a project
+that is running, a folder no run has worked in, or a file whose name is not one Rushes gives. Before its first step a run also says when it is likely to need more space than the disk has free,
+with both numbers.
 
 ## Remote workers and the cache
 

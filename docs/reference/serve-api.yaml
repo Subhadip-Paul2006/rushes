@@ -5,12 +5,14 @@
 #     (HttpOnly, SameSite=Lax, Path=/; no Secure: plain http on loopback / LAN), so the UI's relative asset, media
 #     and WebSocket URLs work without repeating the token. A page load (Sec-Fetch-Mode: navigate, or Accept text/html)
 #     with a valid ?t= answers 303 to the same URL without t. Every route, the static UI included, needs one of the
-#     three (web-first ruling). Every POST needs Content-Type: application/json (415 otherwise; `{}` for no body).
+#     three (web-first ruling). Every POST needs Content-Type: application/json (415 otherwise; `{}` for no body);
+#     only cancel, pause and resume of a run may come without a body and without it.
 #  2. Take ids are ONE path segment: a folder directly under --root. Profile, stage and media names are single safe
-#     segments too (^[A-Za-z0-9][A-Za-z0-9._-]*$). Anything else is 404 (confinement; nothing is revealed).
+#     segments too (^[A-Za-z0-9][A-Za-z0-9._-]*$; a profile holds no dot). Anything else is 404 (confinement; nothing is
+#     revealed), for a profile name 400.
 #  3. Run control grew: GET /api/runs, POST /api/runs/{id}/cancel|pause|resume, POST /api/takes/{take}/rerun.
-#     Run state is running | paused | done | failed | cancelled (sketch: running | done | failed).
-#  4. POST /run answers 202 (not 200) with {run_id, state, pid}.
+#     Run state is running | paused | checking | waiting | done | failed | cancelled (sketch: running | done | failed).
+#  4. POST /run answers 202 (not 200) with the run (run_id, state, pid and the rest of the Run schema).
 #  5. GET /qa reads out/qa.json: there is no `rushes qa` command (`rushes review` writes files), so it is serve-only.
 #  6. New read-only data for the waveform, words and cut points: /api/takes/{take}/data/{words|edl|peaks}.
 #  7. New media: /media/{take}/{profile}/live/{stage}.jpg (the latest live frame, D1 `frame` events).
@@ -39,23 +41,63 @@
 # 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
 #     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
 # 15. GET /api/takes items carry `sources` (file, role, numbers); /status stays the CLI's `rushes status` envelope.
-#     Media are streamed from disk (Range with 206, multi-range, If-Range / ETag, HEAD); sources are never served.
-# 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan"}.
+#     Media are streamed from disk (Range with 206, multi-range, If-Range / ETag, HEAD); a take's own source files only through the routes of note 19.
+# 18. New project (home page): GET /api/profiles lists the profiles a run can use (name, description; no paths; not
+#     "base"). POST /api/takes {name, exist_ok?} makes one take folder under --root (one mkdir, never through a link;
+#     201, 200 with created false for an existing folder when exist_ok, else 409 locked; "profiles" and "example" are
+#     reserved). GET /api/takes/{take}/files lists its video and audio files (regular files only; hidden names, such
+#     as an upload in progress, never listed) and counts the rest. PUT /api/takes/{take}/upload/{name} streams the
+#     raw body into the take as a new file: Content-Length required (411), at most the server's upload_max (64 GiB by
+#     default, 413), 1 GiB must stay free after the running uploads' full lengths are reserved (507), 2 uploads at once
+#     (429), never overwrites (409), written to a hidden temp file and published with a hard link (else, on Linux, an
+#     atomic no-replace rename; other POSIX systems refuse with a 500 that names the file system; Windows: checked
+#     rename, best effort). The JSON bodies of POST /api/takes and POST /api/takes/example are at most 64 KiB (413). POST /api/takes/example {}
+#     copies the bundled CC0 sample take to <root>/sample-take (501 in an install without it). capabilities.new_take,
+#     upload and example say what is live. GET /api/takes/{take}/data/peaks no longer waits for a master: before a
+#     master or draft exists it draws the take's own audio. data.from (new) is master | draft | source; data.source
+#     stays the file read (out/master.mp4, work/voice.wav or a take file name); 404 "no audio track" when the take
+#     has none.
+# 20. The storyboard (#849): GET /api/takes/{take}/storyboard answers the proposal, the edit log and what the page needs
+#     to play it; the page adds the two up itself (ui/src/lib/storyboard.ts, the same sum as rushes.storyboard.edits)
+#     and draws the video from /media/{take}/@light/... No edit starts a process or renders anything. The edits belong
+#     to the take and go to <take>/edit-log.ndjson; a run does not block them. POST .../approve freezes what the page shows; a run follows that.
+# 19. Source media, so the UI can show a take before any run: GET (and HEAD) /media/{take}/source/{name} streams a
+#     video or audio file directly in the take folder (Range like the master; a regular file opened without following
+#     a link; never anything under _rushes; Content-Type by extension; Cache-Control private, no-store).
+#     GET (and HEAD: the same headers, no body) /media/{take}/source/{name}/poster.jpg?at=<seconds> is one JPEG frame
+#     (at most 1280 wide; default at: 10% of the duration, at most 5 s; a given `at` is cut down to whole seconds; the
+#     query is `at`, not `t`, which is the token; a take keeps at most 24 cached posters), cached as
+#     <take>/_rushes/_posters/<key>.jpg; 404 "no video stream" for an audio file; 503 missing_tool without ffmpeg.
+#     These routes come before /media/{take}/{profile}/...: a profile named "source" has no media URLs.
+#     capabilities.source_media says they are there.
+# 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan", "api",
+#     "api_min", "version"}.
 openapi: 3.1.0
 info:
   title: rushes serve
   version: "1"
   summary: Local API of Rushes for the web UI and the desktop shell.
   description: |
-    Started by `rushes serve [--root DIR] [--port 0] [--host ADDR] [--new-token] [--open]`. Bound to 127.0.0.1 unless --host names
+    Started by `rushes serve [--root DIR] [--port 0] [--host ADDR] [--new-token] [--no-account] [--open]`. Bound to 127.0.0.1 unless --host names
     a private LAN address. Every request carries the session token (Bearer header, `t` query or the `rushes_t_<port>`
     cookie). Host must be the bound address (or localhost on loopback) with the port; a request with an Origin must
-    come from that same origin. No CORS. No network calls, no telemetry.
+    come from that same origin. No CORS. Usage reports are not collected. The internet is
+    used only by requests that say so: signing in to and testing AI services, downloads, /api/updates/check, and /api/hub
+    (shared styles), and by what a run or a question to the agent uses by the profile's choice.
+    A refusal of a /api/hub route carries data.code, a word that does not change: off, closed, unreachable, signed_out,
+    no_key, no_index, expired, blocked, not_listed, not_found, bad_answer, bad_signature, old_index, agent, confirm,
+    not_here (from another device or through a proxy), changed, version_conflict, gone (withdrawn already), removed (taken down by the hub), hub_full, busy, resting,
+    publishing_rests (new versions wait), read_only, account_again (after deleting an account), or the hub's own
+    (hub-api.yaml). data.retry_after is there when the hub said when to come back: seconds. rate_limited, daily_limit and
+    account_again are 429 on any of these routes.
 
     Every JSON answer is the v1 envelope of `rushes ... --json`: {rushes_json: 1, command, ok, data, error, warnings}.
     An endpoint that mirrors a CLI command runs that command's code and returns exactly the envelope it prints.
-    HTTP status follows the envelope: ok 200 (202 for a started run); usage and profile_invalid 400; locked and
-    gate_failed 409; missing_tool 503; not available in this build 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
+    HTTP status follows the envelope: ok 200 (202 for a started run); usage, bad_input and profile_invalid 400; locked and
+    gate_failed 409; missing_tool 503; not available in this build 501; other errors 500. Uploads add 411 (no
+    Content-Length), 413 (too large), 416 (a chunk out of place), 429 (another upload is running) and 507 (not enough
+    free disk space). A JSON body over 64 KiB is 413 on most routes. While the engine is about to stop (POST /api/going)
+    every request that changes something is 503 locked. Guard refusals: 401 (token), 421 (Host),
     403 (Origin), 415 (a POST that is not application/json), 404 (outside the root, or not there).
 servers:
   - url: http://127.0.0.1:{port}
@@ -105,10 +147,50 @@ paths:
               required: [answers]
               properties:
                 answers: {type: object, additionalProperties: true}
+                set: {type: object, description: "capability profile_keys: reviewed keys (rushes.setkeys) written after the answers, each text, a number or a boolean", additionalProperties: {oneOf: [{type: string}, {type: number}, {type: boolean}]}}
       responses:
         "200": {description: "envelope; data has toml and errors", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "415": {$ref: "#/components/responses/Error"}
+  /api/profile/preview:
+    post:
+      tags: [serve]
+      summary: Render a draft comparison frame without saving a profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                profile: {type: string}
+                answers: {type: object}
+                set: {type: object}
+              oneOf:
+                - required: [profile]
+                  not: {required: [set]}
+                - required: [answers]
+      responses:
+        "200": {description: "Envelope containing id and expect_s"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/profile/preview/{id}:
+    get:
+      tags: [serve]
+      summary: Get preview state and picture coordinates for the beforeafter route
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/hardware/live:
+    get:
+      tags: [serve]
+      summary: Sample local and worker devices and list their latest completed stages
+      responses:
+        "200": {description: "Envelope containing at, devices and jobs. Missing measurements are null."}
+        "401": {$ref: "#/components/responses/Unauthorized"}
   /api/profile/save:
     post:
       tags: [serve]
@@ -122,17 +204,688 @@ paths:
               required: [answers]
               properties:
                 answers: {type: object, additionalProperties: true}
-                overwrite: {type: boolean, default: false}
+                set: {type: object, description: "capability profile_keys: reviewed keys (rushes.setkeys) written after the answers, each text, a number or a boolean", additionalProperties: {oneOf: [{type: string}, {type: number}, {type: boolean}]}}
+                overwrite: {type: boolean, default: false, description: "Keep the existing choice unless the source has No AI."}
+                copy_of: {type: string, description: "Source profile. No AI on either side keeps AI off."}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "409": {$ref: "#/components/responses/Error"}
         "415": {$ref: "#/components/responses/Error"}
+  /api/look/video/{name}:
+    put:
+      tags: [cli]
+      summary: "Read the look of a finished video (raw body), as rushes profile suggest <video> --look: {id, rows, cannot, not_read, summary}"
+      description: |
+        The video streams to a private temporary folder, is read on this computer and deleted before the answer. Rows with
+        ask true could not be read well: pick is null until the person answers. The last eight readings stay in memory. At most 8 GiB, or the server's upload limit when that is smaller (413).
+      parameters:
+        - {name: name, in: path, required: true, schema: {type: string}, description: "only its ending is used"}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {schema: {type: string, format: binary}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "411": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "507": {$ref: "#/components/responses/Error"}
+  /api/look/picture:
+    post:
+      tags: [serve]
+      summary: "A still with the words as chosen: {picture}, a data address. take and file: a recording of a project; without them the sample"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string, description: "the reading, from PUT /api/look/video/{name}"}
+                extends: {type: string, default: talking-head}
+                answers: {type: object, description: "row id to the id of a choice, a colour such as #ffcc00, or leave", additionalProperties: {type: string}}
+                take: {type: string}
+                file: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/look/save:
+    post:
+      tags: [cli]
+      summary: "Save a look as a new profile, as rushes profile suggest <video> --look --as NAME: {name, path, open, kept, settings, brand (the parts a brand file of the base profile decides instead)}. A profile that exists is never replaced"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, name]
+              properties:
+                id: {type: string, description: "the reading, from PUT /api/look/video/{name}"}
+                extends: {type: string, default: talking-head}
+                answers: {type: object, description: "row id to the id of a choice, a colour such as #ffcc00, or leave", additionalProperties: {type: string}}
+                name: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/ai:
+    get:
+      tags: [serve]
+      summary: "AI services for a profile's [llm], report only: {profile, own (the profile or one it builds on names its service), here (its own file does), can_choose (a choice can be saved in it), provider, routing: {mode, frames, services, available, pins, jobs}, none, local: {url, model, why, sends, in_use}, providers: [{id, label, sends, key_env, key_set, installed, install, model, in_use}], agents: [rushes doctor agents rows + sends and optional signin, device and terminal flags], agent_terms_issue}. key_set says whether the variable is set, never its value"
+      parameters:
+        - {name: job, in: query, schema: {enum: [copilot]}, description: "Return only {copilot: boolean} for the permitted services and local model. No program is started."}
+        - {name: profile, in: query, required: false, schema: {type: string}, description: "Omit for the default across all profiles."}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/ai/signin:
+    post:
+      tags: [serve]
+      summary: "Run one installed program's own sign-in on the Rushes host. Returns {ok} on exit or timeout. Refresh GET /api/ai for sign-in state."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service]
+              additionalProperties: false
+              properties:
+                service: {type: string, enum: ["cli:claude-code", "cli:codex"]}
+                device: {type: boolean, default: false, description: "Requires both device and terminal on the agent row."}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /api/ai/test:
+    post:
+      tags: [serve]
+      summary: "One short text request to a local server, signed-in program or API provider: {service, ok, sent, message, reply?, profile}. Nothing is sent when the service is not set up (sent false). One test at a time (429)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service]
+              additionalProperties: false
+              properties:
+                service: {type: string, description: "local, cli:claude-code, cli:codex, or a provider id from GET /api/ai"}
+                profile: {type: string, default: talking-head}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /api/ai/choose:
+    post:
+      tags: [serve]
+      summary: "Save a service for one profile or set the default for all profiles. An API needs a model name and a key in the environment. The key stays out of the file."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service]
+              additionalProperties: false
+              properties:
+                profile: {type: string, description: "Save in this profile. Use service inherit to remove its choice."}
+                service: {type: string, description: "none, local, cli:claude-code, cli:codex, or a provider id from GET /api/ai; jobs: a choice per job instead of one service"}
+                model: {type: string, maxLength: 200}
+                jobs: {type: object, description: "only with service jobs, and then without model: all four of mode (local, first, best), frames (boolean), services (list) and pins (job: service, off or auto)"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/studio/shown:
+    get:
+      tags: [serve]
+      summary: "Whether the studio's page has drawn itself since this server started: {shown}. The desktop app asks, because a page can finish loading and stay empty"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "The studio's page says that it is on screen: {shown: true}"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/studio/choices:
+    post:
+      tags: [serve]
+      summary: Read or update project devices for this root or saved profiles for this user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store]
+              properties:
+                store: {enum: [devices, profiles]}
+                values: {type: object, description: Stage devices and optional copilot level by project or saved drafts by profile}
+                migrate: {type: boolean, description: Only fill missing names}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "413": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/setup:
+    get:
+      tags: [serve]
+      summary: "Whether the first run was finished or skipped on this computer (settings.toml exists): {done, first}. first: it was not, and there is no project yet, so the studio opens the setup by itself"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Finish or skip the first run: {done: true}. Writes no choice"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/setup/tools:
+    get:
+      tags: [serve]
+      summary: "List missing tools, download sizes, licences and guides offline"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Start tools install best --yes. Poll the returned run id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "202": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/going:
+    get:
+      tags: [serve]
+      summary: "Everything that stopping this server would end now: {busy, closed, work: [{kind: edit|storyboard|upload|feedback|download|device|other, count}]}. An upload counts for five seconds after it, for the next file"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "closed: true takes no new work (503 to requests that change something) and then answers what still goes on, as GET does; false takes it again, and so do 60 seconds. The desktop app sends it before it stops the engine. Only from the device itself (403)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [closed]
+              properties:
+                closed: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/updates:
+    get:
+      tags: [serve]
+      summary: "Which Rushes runs here and what was last heard about a newer one, offline: {version, build (short commit, empty for a release), system, method: menu|package|installer|pipx|uv|docker|source|pip, how, command, auto, checked (Unix seconds or null), newest, newer, summary, url, notes, why, page (the studio's own script, to notice an old page), here (whether the client is on this device)}. menu: the desktop app updates itself"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Look for a newer release by itself, once a day while the studio is open (off at first); the answer is GET /api/updates's. Only from the device itself (403)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [auto]
+              properties:
+                auto: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/updates/check:
+    post:
+      tags: [serve]
+      summary: "Ask GitHub for the newest release now: GET /api/updates's answer, with why when it could not be reached. auto: only when that is switched on and a day has passed. It installs nothing, and asks nobody when the desktop app updates itself. Only from the device itself (403)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                auto: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/telemetry:
+    get:
+      tags: [cli]
+      summary: "rushes telemetry status --json: {collecting, enabled, sending, why, notice_due, waiting, id}. collecting is false while Rushes has no address to send reports to"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [cli]
+      summary: "Usage reports on or off (enabled), the notice was read (seen), a new random id (reset); the answer is GET /api/telemetry's"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: {type: boolean}
+                seen: {type: boolean}
+                reset: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/telemetry/report:
+    get:
+      tags: [cli]
+      summary: "rushes telemetry show --json: {kind: waiting|last|example, reports: [the exact text of each]}"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/setup/check:
+    post:
+      tags: [serve]
+      summary: "A short test of what is chosen: {rows: [{what, where, state: ok|failed|skipped, text}], estimate: {speed, encoder} or null, edit: {state, where, text, seconds (estimated first cut for ten minutes when measured), cuts, elapsed}, ok}. One at a time (429)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /api/hardware:
+    get:
+      tags: [serve]
+      summary: "This computer's GPUs and CPU and the worker set up by address: {name, address, gpus: [{id, name, memory_gb, backend, usable, why}], gpu: {available, chosen, missing}, cpu: {cores, name, does_text}, worker: {address, name, default_name, machine, memory_gb, state: ok|busy|missing, why, chosen} or null, reserve: run|studio, reserved: {studio, run}, programs: {known, big: [{pid, name, mib}]}}"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Choose the devices Rushes may use and how long the GPU is reserved: writes hardware.* to settings.toml; the answer is GET /api/hardware's. A field left out stays as it is"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                gpu: {type: boolean}
+                worker: {type: boolean}
+                reserve: {type: string, enum: [run, studio]}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/hardware/release:
+    post:
+      tags: [serve]
+      summary: "Give up every GPU reservation on this computer, whoever holds it: {released, kept}. Stops no run and no other program"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers:
+    get:
+      tags: [serve]
+      summary: "Every worker this computer may use (RUSHES_REMOTE_URL first, then the paired ones), asked now: {local, workers: [{id, address, name, default_name, machine, source, version, state (ok, busy, missing, update, off), why, update, checking (it answers, and its graphics card is not known yet), devices: [{backend, name, kind, memory_gb, on}], components: [{name, kind}], both, offer, said}], sharing}. both: each may use the other; state off: its owner does not share it now (why says so); offer: the number to compare while its owner is asked for the other direction; said: what became of that. Never a token"
+      parameters:
+        - {name: only, in: query, schema: {type: string, enum: [paired]}, description: "paired: ask the paired devices only, not the worker of RUSHES_REMOTE_URL"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Pair with the device at address using the code read from its screen (it opens there: Show a code, POST /api/sharing/code on that device), so that each may use the other: {worker, workers, pair: {both, reached}, sharing}. share: true also switches this device's sharing on, as POST /api/sharing does; when this device's firewall has a question first, nothing is sent or paired and the answer is {worker: null, pair: null, sharing} with sharing.firewall saying it. With share: true, Continue sends the sharing.firewall.id shown in this dialog as allow, from this device only (403 otherwise). A changed question is returned first. A boolean allow is refused (400, reload the page). both false: that device runs an older Rushes and paired in one direction; reached false: it could not reach this device just now, null: not tried. Stored only after that computer proved it knows the code (SPAKE2 bound to its certificate). A wrong, expired or used code, a public address or a changed certificate is a 400 that says which"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [address, code]
+              properties:
+                address: {type: string}
+                code: {type: string}
+                share: {type: boolean}
+                allow: {type: string, minLength: 1}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers/search:
+    post:
+      tags: [serve]
+      summary: "Browse local Rushes announcements once without contacting workers. Returns {workers: [{name, address, gpu, memory_gb, version}], note}"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/workers/{worker}/readiness:
+    parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+    get:
+      tags: [serve]
+      summary: >-
+        Check local or a paired computer: whether it is ready and with what (`summary`), its missing parts by what they do
+        (`does`), and the download (`job.state`: waiting, downloading, paused with `need` bytes, done, failed or declined).
+        After a failure, `job.ids` lists the requested parts still missing, in order. Older workers may omit it.
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: >-
+        On loopback: request selected missing parts (`ids`); for the worker `local` also stop the download (`stop`) or
+        remove the graphics filters (`remove`). Send exactly one of the three
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                ids: {type: array, items: {type: string}, minItems: 1, maxItems: 16, uniqueItems: true}
+                stop: {const: true}
+                remove: {const: pytorch}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/sharing/preparation:
+    post:
+      tags: [serve]
+      summary: Allow or decline one request, or (`automatic`) every request of a paired device, also after a restart (loopback only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [automatic]
+                  properties: {automatic: {type: boolean}}
+                - type: object
+                  additionalProperties: false
+                  required: [key, allow]
+                  properties: {key: {type: string}, allow: {type: boolean}}
+                - type: object
+                  additionalProperties: false
+                  required: [stop]
+                  properties: {stop: {type: string, description: The key of the download to stop}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/workers/{worker}/name:
+    post:
+      tags: [serve]
+      summary: "Save a local display name for local (this computer), env (RUSHES_REMOTE_URL) or a paired worker ID. Returns {name}. An empty name restores the default."
+      parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string, maxLength: 60, description: Printable characters only}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers/{worker}/both:
+    post:
+      tags: [serve]
+      summary: "Offer a device this one uses by a pair in one direction to use this one too. Switches this device's sharing on, and asks that device's owner, who has to agree there: {number, state, workers, sharing}. Both screens show the number. number is null and state \"firewall\" when this device's firewall has a question first: nothing was sent"
+      parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers/{worker}/test:
+    post:
+      tags: [serve]
+      summary: "Ask the worker now, sending no footage: {ok, name, memory_gb, message, worker}"
+      parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers/{worker}/device:
+    post:
+      tags: [serve]
+      summary: "Switch one of a paired worker's devices on or off for Rushes: {workers}. It applies to the next run"
+      parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [backend, on]
+              properties:
+                backend: {type: string}
+                on: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/workers/{worker}/remove:
+    post:
+      tags: [serve]
+      summary: "End the pair with a device, both directions: here now, there at once or as soon as it is reachable: {workers}"
+      parameters: [{name: worker, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/sharing:
+    get:
+      tags: [serve]
+      summary: "Others may use this device: {on, address, code, code_s, about, jobs, error, restored, waiting, declined, automatic, preparation, pairs: [{id, name, added, used, both}], paired, asks: [{id, name, address, number, left_s}], firewall: {id, state, text, steps, command, scope, reached, kept_out, permission, undo}, copies: {bytes, files, limit, about}}. both: this device may use that one too; declined: its owner switched sharing off; asks: paired devices whose owner offers the other direction, answered with .../answer. restored: it was on when Rushes closed and was switched on again at this start; waiting: the same, but the address, port, network or the firewall's permission is missing (error or firewall says which) and it is tried again; jobs is how many jobs of paired devices run here now; code is the pairing code to read out while one is open; pairs the devices paired with this one; paired the last new pair, announced, with reached: whether this device could reach that one (null: not tried). firewall.state is open, ask (the person must allow it: on with allow), blocked (a system setting: steps), check (Rushes cannot tell) or null (not looked yet); sharing does not start while it is ask or blocked. firewall.reached: another device has connected since sharing started. permission: Rushes' own Windows rule exists. copies: what the copies of footage from paired devices take on this disk, sharing on or off, and the most they may take now (limit; null: no folder yet)"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [serve]
+      summary: "Switch sharing on (a TLS worker on this device's LAN address that takes pairs) or off (the listener closes): the new state. The choice is kept for the next start (rushes serve and the desktop app) once it is on. With on: true, Continue sends the firewall.id shown on the page as allow. A boolean allow is refused (400, reload the page). If the question changes, Rushes returns it and waits for another answer. Adding the Windows permission or removing it (off with forget) asks for administrator permission on this device only (403 otherwise)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [on]
+              properties:
+                on: {type: boolean}
+                allow: {type: string, minLength: 1}
+                forget: {type: boolean, enum: [true]}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/sharing/code:
+    post:
+      tags: [serve]
+      summary: "Open a new pairing code on this computer while it is shared (the one before closes): the new sharing state. The only way a code opens; nothing on the network can open, replace or close one"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/sharing/copies/clear:
+    post:
+      tags: [serve]
+      summary: "Remove the copies of footage that paired devices sent here, except those in use (loopback only; a paired device has no way to ask for it): the new sharing state with cleared: {freed, removed, kept, kept_files, locked, locked_files, bytes, files, limit, said}, sizes in bytes. kept: a job, an upload or a device's next request uses them; locked: another program holds them open and they go later; said: the same in words. Never touches an original"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/sharing/pairs/{pair}/remove:
+    post:
+      tags: [serve]
+      summary: "Remove a device paired with this one, both directions: its jobs here stop, its connections close, its token is refused, and it is told at once or as soon as it is reachable. The new sharing state"
+      parameters: [{name: pair, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/sharing/pairs/{pair}/answer:
+    post:
+      tags: [serve]
+      summary: "The owner's answer to a paired device that offers the other direction (asks of GET /api/sharing): with allow true each may use the other. The new sharing state"
+      parameters: [{name: pair, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [allow]
+              properties:
+                allow: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
   /api/takes:
     get:
       tags: [serve]
-      summary: "Take folders under --root: [{take, path, videos, profiles, runs: [{profile, outdir, status, master, draft, running}]}]"
+      summary: "Take folders under --root: [{take, path, hidden, videos, profiles, runs: [{profile, outdir, status, master, draft, running, storyboard, name, name_source, title}]}]"
       responses:
         "200":
           description: envelope, command "serve takes"
@@ -143,6 +896,913 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - properties:
                       data: {type: array, items: {$ref: "#/components/schemas/Take"}}
+    post:
+      tags: [serve]
+      summary: "Make a new take folder under --root: {take, path, created}"
+      description: |
+        One mkdir relative to the root, never through a link (a link of that name is 400). The name is one segment
+        (letters, digits, space, '.', '_', '-'; starts with a letter or digit; at most 128; not ending in '.' or a
+        space; not a Windows device name); "profiles" and "example" are reserved (any case). An existing folder is 409
+        locked unless exist_ok is true (then 200, created false); an existing file is always 409. With file, the name
+        of one recording, instead of name: a new project called after it, always one of its own ("beach", "beach 2").
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$"}
+                exist_ok: {type: boolean, default: false}
+      responses:
+        "201": {description: 'envelope, command "serve take new"; data {take, path, created: true}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "200": {description: "the folder was there and exist_ok is true (created false)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "413": {description: "body over 64 KiB", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/takes/example:
+    post:
+      tags: [serve]
+      summary: Open the example interview or the bundled recording
+      description: |
+        With interview set to start, the request waits for the verified download or its cached copy and opens
+        Example interview. If the download fails it opens the bundled recording and adds fallback: true.
+        While start waits, progress returns {done, total} in bytes and cancel stops the download. A cancelled
+        request returns {cancelled: true} without opening either project.
+        An empty object always selects the bundled recording in <root>/sample-take. Existing files are never
+        overwritten. The bundled recording is unavailable when capabilities.example is false (501).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                interview: {type: string, enum: [start, progress, cancel]}
+      responses:
+        "201": {description: 'envelope, command "serve example"; data {take, path, created: true}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "200": {description: "Existing project, progress or cancellation", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "413": {description: "body over 64 KiB", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/profiles:
+    get:
+      tags: [cli]
+      summary: "rushes profile list: [{name, description, level}] (level: how much the studio asks at first, review.level, or \"\"; the profiles a run of this server can use, without base; no paths)"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/profiles/{profile}/explain:
+    get:
+      tags: [cli]
+      summary: "rushes profile explain <profile> --json: [{key, label, about, value, from}] (from ends in [locked] for a key in locks); the style panel's settings"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/history:
+    get:
+      tags: [cli]
+      summary: "rushes profile history <profile> --json: {profile, file, versions: [{n, file, at, reason, path}]}, oldest first"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/restore:
+    post:
+      tags: [cli]
+      summary: "rushes profile restore <profile>@<n> --json: put a kept version of your own profile back (the current file is kept as a version first); a built-in is refused"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [n]
+              properties:
+                n: {type: integer, minimum: 1}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/learn:
+    get:
+      tags: [cli]
+      summary: "rushes profile learn <profile> --takes <the takes under this server's root with a run of it> --json: {rows: [{key, current, proposed, why, rule, evidence, confidence}], blocked_by_lock, rejected, invalid, takes, settled: [{what, about, values}] (questions your answers settled), own (the rows can be written: your own profile, not a built-in)}; writes nothing"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [cli]
+      summary: "rushes profile learn <profile> [--reject K,...] [--write --accept K,... [--as NAME]] [--ask-again WHAT,...]: reject rows (not offered again for the same evidence), write the accepted ones into your own profile (a built-in is refused, name writes a new one built on it), or ask a settled question again; undo: the profile version to restore"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                accept: {type: array, items: {type: string}}
+                reject: {type: array, items: {type: string}}
+                ask_again: {type: array, items: {type: string, enum: [look, sound]}}
+                name: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/notes:
+    post:
+      tags: [cli]
+      summary: "rushes profile notes <profile> [--text T] [--write [--accept K,... | --rows JSON]] --json: style notes mapped onto profile values {phrases, rows: [{phrase, key, label, current, proposed, why, source, sure}], unmapped, unchanged, conflicts, blocked_by_lock, warnings, ai: {state, message}}; sure is false for what a model suggested. With write and rows, exactly those values are written (no phrase is mapped and no model asked again) and saved holds them as read back; without text the profile's style.notes. Writes only with write: true, into your own profile (a built-in is refused). Body at most 64 KB (413), text at most 8000 characters"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                text: {type: string, maxLength: 8000}
+                write: {type: boolean, default: false}
+                accept: {type: array, items: {type: string}, description: "keys to write (empty: every row); the notes are mapped again, so prefer rows"}
+                rows:
+                  type: array
+                  description: "with write: the approved rows, written as they are"
+                  items: {type: object, additionalProperties: false, required: [key, value], properties: {key: {type: string}, value: {type: [string, number, boolean]}, phrase: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/update:
+    post:
+      tags: [cli]
+      summary: "rushes profile update <profile>: what the newest version of the shared style changes and which of your own settings win, {from, to, changes: [{key, label, from, to, yours, yours_wins}], blocked, lines, question, done}; with yes and seen (the version whose changes were shown) it takes that one, or answers 409 changed with data.latest. {current: true} when there is nothing newer"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {yes: {type: boolean, default: false}, seen: {type: integer, minimum: 1}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/back:
+    post:
+      tags: [cli]
+      summary: "Undo an update of a shared style: the version before; everything you changed yourself stays as it is now {style, from, version, done}. Asks no hub"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/remove:
+    post:
+      tags: [cli]
+      summary: "rushes profile remove <profile>: delete a profile that builds on a shared style (a copy stays in its history). Without yes it only says so"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {yes: {type: boolean, default: false}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/profiles/{profile}/publish:
+    post:
+      tags: [cli]
+      summary: "rushes profile publish <profile>. Without seen: exactly what would become public {style, version, file, lock, lock_says_you_set, description, settings, status, left_out: [{key, class, why}], changed_settings, licence, changes, good_for, not_for, seen}. With seen (that hash) and confirm (the style's handle/name, typed by the person), from the studio's own page (an Origin header): publishes exactly that, {page, created, note}. 409 changed when it is no longer the same, 409 version_conflict with data.latest: ask again with base"
+      parameters: [{$ref: "#/components/parameters/profile_path"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {name: {type: string}, changes: {type: string, maxLength: 120}, good_for: {type: string, maxLength: 200}, not_for: {type: string, maxLength: 200}, base: {type: integer, minimum: 0}, seen: {type: string}, confirm: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub:
+    get:
+      tags: [cli]
+      summary: "rushes profile hub: whether shared styles are on here and who is signed in {enabled, address, account_page, has_key, handle, ending (signed out, and the site has not heard of it yet), here (false from another device or through a proxy: then nothing about the account is in the answer), account (false with --no-account), profiles, back: {profile: the version an update can be undone to}, shared: {profile: {style, version} published from this computer}, signin: {state: waiting|confirm|done|failed, code, link, handle, message, why, offline} or null, look: the quick look there is (GET /api/hub/looks/{id}) or null}. Asks nobody. Never the sign-in itself"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [cli]
+      summary: "Switch shared styles on the internet on or off ([hub] enabled in settings.toml)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [enabled], properties: {enabled: {type: boolean}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/hub/styles:
+    get:
+      tags: [cli]
+      summary: "rushes profile search: {styles: [card], page, more, copy_of}. A card has facts (a few settings with their values, for a line in words), poster and clip (whether to ask for one). copy_of is the date of the copy on this computer when the hub could not be asked, else null; list_old is the date of the signed list when no newer one came for three days, else null. drawn on a card: what it is drawn from while it has no sample. With shelves=1 (alone, for the first page of everything) also shelves: [{id: featured or a kind, styles, more}], never an empty one, and a style on one of them"
+      parameters: [{name: shelves, in: query, schema: {const: "1"}}, {name: q, in: query, schema: {type: string, maxLength: 200}}, {name: kind, in: query, schema: {enum: [camera, screen, narrated, vertical]}}, {name: pace, in: query, schema: {enum: [tight, natural, loose]}}, {name: screen, in: query, description: "sorted out by this server, which reads on until some fit; page in the answer is the last one read", schema: {enum: [wide, upright, square]}}, {name: sort, in: query, schema: {enum: [best, new, name], default: best}}, {name: page, in: query, schema: {type: integer, minimum: 1, maximum: 50}}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}:
+    get:
+      tags: [cli]
+      summary: "rushes profile look: the card with good_for, not_for, licence, versions, ratings, aspects, poster and clip (whether there is one), videos (links the author gave: [{title, url, site}]), yours (your profiles that build on it), your_versions, measured (numbers measured on the preview), used {videos, tried, version} (your own use of it, known on this computer only; version is the one a rating of yours is about: the newest of the one you tried last, the ones you have and the ones you finished a video with; 0 when that is not known) and takes {writing, rating_kind, videos} (what the hub takes now)"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/poster.jpg:
+    get:
+      tags: [media]
+      summary: "The style's preview picture, fetched by this server, compared with the hub's signed list and painted again as a JPEG. 404 when that version has none"
+      parameters: [{$ref: "#/components/parameters/hub_version"}, {$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      responses:
+        "200": {description: the picture, content: {image/jpeg: {}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/clip.mp4:
+    get:
+      tags: [media]
+      summary: "The style's preview clip (MP4, at most 8 MB), fetched by this server, compared with the hub's signed list and passed on with Range support. 404 when that version has none"
+      parameters: [{$ref: "#/components/parameters/hub_version"}, {$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}, {$ref: "#/components/parameters/range"}]
+      responses:
+        "200": {description: the clip, content: {video/mp4: {}}}
+        "206": {description: a part of the clip}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "416": {description: not a part of the clip}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/compare:
+    post:
+      tags: [cli]
+      summary: "What the style does differently from a profile of this computer {with, version, changes: [{key, label, about, from, to}], works_best_with, not_carried, settings: [{key, label, about, value, usual}], facts, drawn, gone}. Made from the style's file and lock: settings is all that the installed style does differently from the built-in one it builds on, facts and drawn are the settings of a card as they really are, gone names what this Rushes no longer has. version: the one the page shows, else the newest. It fetches and checks the style, and stores nothing of it"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [with], properties: {with: {type: string}, version: {type: integer, minimum: 1}}}}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/comments:
+    get:
+      tags: [serve]
+      summary: "What people say about it, the oldest first {comments: [{id, handle, author, text, at, replies}]}. handle and text are null for a comment that is gone but was answered"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [serve]
+      summary: "Comment, or answer a comment (reply_to), in your name and public {comments}"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [text], properties: {text: {type: string, maxLength: 1000}, reply_to: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/comments/{id}/remove:
+    post:
+      tags: [serve]
+      summary: "Delete a comment of yours. Its answers stay"
+      parameters: [{name: id, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9_-]{1,80}$"}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/people/{handle}:
+    get:
+      tags: [serve]
+      summary: "The styles of one person {handle, styles: [card], page, more, copy_of}"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {name: page, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 1}}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/get:
+    post:
+      tags: [cli]
+      summary: "rushes profile get: author, version, licence and what it changes in words {changes: [{key, label, about, value, usual}], notes, lines, question, done}. With yes it writes a profile of yours that builds on it; it never replaces one. yes needs seen or version (400 without); 409 changed with data.latest when the version that was seen is not the newest any more, and then nothing is done"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {version: {type: integer, minimum: 1, description: "this very version, chosen on purpose"}, seen: {type: integer, minimum: 1, description: "the version the person was shown: 409 changed when it is not the newest any more"}, name: {type: string}, yes: {type: boolean, default: false}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/fork:
+    post:
+      tags: [cli]
+      summary: "rushes profile fork: as get, but all values are copied and later versions do not reach it"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [name], properties: {version: {type: integer, minimum: 1, description: "this very version, chosen on purpose"}, seen: {type: integer, minimum: 1, description: "the version the person was shown: 409 changed when it is not the newest any more"}, name: {type: string}, yes: {type: boolean, default: false}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/look:
+    post:
+      tags: [serve]
+      summary: "A quick look: the first 30 seconds of a project drafted in this style, in the cache folder of this computer {id, style, take, state: running|done|failed|stopped, step, part, seconds, started, error: {message, fix} or null}. The project is only read, no list of runs has it, and it ends the look before it. It needs seen or version, as get does"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [take], properties: {take: {type: string}, version: {type: integer, minimum: 1, description: "this very version, chosen on purpose"}, seen: {type: integer, minimum: 1, description: "the version the person was shown: 409 changed when it is not the newest any more"}}}}}}
+      responses:
+        "202": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/looks/{id}:
+    get:
+      tags: [serve]
+      summary: "How that look is getting on, in the same form. data.code no_look: it is over, or another one began"
+      parameters: [{name: id, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{12}$"}}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/hub/looks/{id}/stop:
+    post:
+      tags: [serve]
+      summary: "End it and delete what was made; also fine when it is over already"
+      parameters: [{name: id, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{12}$"}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false}}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/hub/looks/{id}/video.mp4:
+    get:
+      tags: [media]
+      summary: "The look once it is done, with Range support"
+      parameters: [{name: id, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{12}$"}}, {$ref: "#/components/parameters/range"}]
+      responses:
+        "200": {description: the video, content: {video/mp4: {}}}
+        "206": {description: a part of it}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/hub/saved:
+    get:
+      tags: [serve]
+      summary: "The styles somebody keeps for later, the last one first {styles: [card]}. From this computer only; asks no hub"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [serve]
+      summary: "Keep a style, or take it out {styles: [card]}. Nobody is told; the hub is asked for the style only when this server has not shown it since it started"
+      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [style, saved], properties: {style: {type: string}, saved: {type: boolean}}}}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/try:
+    post:
+      tags: [cli]
+      summary: "rushes profile try: start a draft of one take with the style {run_id, state, profile, style, notes}; installs no profile. The draft is /media/{take}/{profile}/draft. It needs seen or version, as get does"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [take], properties: {version: {type: integer, minimum: 1, description: "this very version, chosen on purpose"}, seen: {type: integer, minimum: 1, description: "the version the person was shown: 409 changed when it is not the newest any more"}, take: {type: string}}}
+      responses:
+        "202": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/rating:
+    post:
+      tags: [cli]
+      summary: "rushes profile rate, in your name and public. Without version it is about used.version of the style, else the newest there is (the command does not look at finished videos and says the version before it asks)"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [stars], properties: {version: {type: integer, minimum: 1}, stars: {type: integer, minimum: 1, maximum: 5}, aspects: {type: object, additionalProperties: {enum: [well, so-so, badly]}}, good: {type: string, maxLength: 500}, better: {type: string, maxLength: 500}, used_for: {enum: [camera, screen, narrated, vertical]}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/rating/remove:
+    post:
+      tags: [serve]
+      summary: "Take your rating back"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/report:
+    post:
+      tags: [cli]
+      summary: "rushes profile report: for the people who run the hub"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [reason], properties: {version: {type: integer, minimum: 1}, reason: {enum: [harmful, harassment, impersonation, private, spam, broken, other]}, note: {type: string, maxLength: 1000}, type: {enum: [style, comment, rating], default: style}, id: {type: string, description: of the comment or rating}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/describe:
+    post:
+      tags: [serve]
+      summary: "Change what people read about a style of yours without a new version; what is not named stays. videos is the whole list, only where the hub keeps such links (takes.videos)"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, properties: {good_for: {type: string, maxLength: 200}, not_for: {type: string, maxLength: 200}, videos: {type: array, maxItems: 6, items: {type: object, additionalProperties: false, required: [title, url], properties: {title: {type: string, maxLength: 100}, url: {type: string, maxLength: 300}}}}}}}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/styles/{handle}/{name}/withdraw:
+    post:
+      tags: [cli]
+      summary: "rushes profile withdraw: take a style of yours, or one version, out of the hub. Without yes it only says so"
+      parameters: [{$ref: "#/components/parameters/hub_handle"}, {$ref: "#/components/parameters/hub_name"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {version: {type: integer, minimum: 1}, yes: {type: boolean, default: false}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/updates:
+    get:
+      tags: [cli]
+      summary: "rushes profile update without a name: {profiles: [{profile, style, version, newest (null: no longer on the hub, 0: cannot be told now), blocked}]}"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/account:
+    get:
+      tags: [serve]
+      summary: "Ask the site whether it still knows the sign-in: {handle, may_write, why_not: null or {code, message}, since}. signed_out when it does not. Only from the computer the server runs on (403 not_here)"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/signin:
+    post:
+      tags: [cli]
+      summary: "rushes profile sign-in: {state, code, link, handle, message, why, offline}. Show both; the person opens link in a browser. This server waits for the answer: poll GET /api/hub"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/hub/signin/answer:
+    post:
+      tags: [serve]
+      summary: "Whether the account the site named (signin.state confirm, signin.handle) is the person's own. Nothing is saved before yes. No ends the sign-in, also one that still waits, and gives it back. The answer is GET /api/hub"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: ["yes"], properties: {"yes": {type: boolean}, handle: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/hub/signout:
+    post:
+      tags: [cli]
+      summary: "rushes profile sign-out: end the sign-in, here and on the hub {signed_out, told}: `told` is false when the hub could not be asked"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/room:
+    get:
+      tags: [serve]
+      summary: "The free space where the project is kept: {free (bytes), low (less than 5 GiB)}"
+      parameters: [{$ref: "#/components/parameters/take"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/start:
+    get:
+      tags: [serve]
+      summary: "What a project is before its first storyboard: {take, name, named: person|file|folder, style, shape: wide|upright|null, length: seconds|0|null, about}"
+      description: |
+        Kept in the take (_rushes/start.json), so a reload or another device shows the same. Making the storyboard or
+        starting a run hands the choices on: shape and length become the video's own settings in edits.json, the words
+        its brief in the edit log.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [serve]
+      summary: "Save some of these choices; the others stay. null takes one back"
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: {type: [string, "null"], maxLength: 120}
+                style: {type: [string, "null"], description: a profile's name}
+                shape: {enum: [wide, upright, null]}
+                length: {type: [integer, "null"], description: "about this many seconds, 10 to 3600; 0: as long as it needs"}
+                about: {type: [string, "null"], maxLength: 2000, description: what the video should be, in the person's words}
+                likely: {type: array, items: {enum: [style, shape, length]}, description: which of these a page worked out by itself; a field sent without it counts as picked by the person}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/discard:
+    post:
+      tags: [serve]
+      summary: "Remove a project that never got a recording: {take, removed}. Refused (400) as soon as anything else is in it, or while a recording is on its way. mine: the marks of uploads that the asker itself gives up"
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, additionalProperties: false, properties: {mine: {type: array, items: {type: string}}}}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/speech:
+    get:
+      tags: [serve]
+      summary: "The speech model a profile needs: {state: ready|missing|downloading|failed|none, name, size, done, total, left, message, tools, transcript, one, transcript_problem}. With a take, one says whether exactly one recording has sound. transcript names the .srt or .vtt in use and transcript_problem explains why a supplied file cannot be matched. tools: what this computer lacks altogether, in words, else empty"
+      parameters:
+        - {name: profile, in: query, schema: {type: string}}
+        - {name: take, in: query, schema: {type: string}, description: a transcript beside the recording makes the model unnecessary}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [serve]
+      summary: "Fetch the speech model, or stop fetching it; what has arrived is kept. The answer is GET's"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                profile: {type: string}
+                stop: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/takes/{take}/files:
+    get:
+      tags: [serve]
+      summary: "The video and audio files directly in a take folder: {take, path, files: [{name, size, mtime, kind, mark?}], other}"
+      description: |
+        kind is video | audio. Unchanged uploads include the content mark supplied with the file.
+        Regular files only (links and folders left out). Hidden names (an upload in progress
+        is .<name>.<hex>.part) are never listed or counted. other counts the remaining visible files. Works for an
+        empty folder (GET /api/takes lists a take only once it has a video or a run). 404 for an unknown take or a
+        take folder that is a link.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/name:
+    post:
+      tags: [serve]
+      summary: "Rename a project (a run folder): rushes project rename. {take, profile, name, source, title, untitled}"
+      description: |
+        A project's display name is the name given here (stored in the run folder's project.json; it wins over every
+        later automatic title), else the finished video's title (out/meta.json snippet.title, from the package stage),
+        else the take folder's name (untitled). name null or blank drops the manual name. At most 120 characters,
+        one line.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile]
+              properties:
+                profile: {type: string}
+                name: {type: [string, "null"]}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/delete:
+    post:
+      tags: [serve]
+      summary: "Delete projects of a take: rushes project delete. {take, dry_run, permanent, bytes, projects: [{profile, name, bytes, trash_id, expires}]}"
+      description: |
+        Moves each run folder (_rushes/<profile>) into the take's trash (_rushes/.trash/<trash_id>), restorable for 7
+        days (POST /restore); then it is deleted (rushes serve empties expired entries at start and hourly; also
+        rushes project trash --empty). The take's footage, edits.json and feedback.json are never touched; links are
+        removed, never followed. bytes is the disk space the projects take (freed for good once the trash empties, or
+        now with permanent). dry_run only reports. A running project (this server's run, from the moment it is
+        accepted, or any process holding the run lock) is 409 locked and nothing is moved; a run of a project being
+        deleted is 409 locked until the delete ends. Any failure (a move, a trash record) puts every project back.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                profiles: {type: array, items: {type: string}, minItems: 1, maxItems: 64}
+                profile: {type: string, description: "one project (instead of profiles)"}
+                dry_run: {type: boolean, default: false}
+                permanent: {type: boolean, default: false, description: "delete now: no trash, no undo"}
+                hide: {type: boolean, default: false, description: "also remove the take's card from the project list (POST /hide undoes it); the response has hidden: true"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/hide:
+    post:
+      tags: [serve]
+      summary: "Remove a take's card from the project list, or bring it back: rushes project hide|unhide. {take, hidden, changed}"
+      description: |
+        The take is recorded as hidden in Rushes' own index (hidden-takes.json under the user's config folder), never in
+        the take folder: the footage, the runs and every file stay exactly as they were. GET /api/takes keeps listing a
+        hidden take with hidden: true, so a client can offer a Hidden filter. Idempotent: changed says whether anything
+        moved.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                hidden: {type: boolean, default: true, description: "false brings the card back"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/restore:
+    post:
+      tags: [serve]
+      summary: "Undo a delete: rushes project restore. {take, profile, trash_id, name, source, title, untitled}"
+      description: 409 locked when a run folder of that profile exists again, or a run of it is live; no run of the
+        profile starts while the restore is under way.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string, description: the trash_id the delete returned}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/trash:
+    get:
+      tags: [serve]
+      summary: "Deleted projects still in the trash under --root: rushes project trash. {trash: [{take, trash_id, profile, name, bytes, trashed_at, expires, expired}], days}"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/takes/{take}/upload/{name}:
+    get:
+      tags: [serve]
+      summary: "How far a resumable upload got: {take, file, offset, done}; send the rest from offset. With mark also there: the name under which this very file was sent before"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: mark, in: query, schema: {type: string, pattern: "^[0-9a-f]{8,64}$"}}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$"}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "409": {$ref: "#/components/responses/Error"}
+    put:
+      tags: [serve]
+      summary: "Upload one video or audio file into a take folder (raw body): {take, file, size}"
+      description: |
+        The body is the file, any Content-Type. name is one segment like a take name, ending in a video or audio
+        extension. The body streams to a hidden temp file (O_EXCL, no link followed, mode 0644), is fsynced and gets
+        its name with a hard link, so an existing file is never replaced (409; Windows and file systems without hard
+        links: a checked rename, best effort). A body longer or shorter than Content-Length is 400; the temp file is
+        removed on every failure.
+
+        Resumable (capability upload_resume): with Content-Range "bytes S-E/T" the body is bytes S..E of a T-byte
+        file, appended to a hidden .<name>.resume (no link followed, expires after seven days without writes). It answers 202 {take, file, offset, size}
+        until the last chunk, which publishes the file (201). A chunk that does not start where the upload is gets
+        416 (the message says the byte to send from); what arrived before a dropped connection is kept, so GET of
+        this URL says where to go on from. mark tells one file from another of the same name: each has a hidden part of
+        its own (.<name>~<mark>.resume), so two recordings are never joined into one.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: mark, in: query, schema: {type: string, pattern: "^[0-9a-f]{8,64}$"}}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$"}}
+        - {name: Content-Length, in: header, required: true, schema: {type: integer, minimum: 0}}
+      requestBody:
+        required: true
+        content: {application/octet-stream: {schema: {type: string, format: binary}}, "*/*": {schema: {type: string, format: binary}}}
+      responses:
+        "201": {description: 'envelope, command "serve upload"; data {take, file, size}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "202": {description: 'a chunk of a resumable upload arrived; data {take, file, offset, size}', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "416": {description: "the chunk does not start where the resumable upload is", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "411": {description: "no Content-Length (a chunked body is refused)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "413": {description: "larger than the server's upload limit (64 GiB by default)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "429": {description: "another upload is running (2 at once per server)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "507": {description: "the upload would leave less than 1 GiB free on the take's disk", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
   /api/takes/{take}/status:
     get:
       tags: [cli]
@@ -150,7 +1810,14 @@ paths:
       description: Without `profile`, P is the profile of this server's newest running run for the take, else its most recently modified run folder, else `talking-head`.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
-        "200": {$ref: "#/components/responses/Envelope"}
+        "200":
+          description: "envelope; data is the typed pipeline state, including the dependency graph and live placement; publish_outdated {why, fix, run?} only when the title, the description, the chapters, the captions or the thumbnails do not belong to the finished video; shorts_outdated, the same shape, only when the Shorts do not belong to it; publish_waits, the same shape, only when changes of the edits are not in the finished video yet"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: {data: {$ref: "#/components/schemas/Status"}}
         "400": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/run:
@@ -184,7 +1851,8 @@ paths:
                 stage: {type: string, description: one of `rushes stages`}
                 set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
                 no_signoff: {type: boolean}
-                signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
+                signoff: {const: true, description: "Ask after the cut and before rendering. Do not combine with no_signoff."}
+                storyboard: {enum: [ask, auto], description: "who approves the storyboard before anything heavy starts (review.storyboard): a person, or the profile"}
       responses:
         "202": {$ref: "#/components/responses/RunStarted"}
         "400": {$ref: "#/components/responses/Error"}
@@ -220,7 +1888,7 @@ paths:
   /api/runs/{run_id}/cancel:
     post:
       tags: [serve]
-      summary: SIGTERM to the run's process group (the open stage ends with error `interrupted`), SIGKILL after 5 s
+      summary: SIGTERM to the run, which ends its own programs (the open stage ends with error `interrupted`), SIGKILL to its process group after 5 s
       parameters: [{$ref: "#/components/parameters/run_id"}]
       responses:
         "200": {description: "the run, state cancelled", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
@@ -267,10 +1935,21 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "400": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/style-match:
+    get:
+      tags: [cli]
+      summary: "rushes style-match <take> --profile P --json: {score, targets: [{metric, value, tolerance, measured, direction, keys}], measured, unmeasured, pack, has_look, look?} (rebuilds the review pack it measures)"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: look, in: query, required: false, schema: {enum: ["1"]}, description: "also read the finished video again and compare it with the look the profile was made from (some seconds)"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/feedback:
     get:
       tags: [cli]
-      summary: rushes feedback show <take> (the take's feedback.json; an empty document when there is none)
+      summary: "rushes feedback show <take> (the take's feedback.json; an empty document when there is none), and rev: which version of the file that is"
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
@@ -283,7 +1962,9 @@ paths:
         each id once, each decision against the run's current review pack (work/draft/review.json, when there is one:
         the id exists, the action and fields suit its section, overlay params are reviewed keys of their owner),
         move framing params, and the top-level `profile`: SAFE_SET_KEYS only, values valid for the profile schema.
-      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+        With `rev` (from GET) nothing is written when another version was saved since: 409, `data.code` is `changed`.
+        The answer has the new `rev`.
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}, {name: rev, in: query, schema: {type: string}}]
       requestBody:
         content:
           application/json:
@@ -291,6 +1972,7 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/feedback/apply:
     post:
       tags: [cli]
@@ -299,17 +1981,430 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: {type: object, properties: {force: {type: boolean}, dry_run: {type: boolean}}}
+            schema:
+              oneOf:
+                - type: object
+                  properties:
+                    force: {type: boolean}
+                    dry_run: {type: boolean, description: "write nothing; `effect` says what applying makes again and about how long"}
+                    feedback: {type: object, description: "with dry_run: these decisions instead of the saved file"}
+                    during: {type: boolean, description: "while a run of the profile works: the run picks the saved decisions up (202, `waiting`: {id, kind, say, state}; GET .../live says when they are applied, or why not)"}
+                    profile: {type: string}
+                  additionalProperties: false
+                - type: object
+                  description: Apply or undo one decision from the current co-pilot report without applying the pending feedback file.
+                  required: [copilot, action]
+                  properties:
+                    copilot: {type: object, required: [id, rev, action]}
+                    action: {enum: [apply, undo]}
+                  additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "202": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/feedback/parse:
+    post:
+      tags: [cli]
+      summary: "rushes feedback parse <take> --text T [--at S] [--id ID] [--propose]: a typed direction as proposed changes {understood, via, changes: [{decision | profile, say, stage, t}], message, effect}; writes no feedback or edits, only the review pack it reads (work/draft/review.json, as GET review-pack does). Body at most 64 KB (413), text at most 2000 characters, at a finite number of seconds, 0 or more"
+      description: >-
+        The optional effect estimates changed steps using past timings. The time can be unknown.
+        Use signoff for the next approval stop or no_signoff for the full run.
+        A small deterministic parser understands longer or shorter by N seconds, remove this, put this back and moving
+        the camera or the captions to a place, about the selected decision (id) or the playhead (at, output seconds).
+        A named place for the captions becomes the nearest line there that stays clear of faces; one that would cover
+        a face comes back with understood false and refused true, and message names the places that work.
+        With propose, what it does not understand goes to the profile's language model ([llm]); without one, message
+        says it was NOT applied.
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties: {text: {type: string}, at: {type: number}, id: {type: string}, propose: {type: boolean}, signoff: {type: boolean}, no_signoff: {type: boolean}}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "400": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard:
+    get:
+      tags: [serve]
+      summary: "The storyboard of a take and profile: {state: none|ready, problem?, stamp, making, rev, newest, board, words, captions, files, log, approval, strategy, pictures, offers}"
+      description: |
+        board is the proposal (rushes.storyboard/1) the person works on: the one an entry storyboard/<profile> of the log
+        names, else the newest. newest is the newest proposal's rev; when it differs from rev a better version waits and
+        ?rev= fetches it. Every version answered is kept in work/storyboard/boards/<rev>.json. words: part id ->
+        {words: [[text, t0, t1]], before, after, no_start?, no_end?: [[time, why]] where it has no clean start or end}; captions: part id -> [[t0, t1, text, [when each word starts]]], both in seconds of the recording. type: the words set
+        large, when the style has them; scenes: the drawn scenes.
+        files: recording -> {key, kind, duration, width, height, fps, voice, light: [bool per 30 s piece]}, key for
+        /media/{take}/@light/{key}; a found picture also has found: true and source: {maker, terms, url, page, credit}. log: {start, operations} of rushes.edit_log/1. With ?stamp= of the last answer an
+        unchanged storyboard is {same: true, stamp, making}. making: null, or {state: running|done|failed|stopped,
+        step: files|reading|sketch-pictures|read|sketch|story|done, started, files: [{name, kind, duration, words,
+        pictures}], improved, problems, error}. approval: {state: none|approved|changed, seen, at, by: person|agent|profile,
+        changes: [{id, n, title, what: changed|added|removed|unsupported, why?}]}; unsupported: the full words of the
+        recording do not say what the part says, with why. seen is the version shown, for POST .../approve.
+        strategy: {decisions, ask: {hands-off, guided, hands-on: [decision id]}, rest, again, unfit}: what is decided for
+        the whole video (src/rushes/storyboard/strategy.py). A decision is {id, about, ask, depends, state:
+        open|decided|handed|known, by, chosen, why, options: [{id, label, why, recommended, set, touches, seconds, keeps,
+        loses, show, hear}], handed, clear, ...}. set, handed ("You decide") and rest ("Decide the rest for me") are changes to
+        send to .../edits as they are; offer: {what, times, keys, own, name}|null: ask once whether this answer goes into
+        the profile (POST /api/profiles/{profile}/learn); again: a new brief is worth making the storyboard again for.
+        pictures: every file that can be laid over a part, [{file, kind: clip|still, seconds, of: this take|the style,
+        fit?: {run?: [[share of the clip, year]], read?, at_s?, window?, cumulative?, layout?: screen|screen+cam},
+        fits?: [{insert, phrases: [[word]], fit}], looked?}]. fit decides which part of a clip shows and whether the speaker stays
+        over it. read: the years were read in its picture; looked: its picture was looked at for years. fits is there where several inserts of the style show one file: for each picture the insert it names holds,
+        else the one whose phrase its first words are, else fit. words[<part>].times: the times named there, [[second, sentence start, sentence end, first
+        year, last year]], 9999 is now. speaker: whether the speaker can stay over a clip.
+        offers: pictures the storyboard could show and does not (src/rushes/storyboard/offers.py), [{id, of:
+        style|folder, file, kind, part, n, word, from, hold, seconds, instead, set}]. set is what taking it sends to
+        .../edits, empty where it has no part yet or no time to be seen; offers/<id> {left: true} leaves it out.
+        board.beats[].seen is what shows now: a clip the words placed starts where it fits them in the part as it is.
+        board.beats[].proposed: what was first proposed, where somebody chose pictures or a clip starts elsewhere now.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: rev, in: query, schema: {type: string, pattern: "^[0-9a-f]{8}$"}}
+        - {name: stamp, in: query, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/edits:
+    post:
+      tags: [serve]
+      summary: "Append edits to the take's edit log, all or none: {operations: [every operation the page did not know], total}"
+      description: |
+        In process, also while a run holds the take. Entries: beats/<id>/keep {keep}, beats/<id>/start {t0},
+        beats/<id>/end {t1} (inside the part's own times), order/<id> {rank}, title (text, at most 120 characters),
+        beats/<id>/camera {camera: push-in|still}, beats/<id>/seen {seen: {kind, file, from, hold, start, layout, insert, placed, more: [the
+        pictures after it]} or {kind: filmed}}, beats/<id>/fit {fit: {<file>: {seconds, fit, fits?}}, free?} (what decides which part of
+        each clip shows, as in pictures; only the server writes it; an empty fit: the style said something before and does not any more), beats/<id>/type@<ms> {type: a change to the large words}, offers/<id> {left: true},
+        sound {music, place}, brief (text, at most 2000 characters), strategy/<decision> {choice, by: person|rushes} and
+        storyboard/<profile> {rev}. A change is {entry, to} or {entry, drop: true}. An operation has set, or undo naming an earlier operation; redo is an undo of the
+        undo. Who and when are written by the server, and so are two things an edit asks for besides itself: beats/<id>/fit of a
+        part it shortens, lengthens or lays clips on, or that another version of the storyboard shows, with seen.placed (words: the words chose the part of the clip, and from
+        is then worked out; hand: a person did. Leave it out when you send another from, and the server decides), and offers/<id> for a picture it took off. The answer has them. A refused edit (400, message in plain words) leaves the log
+        unchanged. The edit is at most 64 KiB (413). With table=1 the body can hold up to 5 MiB including the new table.
+        Send the table beside operations. It must match the file and checksum of a picture in this edit.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: table, in: query, schema: {type: integer, enum: [1]}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operations]
+              properties:
+                table: {type: object, properties: {name: {type: string}, text: {type: string}, base64: {type: string}}}
+                seen: {type: integer, minimum: 0, description: "how many operations the page has"}
+                operations:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [op]
+                    properties:
+                      op: {type: string, pattern: "^[A-Za-z0-9_-]{1,64}$"}
+                      say: {type: string, maxLength: 200}
+                      undo: {type: string}
+                      needs: {type: array, items: {type: string}}
+                      set:
+                        type: array
+                        items:
+                          type: object
+                          required: [entry]
+                          properties: {entry: {type: string}, to: {}, drop: {const: true}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/make:
+    post:
+      tags: [serve]
+      summary: "rushes storyboard make in the background: {making} (202); stop: true ends it"
+      description: One per take and profile at a time; asked again while one is going, the answer is that one. Nothing is rendered.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {profile: {type: string}, stop: {type: boolean}, silent: {type: boolean, description: nobody speaks in the recordings, so no speech model is fetched first}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "202": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/numbers:
+    post:
+      tags: [serve]
+      summary: "How numbers from a table would look on a part: {entry, row, drop, scene, by, why, tables}; no edit is written"
+      description: |
+        Send a new table with each preview. Rushes returns its name as file and keeps nothing until the edit is saved.
+        Use {name, base64} for the original bytes, {name, text} for text or {text} for a paste. A column of tables with asks has a number that can be read in two ways: send decimal ("." or ",") with text,
+        or in data. found names the columns a picture takes when nobody does (x, y, lat, lon). A table with letters has a name that can: send letters, one of its keys, the same way.
+        entry is the picture that is changed: it keeps the words it stands on. With part and
+        data (a document, docs/stages/data-pictures.md) or text (a request in words, for file) the picture is drawn once: scene is
+        what GET .../storyboard gives under scenes, and row is what to save as entry with POST .../storyboard/edits, dropping
+        drop. word and until limit the words it stands on. by says who wrote the document: person, rules or model. 400 says in
+        words why it cannot be shown.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: profile, in: query, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                part: {type: string}
+                file: {type: string}
+                text: {type: string, maxLength: 2000}
+                data: {type: object}
+                word: {type: string}
+                until: {type: string}
+                entry: {type: string}
+                decimal: {type: string, enum: [".", ","]}
+                letters: {type: string}
+                table: {type: object, properties: {name: {type: string}, text: {type: string}, base64: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/approve:
+    post:
+      tags: [serve]
+      summary: "The person approves the storyboard the page shows: {approved, at, parts}; withdraw: true takes it back"
+      description: |
+        seen is approval.seen of GET .../storyboard; when the storyboard changed since, nothing is approved (400). The
+        approved parts are frozen in <run>/storyboard.json and the next run follows them. An agent approves with `rushes storyboard approve`, where the person allows it, and is
+        recorded as the one who did.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {profile: {type: string}, seen: {type: string, pattern: "^[0-9a-f]{8}$"}, withdraw: {const: true}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/page:
+    post:
+      tags: [serve]
+      summary: "Open a public web page to show it: {id, title, address, day, width, height, lines, frame, area, notices, notice_left, cut_off, note}"
+      description: |
+        The page is fetched once, with the limits of the source cards (no sign-in, public addresses only, 5 MB per answer, 15 MB
+        and 30 s in all; Linux), and kept in the project. Its picture is GET /media/{take}/@page/{id}.jpg. lines are the lines
+        of text, {text, box, area}: box in the page's pixels, area the part to show around it. fresh opens it again; page in
+        place of address gives one that was opened before. notice_left: a cookie notice may still be in the picture; cut_off: the
+        page is longer than what is kept (12,000 pixels) or scrolls inside a box of its own. Nothing in the storyboard changes. 400 with one sentence when the page cannot be shown.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                address: {type: string}
+                page: {type: string, pattern: "^[0-9a-f]{16}$"}
+                look: {enum: [dark, light]}
+                fresh: {type: boolean}
+                profile: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/page/own:
+    put:
+      tags: [serve]
+      summary: "A screenshot of your own as the body (PNG, JPEG, WebP, at most 40 MB) in place of a page that cannot be opened"
+      description: |
+        address is kept with it. One that would be refused is left out, and note says so.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: address, in: query, schema: {type: string}}
+        - {name: look, in: query, schema: {enum: [dark, light]}}
+        - {name: profile, in: query, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/storyboard/page/shot:
+    post:
+      tags: [serve]
+      summary: "Cut the chosen part of an opened page for the video: {file, kind, address, day, area, line, sharp}"
+      description: |
+        page is the id of .../storyboard/page, area [x, y, width, height] in the page's pixels, line the number of the line to
+        mark (0 is the first). The picture is drawn again from what was kept, as sharp as the video needs, into the project's
+        folder pages/. Show it with POST .../storyboard/edits as a still by its file name.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [page]
+              properties:
+                page: {type: string, pattern: "^[0-9a-f]{16}$"}
+                area: {type: array, items: {type: number}, minItems: 4, maxItems: 4}
+                line: {type: integer, minimum: 0}
+                profile: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/footage:
+    get:
+      tags: [serve]
+      summary: "Find footage (#1100): {private, asked: [{id, name, site, kinds}], words, seconds, coming}. Asks nobody"
+      description: |
+        words: what to search with for ?part=<id>, from what is said there. coming: the file on its way or the last one,
+        {id, part, state: coming|stopping|done|failed|stopped, got, total, error, file}; file, once done: {id, file, kind:
+        clip|still, seconds, width, height, stretches: [{from, seconds, why}], source}. stopped is said once nothing of the
+        file is left; until then it is stopping. The page puts it on the part with
+        POST .../storyboard/edits. capabilities.footage says this is there.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: part, in: query, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/footage/find:
+    post:
+      tags: [serve]
+      summary: "Ask the public libraries on the internet for words: {words, kind, asked, results, left_out, problems}"
+      description: |
+        Only the words are sent. Refused (400) in a private project and for words that look private. A result is {id, kind,
+        title, page, maker, terms: {id, label, url, credit, note}, library, seconds, width, height, bytes, people, picture,
+        preview, file}; file: its name when it is in the project. left_out: why -> how many. problems: libraries that did
+        not answer.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [words]
+              properties: {profile: {type: string}, words: {type: string}, kind: {enum: [video, photo]}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/footage/get:
+    post:
+      tags: [serve]
+      summary: "Bring a result into the project in the background: {coming} (202); stop: true ends it"
+      description: One per project at a time (409 for another one). The file and its source go to <take>/found.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {profile: {type: string}, id: {type: string}, part: {type: string}, words: {type: string}, stop: {type: boolean}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "202": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/private:
+    post:
+      tags: [serve]
+      summary: "Mark a project private, or take the mark off: rushes project private. {take, profile, private}"
+      description: The mark holds for every project of the take, also one made later. An agent session cannot take it off.
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [private]
+              properties: {profile: {type: string}, private: {type: boolean}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/live:
+    get:
+      tags: [serve]
+      summary: "The planned edit as a player shows it before it is rendered, and the changes that wait for a run"
+      description: |
+        state: none until the cut is planned, then ready with the plan the render reads (src/rushes/serve/live_plan.py), in
+        output frames: width, height, fps [num, den], frames, sources {name: {key, files, chunk, fps}} (light copies under
+        /media/{take}/@light/{key}), pieces [{at, frames, start, src0, src1, sound0, sound1 (frames the recorded sound starts and ends after the picture, only at a split join), runs: [[offset, source frame, frames, held]], cam_runs (the same for the camera file, only where a part of it is held),
+        finished?}], colour and shades (curves and saturation), moves, framing, dissolves, layers (graphics and pictures with box, z,
+        fade and their file), captions (the drawing instructions of the burned-in captions; a font under
+        /media/{take}/@font/{key}), sound {mix, voice, offset, stamp} (the mix under
+        /media/{take}/{profile}/@sound/{name}.wav), ready per part, stand_ins [{id, say, ready}] (what the finished
+        picture has and this one has not), making (files still being made) and rev. With ?rev= of the last answer an
+        unchanged plan is {state: ready, same: true, rev, making}. waiting: [{id, kind: review|chat, say, state:
+        waiting|applied|refused, why, result, at}], the changes sent while a run worked.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: rev, in: query, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/outputs:
     get:
       tags: [serve]
       summary: "Files directly under the run's out/: {take, profile, running, files: [{path, size, mtime, kind}]}"
       description: kind is video | image | audio | text | json | other. Links and folders are left out.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/export:
+    post:
+      tags: [serve]
+      summary: Start an editable timeline ZIP for this run (capability nle_export)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [format]
+              properties:
+                format: {type: string, enum: [premiere, resolve, fcp, kdenlive]}
+                profile: {type: string}
+      responses:
+        "202": {description: "Envelope with the export task id"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/export/{id}:
+    get:
+      tags: [serve]
+      summary: "Export progress {state: running, done, total} in files, then {state: done, path, missing} or an error"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: id, in: path, required: true, schema: {type: string}}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "404": {$ref: "#/components/responses/Error"}
@@ -324,6 +2419,222 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "400": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/compare:
+    get:
+      tags: [serve]
+      summary: "Which stages Before / after can show: {stages: [{stage, ok, why?, fix?, run?}]}; run is a POST run body that makes the stage pictures again and keeps them"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+  /api/doctor:
+    get:
+      tags: [serve]
+      summary: "First-run checks {ok, report (FFmpeg and ffprobe availability or null), error, warnings}. Returns 429 while a check runs"
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "429": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/thread:
+    get:
+      tags: [cli]
+      summary: "rushes thread show <take> --json: the take's steering thread {schema, messages: [{id, from, text, at, status, changes, decisions, rerun_from, undoable}], waiting} (<take>/thread.json; empty before the first message)"
+      parameters: [{$ref: "#/components/parameters/take"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [cli]
+      summary: "rushes thread say <take> --text T [--at S] [--id ID] [--propose]: the message applied as feedback and recorded with the answer {message, reply, apply, rerun_from, next, run}; when it changed the edit, the run the studio's Run starts with this body's signoff / no_signoff (run: false starts none). Body at most 64 KB (413)"
+      description: >-
+        A message is a direction (feedback parse) or, when nothing reads it, a note at the playhead; either way a
+        normal feedback.json entry, applied like feedback apply. The run takes no --from: the cache re-runs from
+        rerun_from and keeps every stage before it. Sign-off is never chosen here: without signoff or no_signoff the
+        profile's review.signoff holds.
+        Studio may send mode with text (1 to 2000 characters). With ask, only a message and answer are recorded.
+        For a storyboard question or change, use id "board:" optionally followed by the selected part id.
+        With change, send board with the revision and operation count shown when typing began.
+        A missing or stale version leaves the board unchanged. A storyboard edit starts no run.
+        Undo the reply's op through the storyboard edit endpoint. If the only result is {elsewhere: true},
+        nothing was recorded. Send the direction through the usual cut workflow without the board reference.
+        For the cut, with change, only the new
+        direction is applied, with checked model proposals available when the rules do not understand it. With undo,
+        supply the saved reply id in undo and the original profile. Undo restores the affected values without starting
+        a run and refuses a conflicting later edit. The three modes return message, reply, rerun_from, next and run.
+        The optional undoable flag on a reply is computed from a local undo record beside the Studio settings.
+        With during: true a change or an undo said while a run works answers 202 with `waiting`; the run picks it up,
+        and GET .../thread lists it under `waiting` until then. Questions can read the latest snapshots during a run.
+        For a choice, text names the subject and words contains the person's reply for the conversation. A direct write while busy returns 409.
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string}
+                profile: {type: string}
+                mode: {type: string, enum: [ask, change, undo]}
+                words: {type: string, minLength: 1, maxLength: 2000}
+                undo: {type: string}
+                at: {type: number}
+                id: {type: string}
+                propose: {type: boolean}
+                signoff: {const: true}
+                no_signoff: {const: true}
+                run: {type: boolean}
+                during: {type: boolean, description: "with a cut change or undo: a run that works picks it up (202)"}
+                board:
+                  type: object
+                  required: [rev, ops]
+                  properties: {rev: {type: string}, ops: {type: integer, minimum: 0}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "202": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/versions:
+    get:
+      tags: [cli]
+      summary: "rushes version list <take> --profile P --json: every kept version {versions: [{n, version, at, run, summary, decisions, reverted_to, outputs, size_bytes, pinned, signed, may_go_back}]}, oldest first (signed: it has every sign-off; may_go_back: false only for an agent, where the person asked for the sign-offs and the version does not have all of them)"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+  /api/takes/{take}/versions/compare:
+    get:
+      tags: [cli]
+      summary: "rushes version compare <take> A B: {a, b, edits_changed} (each side's cards, with `signed` and `may_go_back`; the edits.json sections that differ). Their media: /media/{take}/{profile}/preview/versions/<n>/out/<file>"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: a, in: query, required: true, schema: {type: integer, minimum: 1}}
+        - {name: b, in: query, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/versions/{n}/revert:
+    post:
+      tags: [cli]
+      summary: "rushes version revert <take> N: version N's edits.json and outputs replace the current ones as a new version {turn, restored, edits_before, next}; the version limit applies after the restore. It starts no run"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: n, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/edits:
+    get:
+      tags: [serve]
+      summary: "The edit history (capability edits): {changes: [{op, say, by, at, state (on, undone, waiting), why, sections}] oldest first, versions: [{op, name, at, by, after}], undo, redo (what the next step acts on), total, written (false: a run still reads edits.json, it follows by itself), waiting (what the next run makes: {stages, pieces, seconds, kept, say, approve (true: a storyboard change that waits for approval)}, or null)}"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [serve]
+      summary: "One step in the history, also while a run is working; it starts no run. {changed, say, ops, ask: [{op, say, why}], written, effect, edits (the new list)}. With `ask` nothing was changed: send the same step again with those ids in `agreed`"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {enum: [undo, redo, back, name, forget]}
+                op: {type: string, description: "the change or named version; without it undo and redo take the last one, back also takes `start`"}
+                name: {type: string, minLength: 1, maxLength: 80, description: "for `name`: what this state is called"}
+                agreed: {type: array, items: {type: string}, description: "later changes that may be undone with it"}
+                dry: {type: boolean, description: "only say what would happen"}
+                profile: {type: string}
+              additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/shorts:
+    get:
+      tags: [cli]
+      summary: "rushes edits shorts <take> --profile P --json (capability shorts): {sentences: [{id, t0, t1, text, opening (the copy of a line in front of the edit)}] in the order of the finished video, chosen: [{from, to, t0, t1, dur, text, note (sentences in between that are not in the finished video)}, or {from, to, message, fix} when it cannot be made], changed (the next run makes others than there are), off (the style leaves Shorts out), written}"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [cli]
+      summary: "rushes edits shorts <take> FROM-TO ...: make exactly these Shorts, in this order; an empty list lets Rushes pick again. One change of the history, also while a run is working (written: false, edits.json follows by itself); it starts no run. The answer is the one of GET"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shorts]
+              properties:
+                shorts:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [from, to]
+                    properties:
+                      from: {type: integer, minimum: 0, description: "the first sentence"}
+                      to: {type: integer, minimum: 0, description: "the last sentence, in the order of the finished video"}
+                    additionalProperties: false
+                profile: {type: string}
+              additionalProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/edits/compare:
+    get:
+      tags: [serve]
+      summary: "What somebody changed between two places in the history: {differences: [{entry, say, was, now}]}. What Rushes notes with a change by itself (beats/<id>/fit, who placed a clip, which picture was taken off, which storyboard the first edit was made on) is left out, and so is an edit of the storyboard that shows nothing else"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: a, in: query, required: true, schema: {type: string}, description: "a named version, a change, or `start`"}
+        - {name: b, in: query, schema: {type: string}, description: "the same; without it the edits as they are now"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/keep:
+    get:
+      tags: [cli]
+      summary: "rushes keep <take> --profile P --json (capability keep): what the person could keep from the finished video {rows: [{key, label, was, now, why, current, proposed, answer}], ask (accepted, something to keep, not answered or closed), accepted, own (false: a built-in, only a copy can be saved), copy_name, rev, blocked_by_lock, picture}; writes nothing"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [cli]
+      summary: "rushes keep <take> --always K --video K --again K [--as NAME] --rev R, or --close: {profile, file, written, undo (the version to restore to go back), answers}. Only the always rows are written, into the profile in use or a new one called name; close saves nothing and the question is not asked again for this video"
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                profile: {type: string}
+                answers: {type: object, additionalProperties: {enum: [always, video, again]}}
+                rev: {type: string, description: "the rev of the list the answers are for; needed with answers"}
+                name: {type: string, description: "write into a new profile of this name, built on the one in use"}
+                close: {type: boolean}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/signoff:
     get:
       tags: [cli]
@@ -354,7 +2665,7 @@ paths:
   /api/takes/{take}/qa:
     get:
       tags: [serve]
-      summary: out/qa.json (the qa stage's report); 404 with a fix before qa ran
+      summary: QA report with active flags for co-pilot decisions from the feedback log. Returns 404 before QA runs.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
@@ -366,13 +2677,23 @@ paths:
       description: |
         words: work/words_out.json (rushes.words_out/1: words in output time, [t0, t1, text]).
         edl: work/edl.json (rushes.edl/2: kept pieces; cut points are each piece's out0 / out1).
-        peaks: {schema: "rushes.peaks/1", source, duration, rate, peaks: [[min, max], ...]} over the master (else the
-        draft) audio, `n` buckets (default 2000, 100-20000); computed once and cached in work/peaks.json.
+        peaks: {schema: "rushes.peaks/1", source, from, duration, rate, peaks: [[min, max], ...]}, `n` buckets
+        (default 2000, 100-20000). from is master | draft | source: the master's audio, else the draft's (cached in
+        work/peaks.json), else the take's own audio before any mix exists: the run's work/voice.wav, else
+        work/ingest.json's audio_file or main with its audio_track, else the take's files chosen as ingest does
+        ([ingest] audio / main globs, the largest video that is not cam*, screen*, program*, then the other videos and
+        audio files; the profile's ingest.audio_track picks the stream). Source peaks are cached as
+        work/peaks/source-<key>.json (key: file, size, mtime, stream), the run folder made if needed without following
+        a link. source names the file read (out/master.mp4, work/draft/draft.mp4, work/voice.wav or a take file name).
+        404 with the message "no audio track" when the take has no file with an audio stream.
+        of=source asks for the take's own audio (from: source) also when a master or draft exists: the studio draws
+        what a dragged cut edge brings back from it. Its times are the recording's, not the video's.
       parameters:
         - {$ref: "#/components/parameters/take"}
         - {$ref: "#/components/parameters/profile"}
         - {name: name, in: path, required: true, schema: {enum: [words, edl, peaks]}}
         - {name: n, in: query, schema: {type: integer, minimum: 100, maximum: 20000, default: 2000}}
+        - {name: of, in: query, description: "peaks only", schema: {enum: [video, source], default: video}}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "404": {$ref: "#/components/responses/Error"}
@@ -391,8 +2712,152 @@ paths:
                 what: {enum: [out, run, take], default: out}
       responses:
         "200": {description: "envelope, command serve open, data {path}", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
-        "403": {description: "the client is not on the serve host: error.file holds the path (show it with a copy button)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "403": {description: "the client is not on the serve host; the answer names no path", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
         "404": {$ref: "#/components/responses/Error"}
+        "503": {description: "missing_tool: no program here opens folders", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+  /media/{take}/source/{name}:
+    get:
+      tags: [media]
+      summary: A video or audio file directly in the take folder (Range; HEAD too)
+      description: |
+        A regular file directly in the take folder, opened without following a link (a link, a folder, a sub-path or
+        anything under _rushes is 404). name ends in a video or audio extension; Content-Type by extension
+        (video/mp4, video/quicktime, video/x-matroska, video/webm, video/x-msvideo, video/mp2t, audio/wav, audio/flac,
+        audio/mp4, audio/mpeg, audio/aac, audio/ogg). Cache-Control: private, no-store.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: "the whole file (Accept-Ranges bytes)", content: {video/*: {}, audio/*: {}}}
+        "206": {$ref: "#/components/responses/Partial"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+        "416": {description: Range Not Satisfiable}
+  /media/{take}/source/{name}/poster.jpg:
+    head:
+      tags: [media]
+      summary: The headers of the GET (content type and length), no body
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {name: at, in: query, schema: {type: number, minimum: 0}}
+      responses:
+        "200": {description: headers only}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [media]
+      summary: One JPEG frame of a source video (at most 1280 wide), cached in <take>/_rushes/_posters/
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: name, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+        - {name: at, in: query, description: "seconds into the file (default 10% of the duration, at most 5); cut down to whole seconds and clamped to the file", schema: {type: number, minimum: 0}}
+      responses:
+        "200": {description: JPEG, content: {image/jpeg: {}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {description: 'not there, or the message "no video stream" for an audio-only file', content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "503": {$ref: "#/components/responses/Error"}
+  /media/{take}/@music/{mood}:
+    get:
+      tags: [media]
+      summary: The track the full edit would play for a mood, to hear before the music is decided; HEAD too, with Range
+      description: "profile: what the profile asks for. The file is found by the audio step's own rule from the profile's
+        library and the starter pack; the address never names a path."
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: mood, in: path, required: true, schema: {type: string, enum: [profile, calm, warm, upbeat, focus]}}
+        - {$ref: "#/components/parameters/profile"}
+      responses:
+        "200": {description: audio, content: {audio/flac: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/@type/{pair}/{level}:
+    get:
+      tags: [media]
+      summary: A font of the words set as large type, for the storyboard; HEAD too
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: pair, in: path, required: true, schema: {type: string, enum: [editorial, contrast, clean, poster]}}
+        - {name: level, in: path, required: true, schema: {type: string, enum: [small, big]}}
+      responses:
+        "200": {description: the font, content: {font/ttf: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/@page/{key}.jpg:
+    get:
+      tags: [media]
+      summary: "The picture of a page that was opened for the storyboard (POST .../storyboard/page)"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: key, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{16}$"}}
+      responses:
+        "200": {description: The picture, content: {image/jpeg: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/@found/{id}/{what}:
+    get:
+      tags: [serve]
+      summary: "The small picture (picture.jpg) or the preview (preview.mp4, with Range) of a search result"
+      description: Fetched from its library the first time and checked, then kept. The browser never asks a library itself.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: id, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{16}$"}}
+        - {name: what, in: path, required: true, schema: {enum: [picture.jpg, preview.mp4]}}
+      responses:
+        "200": {description: the picture or the video}
+        "206": {description: a range of the video}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/@light/{key}/still.jpg:
+    get:
+      tags: [media]
+      summary: A small JPEG (480 px) of a recording from its light copy, kept beside it
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: key, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{20}-r[0-9]{1,4}$"}}
+        - {name: at, in: query, description: "seconds into the recording, to a tenth", schema: {type: number, minimum: 0}}
+      responses:
+        "200": {description: JPEG, content: {image/jpeg: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/@light/{key}/{path}:
+    get:
+      tags: [media]
+      summary: "light/NNN.mp4 (a small copy of 30 s of a recording; .webm with transparency), voice24.wav (its sound) or picture.png (jpg, webp), with Range; HEAD too"
+      description: Nothing else of the folder is served, and no link is followed. Cache-Control private, max-age=3600.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: key, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{20}-r[0-9]{1,4}$"}}
+        - {name: path, in: path, required: true, schema: {type: string, pattern: "^(light/[0-9]{3}[.](mp4|webm)|voice24[.]wav|picture[.](png|jpe?g|webp))$"}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: "the whole file (Accept-Ranges bytes)", content: {video/mp4: {}, video/webm: {}, audio/wav: {}, image/png: {}, image/jpeg: {}, image/webp: {}}}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
+        "416": {description: Range Not Satisfiable}
+  /media/{take}/@font/{key}:
+    get:
+      tags: [media]
+      summary: A font the captions of GET .../live are drawn with; only keys that answer named are served
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: key, in: path, required: true, schema: {type: string, pattern: "^[0-9a-f]{20}$"}}
+      responses:
+        "200": {description: the font file, content: {font/ttf: {}, font/otf: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/@sound/{name}.wav:
+    get:
+      tags: [media]
+      summary: The mix of the planned edit (Range); no-store, because the next run replaces it
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: name, in: path, required: true, schema: {enum: [mix, mix_sfx, voice_bus]}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: "the whole file (Accept-Ranges bytes)", content: {audio/wav: {}}}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
+        "416": {description: Range Not Satisfiable}
   /media/{take}/{profile}/master:
     get:
       tags: [media]
@@ -415,7 +2880,7 @@ paths:
   /media/{take}/{profile}/preview/{path}:
     get:
       tags: [media]
-      summary: A file a D1 `preview` event names (path relative to the run folder, under out/ or work/; images and videos only)
+      summary: A file a D1 `preview` event names (path relative to the run folder, under out/, work/ or versions/; images, videos and .wav, .m4a, .mp3 only)
       parameters:
         - {$ref: "#/components/parameters/take"}
         - {$ref: "#/components/parameters/profile_path"}
@@ -482,6 +2947,17 @@ paths:
         "200": {description: PNG, content: {image/png: {}}}
         "400": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/keep/{view}:
+    get:
+      tags: [media]
+      summary: "PNG: one scene of the video before or after the choices rushes keep lists, at the moment where they differ most; 404 when no picture shows a difference"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: view, in: path, required: true, schema: {enum: [before, after]}}
+      responses:
+        "200": {description: PNG, content: {image/png: {}}}
+        "404": {$ref: "#/components/responses/Error"}
 components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
@@ -491,6 +2967,9 @@ components:
     take: {name: take, in: path, required: true, description: "a folder directly under --root (one segment)", schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
     profile: {name: profile, in: query, schema: {type: string, default: talking-head, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
     profile_path: {name: profile, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
+    hub_handle: {name: handle, in: path, required: true, schema: {type: string, pattern: "^[a-z0-9-]{3,30}$"}}
+    hub_name: {name: name, in: path, required: true, schema: {type: string, pattern: "^[a-z0-9-]{1,60}$"}}
+    hub_version: {name: version, in: query, description: "the version the page shows; without it the newest", schema: {type: integer, minimum: 1}}
     run_id: {name: run_id, in: path, required: true, schema: {type: string}}
     t: {name: t, in: query, description: session token (sets the rushes_t_<port> cookie; a page load is redirected without it), schema: {type: string}}
     range: {name: Range, in: header, schema: {type: string, example: bytes=0-1023}}
@@ -543,7 +3022,11 @@ components:
       properties:
         take: {type: string, description: the id (folder name)}
         path: {type: string}
+        hidden: {type: boolean, description: "the card was removed from the project list (POST /hide); the take itself is untouched"}
         videos: {type: array, items: {type: string}}
+        making: {type: string, description: "the profile whose storyboard is being made now; absent when none is"}
+        name: {type: string, description: "what the project is called before it has a run: typed by a person (name_source manual) or its recording's name (file)"}
+        updated: {type: number, description: when the choices of the start page last changed}
         sources:
           type: array
           description: "every video and audio file of the take with its role (multi-file takes such as an OBS recording)"
@@ -560,6 +3043,8 @@ components:
               fps: {type: [number, "null"]}
               audio: {type: [integer, "null"], description: number of audio streams}
               offset: {type: number, description: "sync offset in seconds from ingest (file time = master time + offset)"}
+              video_delay_ms: {type: number, description: "picture-only delay in milliseconds; positive selects a later frame while audio stays on the offset clock"}
+              video_delay_source: {enum: [measured, override, none], description: "how ingest chose video_delay_ms"}
         profiles: {type: array, items: {type: string}, description: profiles that have a run folder (_rushes/<profile>)}
         runs:
           type: array
@@ -568,30 +3053,69 @@ components:
             properties:
               profile: {type: string}
               outdir: {type: string}
-              status: {type: string, description: "done | failed | partial | none: from state.json"}
+              status: {type: string, description: "done | waiting | failed | partial | none: from state.json"}
               master: {type: boolean}
               draft: {type: boolean}
               running: {type: [string, "null"], description: the run_id of this server's live run}
+              storyboard: {type: boolean, description: whether a storyboard was made}
               updated: {type: [number, "null"], description: when the run folder last changed (epoch seconds)}
+              name: {type: string, description: "the project's display name: the manual name, else the video's title, else the take's name"}
+              name_source: {enum: [manual, title, take], description: "take: no title yet (the studio shows it as untitled)"}
+              title: {type: [string, "null"], description: "the finished video's title (out/meta.json), when the package stage wrote it"}
     RunRequest:
       type: object
       properties:
         profile: {type: string, default: talking-head}
-        tier: {enum: [full, draft], default: full, description: "draft: rushes run --tier draft (R1; 501 when not in the build). A draft takes no from / to / only / no_signoff and streams no events"}
+        copilot: {enum: [off, advise, run-it], default: off, description: Only full runs can use Advise or Run it.}
+        tier: {enum: [full, draft], default: full, description: "draft: rushes run --tier draft (R1; 501 when not in the build). A draft takes no from / to / only / signoff / no_signoff / retry_model and streams no events"}
         height: {enum: [480, 720], description: "draft only: the proxy height (default 480)"}
         from: {type: string}
         to: {type: string}
         only: {type: array, items: {type: string}}
         set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
         force: {type: boolean}
+        retry_model: {type: boolean, description: "make again only the parts the built-in rules made because the local model did not answer (a stage's without_model in the status), and what is made from them"}
         no_signoff: {type: boolean}
-        signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
+        signoff: {const: true, description: "Ask after the cut and before rendering. Do not combine with no_signoff."}
+        storyboard: {enum: [ask, auto], description: "who approves the storyboard before anything heavy starts (review.storyboard): a person, or the profile"}
+    Status:
+      type: object
+      required: [schema, take, profile, stages]
+      properties:
+        schema: {type: string}
+        take: {type: string}
+        profile: {type: string}
+        unneeded:
+          type: object
+          description: Steps excluded from progress, with a short reason for each.
+          additionalProperties: {type: string}
+        cut_mode: {type: [string, "null"], description: How this edit chooses what to keep}
+        stages:
+          type: object
+          additionalProperties:
+            type: object
+            required: [status]
+            additionalProperties: true
+            properties:
+              status: {type: string, description: "waiting | running | done | failed (older state files may use another additive value)"}
+              secs: {type: number}
+              lane: {type: [string, "null"], description: "where it runs: cpu, gpu:<backend> or remote:<machine>"}
+              waits_on: {type: array, items: {type: string}, description: "stages or resources currently keeping this stage queued"}
+        schedule:
+          type: object
+          required: [deps]
+          properties:
+            mode: {type: [string, "null"], description: "dag or serial"}
+            deps:
+              type: object
+              description: "the pipeline DAG: every stage maps to the stages that must finish before it can start"
+              additionalProperties: {type: array, items: {type: string}}
     Run:
       type: object
       required: [run_id, state, take, profile]
       properties:
         run_id: {type: string}
-        state: {enum: [running, paused, done, failed, cancelled]}
+        state: {enum: [running, paused, checking, waiting, done, failed, cancelled]}
         take: {type: string}
         profile: {type: string}
         argv: {type: array, items: {type: string}, description: "the rushes argv (after `rushes`)"}
@@ -601,6 +3125,7 @@ components:
         exit_code: {type: [integer, "null"]}
         events_run: {type: [string, "null"], description: "the `run` id of its rushes.event/1 events"}
         last_event: {type: [object, "null"]}
+        left_s: {type: [number, "null"], description: "seconds until it ends, from its events and the stage times of the run before; null while unknown or not running"}
         envelope: {oneOf: [{type: "null"}, {$ref: "#/components/schemas/Envelope"}]}
         stderr_tail: {type: string, description: last lines of its log}
     Feedback:
@@ -618,15 +3143,23 @@ components:
               rev: {type: string}
               action: {enum: [approve, reject, change]}
               text: {type: string}
+              key: {type: array, description: the pack's key, to refuse an id that means something else now}
+              title: {type: string}
               place: {type: string}
-              t: {type: number}
+              hold: {type: number, description: seconds}
+              time: {type: number, description: output seconds}
+              edges: {type: object, description: "cut: {src0, src1} in take seconds"}
+              words: {type: object, description: "cut: {out: [ref], back: [ref]}"}
+              move: {type: object, description: "layout: {out0, out1} in output seconds"}
+              sid: {type: integer, description: "cold_open: the sentence to open on"}
               params:
                 type: object
                 description: "overlay: reviewed keys of its owner (camoverlay.corner once it is in SAFE_SET_KEYS); move: {centre: [x, y] 0-1, scale: 1-3}"
               note: {type: string}
         notes:
           type: array
-          items: {type: object, properties: {t: {type: number}, text: {type: string}}}
+          items: {type: object, required: [t, text], properties: {t: {type: number}, text: {type: string}, scope: {enum: [video, always]}, mark: {type: object, description: a shape drawn on the frame}}}
+        text: {type: string, description: free text for whoever drives Rushes}
         profile:
           type: object
           description: "per-take profile values (SAFE_SET_KEYS only), e.g. captions.position from the captions band"

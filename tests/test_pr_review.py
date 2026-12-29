@@ -78,6 +78,12 @@ def test_good_pr_passes_with_no_notes():
     assert "Nothing blocking" in text and "Must fix" not in text and "@contributor" in text
 
 
+def test_the_owner_is_named_without_a_mention():
+    for r in (run(), run(files=[f("src/rushes/cli.py"), f("tests/test_cli.py")])):  # one that passes, one that does not
+        text = pr_review.render(r, "a" * 40, pr_review.OWNER)
+        assert f"Thanks {pr_review.OWNER}!" in text and "@" + pr_review.OWNER not in text
+
+
 def test_missing_tests_is_a_suggestion():
     r = run(files=[f("src/rushes/cli.py"), f("changelog.d/31.fixed.md", status="added")])
     assert r.ok
@@ -168,6 +174,19 @@ def test_bots_skip_the_description_rules():
     assert r.ok
 
 
+def test_the_ending_a_bot_adds_to_its_title_does_not_count():
+    bot = {"user": {"login": "dependabot[bot]", "type": "Bot"}}
+    bump = "chore(deps): bump peter-evans/create-pull-request from 8.1.3 to 8.1.4"
+    ending = " in the actions-minor-patch group across 1 directory"
+    assert run(p=pr(title=bump + ending, body="", user="dependabot[bot]") | bot, files=[f("uv.lock")]).ok
+    assert run(p=pr(title=bump + ending.partition(" across")[0], body="", user="dependabot[bot]") | bot, files=[f("uv.lock")]).ok
+    assert "**PR title**" in joined(run(p=pr(title=bump + ending)).must)  # a person can shorten it
+    long = bump.replace("8.1.4", "8.1.4" + "x" * 40)
+    assert "**PR title**" in joined(
+        run(p=pr(title=long + ending, body="", user="dependabot[bot]") | bot, files=[f("uv.lock")]).must
+    )
+
+
 def test_private_data_in_added_lines_fails():
     for line in [
         "+path = '/ho" + "me/alice/takes/a.mp4'",
@@ -181,6 +200,19 @@ def test_private_data_in_added_lines_fails():
     assert r.ok
 
 
+def test_a_version_in_a_lock_file_is_not_an_address():
+    version = [
+        '+version = "10.4.5.76"',
+        '+    { url = "https://files.pythonhosted.org/packages/d6/f1/somelib-10.4.5.76-py3-none-win_amd64.whl", size = 1 },',
+    ]
+    r = run(files=GOOD_FILES + [f("uv.lock", patch="@@ -0,0 +1,2 @@\n" + "\n".join(version) + "\n")])
+    assert r.ok, r.must
+    # an address in a lock file is still an address, and a version elsewhere is not excused
+    for name, line in [("uv.lock", '+registry = "http://10.4.5.76/simple"'), ("docs/x.md", version[0])]:
+        r = run(files=GOOD_FILES + [f(name, patch="@@ -0,0 +1 @@\n" + line + "\n")])
+        assert "a private IP address" in joined(r.must), line
+
+
 def test_binary_and_media_files_fail_unless_allowed():
     files = GOOD_FILES + [
         {"filename": "examples/clip.mp4", "status": "added", "additions": 0, "deletions": 0, "changes": 0, "patch": None}
@@ -189,6 +221,25 @@ def test_binary_and_media_files_fail_unless_allowed():
     assert run(p=pr(labels=["binary-ok"]), files=files).ok
     big = GOOD_FILES + [f("docs/data.json", patch=None) | {"patch": None}]
     assert "1.5 MB" in joined(run(files=big, sizes={"docs/data.json": 1_500_000}).must)
+    lock = GOOD_FILES + [f("uv.lock", add=3)]  # written by a tool: over 1 MB is normal for it
+    assert run(files=lock, sizes={"uv.lock": 1_500_000}).ok
+    assert "6.0 MB): no binaries, media or files over 5 MB" in joined(run(files=lock, sizes={"uv.lock": 6_000_000}).must)
+
+
+def test_a_text_file_with_no_patch_is_a_truncated_diff_not_a_binary():
+    """GitHub sends no patch and 0 changes for a text file past its diff limit (a very large PR)."""
+    cut = {"filename": "tests/test_big.py", "status": "modified", "additions": 0, "deletions": 0, "changes": 0, "patch": None}
+    assert run(files=GOOD_FILES + [cut]).ok
+    blob = cut | {"filename": "assets/blob.bin"}
+    assert "assets/blob.bin" in joined(run(files=GOOD_FILES + [blob]).must)
+
+
+def test_a_vendors_own_licence_needs_a_maintainer():
+    patch = '@@ -10,3 +10,3 @@\n dependencies = [\n+  "vendorlib>=2",\n ]\n'
+    files, lic = GOOD_FILES + [f("pyproject.toml", patch=patch)], {("pypi", "vendorlib"): "LicenseRef-Vendor-Proprietary"}
+    assert "`vendorlib`" in joined(run(files=files, licences=lic).must)
+    r = run(p=pr(labels=["licence-ok"]), files=files, licences=lic)
+    assert r.ok and "`vendorlib`" in joined(r.suggest) and "permissive licences" not in joined(r.suggest)
 
 
 def test_new_dependencies_are_flagged_with_their_licence():
@@ -245,3 +296,104 @@ def test_pr_for_head_finds_the_one_open_pr_with_that_head_fork_or_not():
     assert pr_review.pr_for_head(_FakeGitHub([{"number": 1, "head": {"sha": a}}, {"number": 2, "head": {"sha": a}}]), a) is None
     with pytest.raises(SystemExit):
         pr_review.pr_for_head(gh, "main; rm -rf /")
+
+
+def test_owner_name_and_tracked_site_links_pass_but_untracked_fail():
+    site = "https://jor" + "danallenlewis.com/"
+    utm = "?ut" + "m_source=%s&ut" + "m_medium=%s&ut" + "m_campaign=rushes"
+    ok = [
+        "+By Jor" + "dan Allen Lewis.",
+        "+[site](" + site + utm % ("github", "readme") + ")",
+        "+[space](" + site + utm % ("hf", "space") + ")",
+    ]
+    bad = ["+[site](" + site + ")", "+[site](" + site + "?ut" + "m_source=x)"]
+    pages = "jor" + "danallenlewis.github.io/"
+    ok += ["+[web](https://" + pages + "rushes/docs/)", "+[web](https://" + pages + "rushes)"]
+    bad += ["+[x](https://" + pages + "other/)", "+[x](https://" + pages + "rushes-evil/)"]
+    for line in ok:
+        r = run(files=GOOD_FILES + [f("docs/x.md", patch="@@ -0,0 +1 @@\n" + line + "\n")])
+        assert "**Private data:**" not in joined(r.must), line
+    for line in bad:
+        r = run(files=GOOD_FILES + [f("docs/x.md", patch="@@ -0,0 +1 @@\n" + line + "\n")])
+        assert "**Private data:**" in joined(r.must), line
+
+
+def test_funding_yml_owner_handle_passes_but_elsewhere_fails():
+    handle = "jor" + "danallenlewis"
+    ok = run(files=GOOD_FILES + [f(".github/FUNDING.yml", status="added", patch="@@ -0,0 +1 @@\n+github: [" + handle + "]\n")])
+    assert "**Private data:**" not in joined(ok.must)
+    extra = run(
+        files=GOOD_FILES
+        + [f(".github/FUNDING.yml", status="added", patch="@@ -0,0 +1 @@\n+custom: https://" + handle + ".example\n")]
+    )
+    assert "**Private data:**" in joined(extra.must)
+
+
+def test_the_owners_contributor_cell_passes_in_the_readme_only():
+    handle = "jor" + "danallenlewis"
+    cell = (
+        f'<td align="center" valign="top" width="20%"><a href="https://github.com/{handle}"><img src="https://github.com/{handle}.png?size=100" width="100px;" alt="{handle}"/>'
+        f'</a><a href="https://github.com/{handle}/rushes/pulls?q=is%3Apr+is%3Amerged+author%3A{handle}" title="Code">code</a></td>'
+    )
+    for name, line, private in (
+        ("README.md", cell, False),
+        ("docs/people.md", cell, True),
+        ("README.md", cell + " " + handle, True),
+        ("README.md", f'<a href="https://github.com/{handle}">x</a>', True),
+        ("README.md", f"?q=is%3Apr+is%3Amerged+author%3A{handle}2", True),
+        ("README.md", f'<a href="https://example.com/?q=is%3Apr+is%3Amerged+author%3A{handle}" title="Code">x</a>', True),
+        ("README.md", cell[cell.index("<img") :], True),
+        ("README.md", cell.replace(f"{handle}/rushes/pulls", "someone/else/pulls"), True),
+    ):
+        got = run(files=GOOD_FILES + [f(name, patch="@@ -0,0 +1 @@\n+" + line + "\n")])
+        assert ("**Private data:**" in joined(got.must)) is private, (name, line)
+
+
+def test_sponsors_url_owner_handle_passes_but_other_use_fails():
+    handle = "jor" + "danallenlewis"
+    ok = run(
+        files=GOOD_FILES + [f("README.md", patch="@@ -0,0 +1 @@\n+[Sponsors](https://github.com/sponsors/" + handle + ")\n")]
+    )
+    assert "**Private data:**" not in joined(ok.must)
+    for line in (
+        "[me](https://example.com/" + handle + ")",
+        "see https://github.com/" + handle + "/private-repo",
+        handle + " wrote this",
+    ):
+        bad = run(files=GOOD_FILES + [f("README.md", patch="@@ -0,0 +1 @@\n+" + line + "\n")])
+        assert "**Private data:**" in joined(bad.must), line
+
+
+def test_a_whole_private_range_names_no_computer():
+    """Firewall code names the reserved ranges; an address inside one, or a smaller range, is still refused."""
+
+    def says(line):
+        r = run(files=GOOD_FILES + [f("docs/x.md", patch="@@ -0,0 +1 @@\n+" + line + "\n")])
+        return "a private IP address" in joined(r.must)
+
+    ten, home = "10.0" + ".0.0", "192.168" + ".0.0"
+    assert not says(f"BLOCKS = ('{ten}/8', '172.16" + f".0.0/12', '{home}/16', '100.64" + ".0.0/10')")
+    for line in (f"{home}/24", ten, f"{ten}/8 and 10.1" + ".2.3", f"{home}/160"):
+        assert says(line), line
+
+
+def test_a_version_of_a_shared_style_is_no_email_address():
+    def says(line):
+        r = run(files=GOOD_FILES + [f("docs/x.md", patch="@@ -0,0 +1 @@\n+" + line + "\n")])
+        return "an email address" in joined(r.must)
+
+    assert not says("quick-cuts@4.toml and mine@1.lock.json")
+    for line in ("someone@4.toml.org", "someone@mail.toml.org", "someone@12.dev"):
+        assert says(line), line
+
+
+def test_the_author_line_of_a_font_licence_keeps_its_address():
+    def says(line, name="src/rushes/data/fonts/OFL-some-font.txt"):
+        r = run(files=GOOD_FILES + [f(name, patch="@@ -0,0 +1 @@\n+" + line + "\n")])
+        return "an email address" in joined(r.must)
+
+    notice = "Copyright (c) 2010-2012, A Foundry (someone@" + 'foundry.dev www.foundry.dev), with Reserved Font Name "Some"'
+    assert not says(notice)
+    assert says("Write to someone@" + "foundry.dev")  # another line of the same file
+    for name in ("docs/x.md", "src/rushes/data/fonts/README.md", "docs/OFL-some-font.txt"):
+        assert says(notice, name), name

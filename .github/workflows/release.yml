@@ -28,7 +28,7 @@ jobs:
   # ---------------------------------------------------------------------------------------------------------------
   verify:
     runs-on: ${{ (github.repository_id != '1489458432' || vars.CI_HOSTED == 'true') && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","box-release"]') }}
-    permissions: {contents: read}
+    permissions: {contents: read, pull-requests: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
@@ -37,10 +37,25 @@ jobs:
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      # Public API, no token. A PR, a manual run or a different green commit cannot authorize this tag.
+      - name: The tagged commit passed the full CI push on main
+        if: github.event_name == 'push'
+        run: |
+          set -o pipefail
+          sha=$(git rev-parse HEAD)
+          curl -fsSL --retry 3 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=100" |
+            jq -e --arg sha "$sha" '
+              [.workflow_runs[] | select(.event == "push" and .head_branch == "main" and .head_sha == $sha)]
+              | max_by(.id) | .status == "completed" and .conclusion == "success"
+            ' || { echo "::error::Full CI on main must finish successfully for $sha before release"; exit 1; }
       - name: Tag parses and has release notes
         if: github.event_name == 'push'
         env: {TAG: "${{ github.ref_name }}"}
         run: python3 scripts/release_notes.py notes "$TAG" > /dev/null
+      - name: Everyone whose change is merged is credited in the README
+        if: github.repository_id == '1489458432'  # a fork has no merged pull requests of its own to compare with
+        env: {GITHUB_TOKEN: "${{ github.token }}"}
+        run: python3 scripts/contributors.py --check
       # VERSION CHECKS: add the tag <-> pyproject version and dated CHANGELOG checks here.
 
   build:
@@ -72,8 +87,8 @@ jobs:
       - name: Check the dists
         run: |
           uvx --from 'twine==7.0.0' twine check --strict dist/*
-          unzip -l dist/*.whl | grep -q 'rushes/data/ui/index.html'
-          unzip -l dist/*.whl | grep -q 'rushes/data/registry.yaml'
+          grep -q 'rushes/data/ui/index.html' <<< "$(unzip -l ./dist/*.whl)"
+          grep -q 'rushes/data/registry.yaml' <<< "$(unzip -l ./dist/*.whl)"
           ls -l dist
           (cd dist && sha256sum -- *)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -134,3 +149,16 @@ jobs:
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "Rushes $version" --notes-file notes.md "${pre[@]}"
           fi
+
+  desktop:
+    name: Start the desktop release
+    # A run of its own (desktop-release.yml) on the same tag: it puts this release's wheel into the desktop app, signs the
+    # installers and adds them to the release. It can fail and be run again without touching what is published here.
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions: {actions: write}  # starts that workflow
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh workflow run desktop-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

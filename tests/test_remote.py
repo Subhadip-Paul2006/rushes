@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import math
+import os
+import shutil
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -13,6 +18,9 @@ import pytest
 
 from rushes.engines import EngineCtx, EngineError, Port, select
 from rushes.engines import remote as rm
+from rushes.engines.asr import AsrReq
+from rushes.engines.graphics import GraphicsReq
+from rushes.engines.matte import MatteLowReq, MatteReq
 from rushes.engines.ports import PORTS
 from rushes.engines.testing import FakeReq, engine_contract
 from rushes.worker import Worker, make_server
@@ -118,7 +126,7 @@ INFER_SPANS: list[tuple[float, float]] = []
 if "remotetest/split-inflight" not in PORT.engines():
 
     @PORT.engine("remotetest/split-inflight", licence="MIT", backends=("cuda",), params={}, version="1")
-    def split_inflight_engine(req, ctx):  # noqa: ANN001,ANN202
+    def split_inflight_engine(req: MatteLowReq, ctx):  # noqa: ANN001,ANN202
         from rushes.engines.matte import MatteLowRes
 
         assert INFLIGHT_BARRIER is not None and ctx.infer_lock is not None
@@ -145,6 +153,12 @@ class Running:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def _in_process_engines(monkeypatch):
+    """These tests register fake engines in this process; child-process isolation has its own tests."""
+    monkeypatch.setenv("RUSHES_WORKER_ISOLATE", "0")
 
 
 @pytest.fixture
@@ -218,6 +232,80 @@ def test_encode_decode_round_trip(src):
     assert back == CopyReq(src=src, times=2, note=None)
 
 
+def test_matte_temporal_reset_round_trips_and_is_optional_for_an_older_worker(src, monkeypatch):
+    req = MatteReq(src, 10, 20, 30.0, temporal_reset=7)
+    wire = rm.encode_value(req, {})
+    got = rm.decode_value(wire, lambda _kind, _value: src, ("rushes.",))
+    assert got.temporal_reset == 7
+    assert wire["optional"] == ["temporal_reset"]
+
+    @dataclass(frozen=True)
+    class OlderMatteReq:
+        rush: Path
+        f0: int
+        f1: int
+        fps: float
+        seed_mask: Path | None = None
+        stride: int = 1
+        tail_clone: int = 2
+
+    monkeypatch.setattr(rm, "resolve_type", lambda _name, _prefixes: OlderMatteReq)
+    older = rm.decode_value(wire, lambda _kind, _value: src, ("rushes.",))
+    assert older == OlderMatteReq(src, 10, 20, 30.0)
+
+    del wire["fields"]["temporal_reset"]
+    monkeypatch.setattr(rm, "resolve_type", lambda _name, _prefixes: MatteReq)
+    assert rm.decode_value(wire, lambda _kind, _value: src, ("rushes.",)).temporal_reset == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["/etc/hostname", "http://media.example/a.mp4", "concat:/a|/b", r"\\host\share\a.mp4", "a.mp4", 7, None, ["/a"], {"p": "/a"}],
+)
+@pytest.mark.parametrize(
+    "name,field,rest",
+    [
+        ("rushes.engines.depth:DepthReq", "rush", {"f0": 0, "f1": 1, "fps": 30.0}),
+        ("rushes.engines.matte:MatteReq", "rush", {"f0": 0, "f1": 1, "fps": 30.0}),
+        ("rushes.engines.asr:AsrReq", "audio", {}),
+    ],
+)
+def test_decode_refuses_a_path_that_is_not_a_sent_file(src, name, field, rest, bad):
+    wire = {"$type": name, "fields": {**rest, field: bad}}
+    with pytest.raises(EngineError, match=f"{field} must be a file sent with the request") as e:
+        rm.decode_value(wire, lambda kind, v: src, ("rushes.",))
+    assert e.value.kind == "bad_input"
+
+
+def test_decode_checks_optional_nested_and_mapped_paths(src):
+    def decode(wire):
+        return rm.decode_value(wire, lambda kind, v: src, ("rushes.",))
+
+    matte = rm.encode_value(MatteReq(src, 0, 1, 30.0), {})
+    assert decode(matte).seed_mask is None
+    matte["fields"]["seed_mask"] = "/etc/hostname"
+    with pytest.raises(EngineError, match="seed_mask must be a file"):
+        decode(matte)
+    graphics = rm.encode_value(GraphicsReq(src, {}, 1.0, 30.0, 64, 64, assets={"a.png": src}), {})
+    assert decode(graphics).assets == {"a.png": src}
+    graphics["fields"]["assets"] = {"a.png": "/etc/hostname"}
+    with pytest.raises(EngineError, match="assets must be a file"):
+        decode(graphics)
+
+
+@pytest.mark.parametrize("model", ["small", "large-v3-turbo", "distil-large-v3.5", "Systran/faster-whisper-small"])
+def test_decode_keeps_model_names(src, model):
+    assert rm.decode_value(rm.encode_value(AsrReq(src, model=model), {}), lambda kind, v: src, ("rushes.",)).model == model
+
+
+@pytest.mark.parametrize("model", ["/srv/private", "../private", "a/../../b", "~/m", r"C:\m", "C:/m", r"\\host\m", "", "a/b/c"])
+def test_a_model_folder_is_not_taken_from_the_wire(src, model):
+    wire = rm.encode_value(AsrReq(src, model=model), {})
+    with pytest.raises(EngineError, match="model must be a name") as e:
+        rm.decode_value(wire, lambda kind, v: src, ("rushes.",))
+    assert e.value.kind == "unavailable"  # the client then runs it on its own machine
+
+
 def test_decode_refuses_types_outside_prefixes(src):
     wire = rm.encode_value(CopyReq(src=src, times=1), {})
     wire["$type"] = "os:PathLike"
@@ -242,6 +330,81 @@ def test_remote_run_returns_downloaded_files(worker_factory, src, tmp_path):
     assert isinstance(res, CopyRes) and res.backend == "cuda"  # ran on the worker's CUDA backend
     assert res.out.parent.is_relative_to(ctx.scratch) and res.out.read_bytes() == b"abc" * 2000 + b"!"
     assert not any((w.worker.root / "jobs").iterdir())  # the worker deleted the job after the download
+
+
+@pytest.mark.parametrize(
+    "head",
+    [b"#EXTM3U\n#EXTINF:1,\n/srv/a.ts\n", b"\xef\xbb\xbf\n ffconcat version 1.0\nfile a.mp4\n", b"<?xml version='1.0'?><MPD>"],
+)
+def test_worker_refuses_an_uploaded_playlist(worker_factory, tmp_path, head):
+    src = tmp_path / "take.mp4"  # the name says nothing: ffmpeg goes by the content
+    src.write_bytes(head)
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError, match="playlist cannot be sent") as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "bad_input"
+
+
+def test_worker_refuses_a_path_written_in_the_request(worker_factory, src, tmp_path, monkeypatch):
+    """What a client that does not follow the protocol could send: the file is on the worker, not in the request."""
+    real = rm.encode_value
+
+    def forged(v, blobs, **kw):
+        wire = real(v, blobs, **kw)
+        if isinstance(v, CopyReq):
+            wire["fields"]["src"] = str(src)
+        return wire
+
+    monkeypatch.setattr(rm, "encode_value", forged)
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError, match="src must be a file sent with the request") as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "bad_input" and w.worker.stats["runs"] == 0
+
+
+def test_worker_run_releases_job_files_before_returning(src, tmp_path):
+    worker = Worker(
+        token=TOKEN,
+        root=tmp_path / "worker",
+        engines=["remotetest/copy"],
+        type_prefixes=("rushes.", "tests.", "test_remote"),
+    )
+    blobs: dict[str, Path] = {}
+    wire = rm.encode_value(CopyReq(src=src, times=1), blobs)
+    for sha, path in blobs.items():
+        shutil.copy2(path, worker.blob(sha))
+    jid = "f" * 32
+    worker.run(
+        {
+            "rushes_worker": rm.PROTOCOL,
+            "rushes_worker_minor": rm.PROTOCOL_MINOR,
+            "job": jid,
+            "lease_s": 20.0,
+            "engine": "remotetest/copy",
+            "version": ENGINE.manifest.version,
+            "backend": "cpu",
+            "params": {"suffix": ""},
+            "req": wire,
+        },
+        lambda line: None,
+    )
+    job = worker.jobs / jid
+    assert not (job / "in").exists()
+    if (fds := Path("/proc/self/fd")).is_dir():
+        opened = []
+        for fd in fds.iterdir():
+            try:
+                opened.append(os.readlink(fd))
+            except OSError:
+                pass
+    else:
+        psutil = pytest.importorskip("psutil")
+        opened = [item.path for item in psutil.Process().open_files()]
+    assert not [path for path in opened if str(job) in path]
+    shutil.rmtree(job)
+    assert not job.exists()
 
 
 def test_remote_run_relays_frame_counts(worker_factory, src, tmp_path, monkeypatch):
@@ -465,6 +628,46 @@ def test_blob_store_cap_counts_partial_uploads_and_the_current_file(worker_facto
     assert sum(f.stat().st_size for f in (w.root / "blobs").iterdir()) <= 4000
 
 
+def test_kept_uploads_leave_room_on_the_disk(worker_factory, monkeypatch):
+    """The oldest uploads go once the disk is short, whatever ``max_blob_gb`` allows; a job or an upload that would
+    still fill it is refused with the reason, so the client uses another device."""
+    import hashlib
+    from collections import namedtuple
+
+    from rushes import worker as wk
+
+    w = worker_factory(max_blob_gb=1).worker
+    disk, other = 100_000, 80_000  # of a small disk 5000 bytes stay free; the owner's files take ``other``
+    files = {"other": other}
+
+    def usage(_path):
+        used = files["other"] + sum(f.stat().st_size for f in w.blobs.iterdir())
+        return namedtuple("usage", "total used free")(disk, used, disk - used)
+
+    monkeypatch.setattr(wk.shutil, "disk_usage", usage)
+
+    def put(n: int, size: int) -> str:
+        data = bytes([n]) * size
+        sha = hashlib.sha256(data).hexdigest()
+        w.put_chunk(sha, 0, data, final=True)
+        os.utime(w.blob(sha), (n, n))
+        return sha
+
+    kept = [put(n, 6000) for n in (1, 2, 3)]
+    assert [w.blob(s).exists() for s in kept] == [False, True, True]  # 12000 of the 15000 bytes there are
+
+    files["other"] = 85_000  # the owner saves something: the next job gives way
+    w._job_room()
+    assert [w.blob(s).exists() for s in kept] == [False, False, True]
+
+    files["other"] = 99_500
+    for act in (w._job_room, lambda: put(4, 1000)):
+        with pytest.raises(EngineError) as e:
+            act()
+        assert e.value.kind == "unavailable" and "almost full" in e.value.message
+    assert not [f for f in w.blobs.iterdir() if not f.name.endswith(".part")]
+
+
 def test_worker_dying_mid_run_is_unavailable(src, tmp_path):
     """A worker killed mid-job (its owner started a game) must make the run fall back, not crash the stage."""
     import socket
@@ -609,7 +812,7 @@ def _count_health(w: Running) -> list[int]:
     calls: list[int] = []
     real = w.worker.health
 
-    def counted() -> dict:
+    def counted(wait_s=None) -> dict:  # noqa: ANN001, ARG001 - always the whole answer
         calls.append(1)
         return real()
 
@@ -634,7 +837,7 @@ def test_disabled_stage_key_makes_no_http_call(worker_factory, ctx_factory, monk
     monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # an unreachable worker gives the same key
     assert cache_key(ctx, st) == k1
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
-    ctx = ctx_factory(**{"matte.enabled": True, "fake.engine": "fake/flaky-gpu"})
+    ctx = ctx_factory(**{"matte.enabled": True, "bokeh.enabled": True, "fake.engine": "fake/flaky-gpu"})
     assert cache_key(ctx, st) != k1 and len(calls) == 1  # enabled: the engine (and the worker) is part of the key
 
 
@@ -655,7 +858,7 @@ def test_unreachable_worker_is_probed_and_woken_once(ctx_factory, monkeypatch, t
     marker = tmp_path / "woken"
     monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "0.5")
-    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"sh -c 'echo x >> {marker}'")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"\"{sys.executable}\" -c \"open(r'{marker}', 'a').write('x')\"")
     monkeypatch.setenv("RUSHES_REMOTE_WAKE_TIMEOUT", "0.5")
     ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
     t0 = time.monotonic()
@@ -686,7 +889,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     info = worker.health()["engines"]["matte/birefnet"]
-    assert info["cache_material"] == {"cuda": {"inference_batch_limit": 6, "frame_budget": MATTE_FRAME_BUDGET}}
+    material = info["cache_material"]["cuda"]
+    assert material["inference_batch_limit"] == 6 and material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert material["precision"] in ("fp16", "fp32") and isinstance(material["tensorrt_available"], bool)
     monkeypatch.delenv("RUSHES_MATTE_BATCH")
     automatic = Worker(
         token=TOKEN,
@@ -695,7 +900,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     auto_info = automatic.health()["engines"]["matte/birefnet"]
-    assert auto_info["cache_material"] == {"cuda": {"inference_batch_limit": 8, "frame_budget": MATTE_FRAME_BUDGET}}
+    auto_material = auto_info["cache_material"]["cuda"]
+    assert auto_material["inference_batch_limit"] == 8 and auto_material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert auto_material["precision"] == material["precision"]
 
 
 @pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
@@ -805,10 +1012,16 @@ def test_worker_refuses_an_oversized_run_body(worker_factory):
     conn.putheader("Authorization", f"Bearer {TOKEN}")
     conn.putheader("Content-Length", str(wk.MAX_RUN_BODY + 1))
     conn.endheaders()
-    conn.send(b"{}")  # the worker must answer from the header alone, never read (or wait for) the body
-    r = conn.getresponse()
-    assert r.status == 413 and json.loads(r.read())["error"]["kind"] == "bad_input"
-    conn.close()
+    # The worker answers from the header alone and closes: it never reads (or waits for) the body. A client that is
+    # still sending can then see the 413, or a reset / broken pipe (which one depends on timing): both mean refused.
+    try:
+        conn.send(b"{}")
+        r = conn.getresponse()
+        assert r.status == 413 and json.loads(r.read())["error"]["kind"] == "bad_input"
+    except (ConnectionError, http.client.RemoteDisconnected, BrokenPipeError):
+        pass
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------------------------- accel = auto, CPU-only box
@@ -930,7 +1143,6 @@ def test_thumbnail_cutout_goes_to_a_worker_that_has_birefnet(worker_factory, ctx
 
     biref = PORTS["matte"].engines()["matte/birefnet"]
     monkeypatch.setattr(biref, "_probe", lambda b: threading.current_thread() is not threading.main_thread())
-    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
     rm.reset_clients()
     w = worker_factory(engines=["matte/birefnet"], busy_check=lambda: "")
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
@@ -1021,6 +1233,22 @@ def test_worker_log_and_protocol_error_text_are_redacted():
     assert key not in error.value.message and "[redacted]" in error.value.message
 
 
+def test_worker_model_ready_line_resets_the_progress_clock(monkeypatch):
+    class Reply:
+        def __enter__(self):
+            return iter((b'{"log": "model ready"}', b'{"ok": true, "job": "abcd1234"}'))
+
+        def __exit__(self, *args):
+            return None
+
+    ready = []
+    monkeypatch.setattr(rm, "model_ready", lambda: ready.append(True))
+    client = rm.Client(cfg("https://worker.test"))
+    client._req = lambda *args, **kwargs: Reply()
+    client.run({}, lambda _line: None)
+    assert ready == [True]
+
+
 # ---------------------------------------------------------------------------------------------- matte split (W43)
 def _split_engine():
     """A matte engine with BiRefNet's remote shape (square proxy, `remote_split`) and a cheap deterministic model."""
@@ -1042,7 +1270,7 @@ def _split_engine():
     @mt.MATTE.engine(
         "matte/fakesplit", licence="MIT", backends=("cuda", "cpu"), params=dict(mt.TEMPORAL), unit="range", version="1"
     )
-    def fakesplit(req, ctx):
+    def fakesplit(req: MatteReq | MatteLowReq, ctx):
         if isinstance(req, mt.MatteLowReq):
             return mt.run_matte_low(req, ctx, model())
         return mt.run_matte(req, ctx, model(), work_width=40, in_size=lambda w, h: (S, S))
@@ -1075,7 +1303,7 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     alpha; the client's lift gives exactly the alpha of a local run on the same model."""
     import numpy as np
 
-    from rushes.engines.matte import MatteReq, read_alpha
+    from rushes.engines.matte import read_alpha
     from rushes.engines.remote import sha256_file
 
     eng = _split_engine()
@@ -1096,6 +1324,60 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     assert len(blobs) == 1 and blobs[0].name != sha256_file(clip)  # the proxy, not the rush
     assert any("timings for 18 frames" in s and "upload" in s and "download" in s for s in logs), logs
     assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
+
+
+def test_matte_stride_remote_proxy_contains_only_keyframes(worker_factory, clip, tmp_path, monkeypatch):
+    """The client reconstructs the full range; an unchanged worker sees only the scheduled inference frames."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)  # isolate proxy thinning from adaptive refinement
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    req = MatteReq(rush=clip, f0=3, f1=21, fps=30.0, stride=3)
+    logs: list[str] = []
+    rctx = EngineCtx("remote:cuda", tmp_path / "r-stride", {"temporal": 0.0}, logs.append)
+    rctx.scratch.mkdir()
+    got = remote.run(req, rctx)
+    lctx = EngineCtx("cpu", tmp_path / "l-stride", {"temporal": 0.0}, lambda s: None)
+    lctx.scratch.mkdir()
+    want = eng.run(req, lctx)
+    assert got.frames == want.frames == 18
+    assert any(s.startswith("remote: timings for 7 frames") for s in logs), logs
+    assert any("stride 3, inferred 7/18, adaptive 0" in s for s in logs), logs
+    for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+        assert np.array_equal(a, b)
+
+
+def test_matte_stride_remote_range_past_the_rush_end_keys_the_last_decoded_frame(worker_factory, clip, tmp_path, monkeypatch):
+    """Regression (12-10, nasa-gavin-30): the range cache pads the last piece by ``overlap_s`` past the rush's end, so
+    the decode stops early (the rush's frames plus ``TAIL_CLONE`` clones). Like stride 1 and the local stride path, the
+    remote stride path keys the last frame it actually decoded instead of failing "yielded 59 of 65 matte keyframes"."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import TAIL_CLONE, MatteReq, read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    for stride, f0 in ((2, 13), (2, 14), (3, 13)):  # decoded count odd / even against the stride
+        req = MatteReq(rush=clip, f0=f0, f1=45, fps=30.0, stride=stride)  # the 1 s clip has 30 frames
+        rctx = EngineCtx("remote:cuda", tmp_path / f"r-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        rctx.scratch.mkdir()
+        got = remote.run(req, rctx)
+        lctx = EngineCtx("cpu", tmp_path / f"l-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        lctx.scratch.mkdir()
+        want = eng.run(req, lctx)
+        assert got.frames == want.frames == 30 + TAIL_CLONE - f0, (stride, f0)
+        for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+            assert np.array_equal(a, b), (stride, f0)
 
 
 def test_a_protocol_2_worker_is_refused_with_update_instructions():
@@ -1156,7 +1438,7 @@ def test_tiny_matte_requests_share_one_ordered_remote_job(tmp_path):
     remote = rm.RemoteEngine(ENGINE, TinyClient())
     calls = []
 
-    def send(req, ctx, wait_s, timings):
+    def send(req, ctx, wait_s, timings, _count=0):
         calls.append(req)
         if isinstance(req, mt.MatteLowBatchReq):
             results = []
@@ -1232,6 +1514,9 @@ def test_worker_accepts_two_split_requests_while_serializing_model_calls(tmp_pat
 
 
 def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
+    """Each step waits for its own signal, up to the worker's documented bound: a loaded machine is slow, not wrong (#701)."""
+    from rushes.worker import ABORT_MAX_S
+
     w = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/wait-cancel"], type_prefixes=("rushes.",))
 
     def started(jid: str):
@@ -1257,7 +1542,7 @@ def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
 
         thread = threading.Thread(target=run)
         thread.start()
-        assert WAIT_STARTED.wait(1)
+        assert WAIT_STARTED.wait(ABORT_MAX_S)
         return thread, errors
 
     first_thread, first_errors = started("1" * 32)
@@ -1265,14 +1550,16 @@ def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
         first = w.active["1" * 32]
     with first.lock:
         first.deadline = time.monotonic() - 1
-    first_thread.join(1)
-    assert not first_thread.is_alive() and first.reason == "lease expired" and "cancelled" in str(first_errors[0])
+    assert first.event.wait(ABORT_MAX_S)  # the lease watch aborted it
+    first_thread.join(ABORT_MAX_S)
+    assert not first_thread.is_alive() and first.reason.startswith("lease expired: no heartbeat for ")
+    assert str(first_errors[0]).startswith("worker ended the job: lease expired")
     assert not w.gpu.locked() and not w.active
 
     second_thread, second_errors = started("2" * 32)
     assert w.cancel_job("2" * 32)
-    second_thread.join(1)
-    assert not second_thread.is_alive() and "cancelled" in str(second_errors[0])
+    second_thread.join(ABORT_MAX_S)
+    assert not second_thread.is_alive() and "worker ended the job: client request" in str(second_errors[0])
     assert not w.gpu.locked() and not w.active
 
 
@@ -1306,13 +1593,44 @@ def test_stream_disconnect_cancels_its_client_job(tmp_path, monkeypatch):
         return real_cancel(jid, reason)
 
     w.cancel_job = cancel  # type: ignore[method-assign]
-    t0 = time.monotonic()
+    finished = threading.Event()
+    ended = []
+    real_finish = w._finish_job
+
+    def finish(control):  # noqa: ANN001
+        real_finish(control)
+        ended.append(control.reason)
+        finished.set()
+
+    w._finish_job = finish  # type: ignore[method-assign]
     worker_module._stream_run(w, msg, lambda item: (_ for _ in ()).throw(OSError("gone")))
-    deadline = time.monotonic() + 1
-    while w.active and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not w.active and time.monotonic() - t0 < 1
     assert len(cancelled) == 1 and cancelled[0][1] == "client disconnected"
+    # Wait for the job to end on an event with a generous timeout instead of a wall-clock bound a loaded CI runner can
+    # miss (#525). Its reason proves the client cancel stopped it, not its lease running out; a cancel that beat the
+    # run thread's job registration is applied from pending_cancel as "client request".
+    assert finished.wait(30)
+    assert len(ended) == 1 and ended[0] in {"client disconnected", "client request"} and not w.active
+
+
+def test_a_busy_stream_still_samples_the_gpu(monkeypatch):
+    """#447: the GPU was sampled only while a job was silent, so a job that logs every batch was never seen busy."""
+    from types import SimpleNamespace
+
+    import rushes.worker as worker_module
+
+    monkeypatch.setattr(worker_module, "STREAM_HEARTBEAT_S", 0.2)
+    monkeypatch.setattr("rushes.utilization.snapshot", lambda cpu=None: {"gpu_busy_pct": {"nvidia:0": 97.0}})
+
+    def run(msg, put, control):  # noqa: ANN001
+        for i in range(60):
+            put({"log": f"batch {i}"})
+            time.sleep(0.02)
+        return {}
+
+    seen: list[dict] = []
+    worker_module._stream_run(SimpleNamespace(run=run, cancel_job=lambda *a: True), {"job": "4" * 32}, seen.append)
+    last_line = max(i for i, item in enumerate(seen) if "log" in item)
+    assert [i for i, item in enumerate(seen) if "utilization" in item and i < last_line]
 
 
 def test_cancel_during_upload_starts_no_later_run_and_deletes_every_registered_job(tmp_path):
@@ -1353,7 +1671,7 @@ def test_cancel_during_upload_starts_no_later_run_and_deletes_every_registered_j
         def has_blob(self, sha):
             return False
 
-        def put_blob(self, sha, path):
+        def put_blob(self, sha, path, **kw):
             if path.name == "later.bin":
                 self.upload_entered.set()
                 assert self.release_upload.wait(2)
@@ -1550,6 +1868,9 @@ def test_cancel_all_stops_heartbeats_and_retries_a_failed_delete_once(monkeypatc
 
 
 @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGTERM"), reason="SIGTERM is unavailable")
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows has no SIGTERM: a program stopped by force can send nothing, and its lease runs out"
+)
 def test_sigterm_sends_cancel_for_an_inflight_job(tmp_path):
     import os
     import signal
@@ -1595,3 +1916,166 @@ except KeyboardInterrupt:
     child.send_signal(signal.SIGTERM)
     assert child.wait(timeout=10) == 0
     assert marker.read_text() == "/v1/jobs/" + "a" * 32
+
+
+# ----------------------------------------------------------------------------- a configured worker is never passed over quietly
+def test_version_mismatch_warns_and_records_a_fallback(worker_factory, ctx_factory, monkeypatch):
+    """A reachable worker running other engine code (an old wheel) is not used: the run says so in a warning event,
+    the stage record's notices and its fallbacks, instead of quietly running the engine on this machine."""
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    rm.reset_clients()
+    real = rm.Client.health
+
+    def old_worker(self, max_age=math.inf, *, wait_s=0):  # noqa: ANN001, ANN202
+        h = json.loads(json.dumps(real(self, max_age, wait_s=wait_s)))
+        for info in (h.get("engines") or {}).values():
+            info["version"] = "old-wheel"
+        return h
+
+    monkeypatch.setattr(rm.Client, "health", old_worker)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    ctx.stage = "fake"
+    warns: list[tuple[str, str]] = []
+    monkeypatch.setattr(ctx.events, "notice", lambda kind, msg, **kw: warns.append((kind, msg)))
+    bound = select("fake", ctx)
+    assert "remote:cuda" not in bound.backends
+    bound.run(FakeReq(value=2), ctx)
+    rec = ctx.state["stages"]["fake"]
+    fb = [f for f in rec["fallbacks"] if f["from"] == "remote:cuda"]
+    assert fb and fb[0]["kind"] == "version_mismatch" and "update the worker" in fb[0]["error"]
+    assert any(n["kind"] == "remote_unused" for n in rec["notices"])
+    assert any(k == "warning" and "remote worker not used for fake/flaky-gpu" in m for k, m in warns)
+
+
+def test_worker_without_the_engine_warns_every_run(worker_factory, ctx_factory, monkeypatch):
+    """Said in each run, not once per process: a long-running `rushes serve` warns in its second run too."""
+    w = worker_factory(engines=["fake/ok"], busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    rm.reset_clients()
+    for _ in range(2):
+        notes: list[str] = []
+        ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+        ctx.stage = "fake"
+        monkeypatch.setattr(ctx.events, "notice", lambda kind, msg, _n=notes, **kw: _n.append(msg))
+        bound = select("fake", ctx)
+        assert [n["reason_kind"] for n in bound.notices] == ["not_offered"]
+        assert any("does not offer fake/flaky-gpu" in m for m in notes)
+
+
+def test_probe_selection_stays_silent(worker_factory, ctx_factory, monkeypatch):
+    """Cache keys and lane placement (probe) never warn: only the run's own selection does."""
+    w = worker_factory(engines=["fake/ok"], busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    rm.reset_clients()
+    notes: list[str] = []
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    monkeypatch.setattr(ctx.events, "notice", lambda kind, msg, **kw: notes.append(msg))
+    assert select("fake", ctx, probe=True).notices == []
+    assert notes == []
+
+
+def _resetting_response(exc: BaseException):
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            raise exc
+
+    return _Resp()
+
+
+def test_health_body_read_reset_raises_unavailable_and_triggers_wake(monkeypatch):
+    """A connection reset while reading a 200 /v1/health body becomes EngineError('unavailable')
+    and goes through the wake-and-retry path (#719)."""
+    cfg = rm.RemoteConfig(url="http://127.0.0.1:1", token=TOKEN, wake_timeout=2.0)
+
+    # Without wake: raises EngineError('unavailable'), not a raw ConnectionResetError.
+    c_no_wake = rm.Client(cfg)
+    monkeypatch.setattr(c_no_wake, "_req", lambda *a, **kw: _resetting_response(ConnectionResetError(104, "reset")))
+    with pytest.raises(EngineError) as ei:
+        c_no_wake.health(max_age=0.0)
+    assert ei.value.kind == "unavailable"
+
+    # With wake: first read resets, wake() runs, retry succeeds.
+    woken: list[int] = []
+    attempts = 0
+    ok_body = json.dumps({"rushes_worker": rm.PROTOCOL, "engines": {}}).encode()
+
+    class _OkResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return ok_body
+
+    c_wake = rm.Client(cfg, wake=lambda: woken.append(1))
+
+    def fake_req(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _resetting_response(ConnectionResetError(104, "reset"))
+        return _OkResp()
+
+    monkeypatch.setattr(c_wake, "_req", fake_req)
+    h = c_wake.health(max_age=0.0)
+    assert h["rushes_worker"] == rm.PROTOCOL
+    assert woken == [1]
+    assert attempts == 2
+
+
+def test_heartbeat_body_read_reset_raises_unavailable(monkeypatch):
+    """A reset or HTTPException while reading a 200 heartbeat body becomes EngineError('unavailable')."""
+    import http.client
+
+    cfg = rm.RemoteConfig(url="http://127.0.0.1:1", token=TOKEN)
+    for exc in (ConnectionResetError(104, "reset"), http.client.IncompleteRead(b"")):
+        c = rm.Client(cfg)
+        monkeypatch.setattr(c, "_req", lambda *a, _e=exc, **kw: _resetting_response(_e))
+        with pytest.raises(EngineError) as ei:
+            c.heartbeat_job("job-1")
+        assert ei.value.kind == "unavailable"
+
+
+def test_footage_that_arrives_counts_until_a_moment_after_the_last_piece(worker_factory, monkeypatch):
+    """The desktop app must not stop between two pieces, nor before the job that needs them is here."""
+    import http.client
+    import urllib.parse
+
+    from rushes import worker as worker_mod
+
+    w = worker_factory()
+    data = b"x" * 4096
+    sha = hashlib.sha256(data).hexdigest()
+    assert not w.worker.receiving()
+    con = http.client.HTTPConnection(urllib.parse.urlsplit(w.url).netloc, timeout=10)
+    con.putrequest("PUT", f"/v1/blobs/{sha}?offset=0&final=1")
+    con.putheader("Authorization", f"Bearer {TOKEN}")
+    con.putheader("Content-Length", str(len(data)))
+    con.endheaders()
+    con.send(data[:100])  # a slow network
+    end = time.monotonic() + 10
+    while not w.worker.receiving() and time.monotonic() < end:
+        time.sleep(0.01)
+    monkeypatch.setattr(worker_mod, "PIECE_AFTER_S", 0.0)
+    assert w.worker.receiving()  # on its way, however long it takes
+    con.send(data[100:])
+    assert con.getresponse().status == 200
+    con.close()
+    end = time.monotonic() + 10
+    while w.worker.receiving() and time.monotonic() < end:
+        time.sleep(0.01)
+    assert not w.worker.receiving()
+    monkeypatch.setattr(worker_mod, "PIECE_AFTER_S", 60.0)
+    assert w.worker.receiving()  # the next piece, or the job, may be on its way

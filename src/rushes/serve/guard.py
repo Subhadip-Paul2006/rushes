@@ -8,9 +8,11 @@ import ipaddress
 import os
 import re
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 
 from ..contract import RushesError
+from ..util import open_shared
 
 TOKEN_BYTES = 32  # secrets.token_urlsafe(TOKEN_BYTES)
 COOKIE = "rushes_t"  # the cookie is named per port: cookie_name(port). Browsers ignore ports when they send cookies
@@ -52,6 +54,16 @@ def check_bind(addr: str) -> str:
 
 def is_lan(addr: str) -> bool:
     return not ipaddress.ip_address(addr).is_loopback
+
+
+PASSED_ON = ("forwarded", "via", "x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip")
+
+
+def passed_on(headers: Iterable[str]) -> bool:
+    """Whether a proxy passed the request on, by the names of its headers. A proxy on this computer connects from here for
+    everybody, so what one has passed on is not from here. nginx and HAProxy send none of these by themselves: set
+    X-Forwarded-For, or start with ``--no-account``."""
+    return any(k in PASSED_ON or k.startswith("x-forwarded") for k in map(str.lower, headers))
 
 
 def _hostport(host: str, port: int) -> str:
@@ -148,7 +160,7 @@ def _open_checked(base: Path, segs: list[str]) -> int:
     """Without openat (Windows): open by path, then check AFTER the open that no part is a link and that the path
     still names the very file opened (same device and file id), so a swap before or after the open is refused."""
     p = _no_links(base, segs)
-    fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    fd = open_shared(p)
     try:
         _no_links(base, segs)
         a, b = os.fstat(fd), os.lstat(p)

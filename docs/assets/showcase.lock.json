@@ -1,0 +1,33 @@
+{
+  "edited_video": {
+    "rev": 1
+  },
+  "features": {
+    "rev": 19,
+    "watch": "cd78534ed15ad46912b71339d1417d0d043d8309c2b94415f3ed1b9d1fdfaed0"
+  },
+  "readme_before_after": {
+    "rev": 1,
+    "file": "2998e0eb41576c7187aabe1496fcd91efdbf73a81b34fc0ee6846cb6ee96f587"
+  },
+  "readme_hero": {
+    "rev": 4,
+    "file": "ea1ca3bc27c4cfed63dcfe5adb9fe7e85d3f82a441b0133475ba4099dd9e63f1"
+  },
+  "social_card": {
+    "rev": 3,
+    "file": "02e7ff5fa50fb741132708640634f45e0255bcb86fbbe5b54c50312d78627437"
+  },
+  "studio": {
+    "rev": 1,
+    "watch": "de1205450bc82b6697db2cf2e2a756ea6e4c4a196a79b95fcb5d08fb140009ae"
+  },
+  "studio_interview": {
+    "rev": 1,
+    "watch": "6c9b597b352015af14cfe1e220359a7742684858769795ac5ecbbc28fcf68049"
+  },
+  "thumbnails": {
+    "rev": 1,
+    "watch": "3503eff7f2234fd36b2ca298fd09fc0c7a54ba643f5b6f0ea8aa58ae1e23ee09"
+  }
+}

@@ -147,7 +147,7 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
             pass
 
     class Sess:
-        def __init__(self, path, sess_options=None, providers=None):
+        def __init__(self, path, sess_options=None, providers=None, provider_options=None):
             seen.update(path=path, arena=sess_options.enable_cpu_mem_arena, providers=providers)
 
         def get_providers(self):
@@ -186,11 +186,14 @@ def _fake_ort(monkeypatch, available: list[str], active: list[str] | None, raise
             self.config[k] = v
 
     class Sess:
-        def __init__(self, path, sess_options=None, providers=None):
+        def __init__(self, path, sess_options=None, providers=None, provider_options=None):
+            if sess_options.config.get("session.disable_cpu_ep_fallback") == "1" and "CPUExecutionProvider" in providers:
+                raise RuntimeError("INVALID_ARGUMENT : Conflicting session configuration")  # as the real one
             if raises and sess_options.config.get("session.disable_cpu_ep_fallback") == "1":
                 raise RuntimeError(raises)
             self.providers = list(providers or [])
             self.opts = sess_options
+            self.provider_options = provider_options
             self.runs = 0
             last["sess"] = self
 
@@ -223,11 +226,26 @@ def _fake_ort(monkeypatch, available: list[str], active: list[str] | None, raise
 
 def test_ort_session_silent_cpu_fallback_is_unavailable(monkeypatch, tmp_path):
     # CUDA is listed but its libraries are missing: onnxruntime quietly builds a CPU session
-    _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"])
+    _fake_ort(
+        monkeypatch,
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        ["CPUExecutionProvider"],
+        raises=r"failed to load C:\Us" r"ers\Alice\onnxruntime\cudnn64_9.dll",
+    )
     with pytest.raises(EngineError) as e:
         hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
     assert e.value.kind == "unavailable"
     assert "CUDAExecutionProvider" in str(e.value)
+    assert e.value.provider_creation_failed is True
+    assert "provider error: failed to load" in str(e.value)
+    assert "Alice" not in str(e.value)
+
+
+def test_ort_session_disables_max_cudnn_workspace_by_default(monkeypatch, tmp_path):
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    cuda = last["sess"].provider_options[0]
+    assert cuda["cudnn_conv_use_max_workspace"] == "0"
 
 
 def test_ort_session_gpu_provider_missing_is_unavailable(monkeypatch, tmp_path):
@@ -252,7 +270,9 @@ def test_ort_session_accepts_requested_provider_and_cpu(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(importlib.util.find_spec("onnxruntime") is None, reason="needs the matte extra (onnxruntime)")
 def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
+    )
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
@@ -261,7 +281,9 @@ def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
 
 
 def test_doctor_bad_profile_is_a_warning_not_a_crash(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    ffmpeg = {"present": True, "encoders": ["libx264"], "working_encoders": {"libx264": True}}
+    caps = dict(CPU_ONLY, tools={"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}, ffmpeg=ffmpeg, python={})
+    monkeypatch.setattr(hardware, "detect", lambda **kw: caps)
     main(["doctor", "--json", "--profile", "no-such-profile"])
     env = json.loads(capsys.readouterr().out)
     assert env["ok"] is True and env["data"]["caps"]["cpu_count"] == 8
@@ -270,7 +292,9 @@ def test_doctor_bad_profile_is_a_warning_not_a_crash(capsys, monkeypatch):
 
 def test_memory_detection_respects_cgroup_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * 1024**3 // 4096}[k])
+    monkeypatch.setattr(
+        hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * 1024**3 // 4096}[k], raising=False
+    )
     assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(64.0)
     (tmp_path / "memory.max").write_text(str(4 * 1024**3))
     assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(4.0)
@@ -306,7 +330,7 @@ def test_cgroup_limit_walks_up_and_takes_the_lowest_of_max_and_high(tmp_path):
         },
     )
     gb, where = hardware.cgroup_limit_gb(proc, root)
-    assert gb == pytest.approx(22.0) and where.endswith("/a/memory.high")
+    assert gb == pytest.approx(22.0) and Path(where).as_posix().endswith("/a/memory.high")
 
 
 def test_cgroup_limit_none_when_unlimited_or_absent(tmp_path):
@@ -323,13 +347,15 @@ def test_cgroup_limit_ignores_v1_lines_and_reads_the_v2_one(tmp_path):
 
 def test_budget_inside_a_cgroup_is_sixty_percent_of_the_cgroup_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * GB // 4096}[k])
+    monkeypatch.setattr(
+        hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * GB // 4096}[k], raising=False
+    )
     proc, root = _cgroup_tree(tmp_path, {"a": {"memory.high": str(10 * GB)}})
     monkeypatch.setattr(hardware, "PROC_CGROUP", proc)
     monkeypatch.setattr(hardware, "CGROUP_ROOT", root)
     assert hardware.total_ram_gb() == pytest.approx(10.0)
     assert hardware.max_memory_gb(0) == pytest.approx(6.0)
-    assert hardware.memory_source()[1].endswith("/a/memory.high")
+    assert Path(hardware.memory_source()[1]).parts[-2:] == ("a", "memory.high")
     big = _cgroup_tree(tmp_path / "big", {"a": {"memory.max": str(128 * GB)}})  # a limit above the host: the host wins
     monkeypatch.setattr(hardware, "PROC_CGROUP", big[0])
     monkeypatch.setattr(hardware, "CGROUP_ROOT", big[1])
@@ -337,15 +363,53 @@ def test_budget_inside_a_cgroup_is_sixty_percent_of_the_cgroup_limit(tmp_path, m
     assert hardware.memory_source()[1] == "host RAM"
 
 
+def test_a_wedged_vulkan_driver_never_blocks_detection_and_cpu_never_asks_it(monkeypatch):
+    """#478: `vulkaninfo` on a wedged driver cannot even be killed, so the wait for it is bounded from outside."""
+    import threading
+    import time
+
+    asked, release = [], threading.Event()
+
+    def held(command, **kw):
+        asked.append(command[0])
+        release.wait(30)  # the end of a killed process in state D never comes
+        raise OSError
+
+    monkeypatch.setattr(hardware.procs, "run_group", held)
+    monkeypatch.setattr(hardware, "CHECK_S", 0.0)
+    monkeypatch.setattr(hardware, "_VULKAN", hardware.Check("vulkaninfo", "--summary"))
+    monkeypatch.setattr(hardware, "which", lambda name: "/x/vulkaninfo" if name == "vulkaninfo" else None)
+    try:
+        t0 = time.monotonic()
+        caps = hardware.detect(probe_encoders=False)
+        assert caps["vulkan"] is False and caps["not_known"] == ["vulkaninfo"]
+        assert asked == ["vulkaninfo"] and time.monotonic() - t0 < 15
+        asked.clear()
+        assert hardware.detect(probe_encoders=False, accel="cpu")["not_known"] == [] and not asked
+    finally:
+        release.set()
+
+
+def test_a_run_tells_detection_its_accel(ctx_factory, monkeypatch):
+    seen = []
+    monkeypatch.setattr(hardware, "detect", lambda **k: seen.append(k) or {})
+    assert ctx_factory(**{"hardware.accel": "cpu", "hardware.encode": "cpu"}).caps == {}
+    assert seen == [{"probe_encoders": False, "accel": "cpu"}]
+
+
 def test_doctor_names_the_cgroup_behind_the_budget(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
+    )
     monkeypatch.setattr(hardware, "memory_source", lambda *a: (10.0, "cgroup /sys/fs/cgroup/a/memory.high"))
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["max_memory_gb"] == pytest.approx(6.0)
     assert env["data"]["memory_limit"] == {"gb": 10.0, "source": "cgroup /sys/fs/cgroup/a/memory.high"}
     monkeypatch.setattr(
-        hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node="")
+        hardware,
+        "detect",
+        lambda probe_encoders=True, **_: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node=""),
     )
     main(["doctor"])
     out = capsys.readouterr().out
@@ -470,11 +534,13 @@ def test_nvidia_hint_and_a_group_member_without_access(probe_env, monkeypatch):
 def test_doctor_prints_the_device_hint(capsys, monkeypatch):
     hint = "VAAPI unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render $USER"
     caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, gpu_devices=[], device_hints=[hint])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert hint in env["warnings"]
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}, tools={}, node=""))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(caps, ffmpeg={"present": False}, tools={}, node="")
+    )
     main(["doctor"])
     assert hint in capsys.readouterr().out
 
@@ -510,7 +576,7 @@ def test_cgroup_v1_reads_the_process_memory_path(tmp_path):
     proc = tmp_path / "proc-cgroup"
     proc.write_text("7:memory:/user/job\n3:cpu:/user/job\n")
     gb, where = hardware.cgroup_limit_gb(str(proc), str(root))
-    assert gb == pytest.approx(5.0) and where.endswith("memory/user/job/memory.limit_in_bytes")
+    assert gb == pytest.approx(5.0) and Path(where).as_posix().endswith("memory/user/job/memory.limit_in_bytes")
 
 
 def _profiled(monkeypatch, tmp_path, nodes, dur=1000):
@@ -591,3 +657,62 @@ def test_ort_cpu_session_is_not_profiled(monkeypatch, tmp_path):
     sess = hardware.ort_session(tmp_path / "m.onnx", ["cpu"])
     assert not getattr(last["opts"], "enable_profiling", False)
     assert sess is last["sess"]
+
+
+def _caps(*working: str) -> dict:
+    return {"ffmpeg": {"working_encoders": {name: True for name in working}}}
+
+
+def test_pick_encoder_auto_prefers_working_gpu_encoder():
+    enc = hardware.ENCODERS["cuda"]["h264"]
+    assert hardware.pick_encoder("auto", "h264", _caps(enc)) == ("cuda", enc)
+
+
+def test_pick_encoder_auto_without_working_gpu_falls_back_to_cpu():
+    assert hardware.pick_encoder("auto", "h264", _caps()) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+    assert hardware.pick_encoder("auto", "h264", {}) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+
+
+def test_pick_encoder_explicit_pref_falls_back_when_encoder_not_working():
+    assert hardware.pick_encoder("cuda", "h264", _caps()) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+
+
+def test_pick_encoder_codec_missing_on_accel_falls_through_to_cpu():
+    # videotoolbox lists no av1 encoder, so even a working h264 one cannot serve av1.
+    assert "av1" not in hardware.ENCODERS["videotoolbox"]
+    working = hardware.ENCODERS["videotoolbox"]["h264"]
+    assert hardware.pick_encoder("videotoolbox", "av1", _caps(working)) == ("cpu", hardware.ENCODERS["cpu"]["av1"])
+
+
+def test_pick_encoder_unknown_codec_returns_cpu_h264():
+    assert hardware.pick_encoder("auto", "vp9", _caps()) == ("cpu", "libx264")
+    assert hardware.pick_encoder("cuda", "vp9", _caps(hardware.ENCODERS["cuda"]["h264"])) == ("cpu", "libx264")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (None, "yuv420p"),
+        ("", "yuv420p"),
+        ("yuv420p", "yuv420p"),
+        ("yuv444p", "yuv420p"),
+        ("yuv420p10le", "yuv420p10le"),
+        ("yuv422p12be", "yuv422p12be"),
+        ("yuv420p9le", "yuv420p9le"),
+        ("gray16le", "gray16le"),
+    ],
+)
+def test_mezzanine_pix_fmt_keeps_only_more_than_8_bit_formats(source, expected):
+    assert hardware.mezzanine_pix_fmt(source) == expected
+
+
+def test_desktop_preloads_nvidia_wheels_before_the_cuda_session(monkeypatch, tmp_path):
+    calls = []
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    monkeypatch.setattr(
+        sys.modules["onnxruntime"], "preload_dlls", lambda directory: calls.append((directory, "sess" in last)), raising=False
+    )
+    monkeypatch.setenv("RUSHES_DESKTOP", "cuda")
+    hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    hardware._preload_cuda.cache_clear()
+    assert calls == [("", False)]

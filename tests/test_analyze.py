@@ -92,6 +92,21 @@ def test_activity_detects_scene_change(ctx_factory, tmp_path, fake_face):
     assert by_s[2.0] > by_s[1.0] and by_s[2.0] > by_s[3.0]  # the cut is the busiest second
 
 
+@pytest.mark.parametrize("cut", [61, 62, 63, 64, 66, 67])
+def test_scene_frame_is_exact_between_samples(ctx_factory, tmp_path, fake_face, cut):
+    """A cut that is not on a sample time: the 5 fps proxy's nearest-frame sample can already show the next shot, so
+    the refined frame is searched over every source frame either sample can hold, never a frame before the change."""
+    graph = (
+        f"testsrc2=size=320x180:rate=30,trim=end_frame={cut}[a];smptebars=size=320x180:rate=30:d=2[b];[a][b]concat=n=2:v=1:a=0"
+    )
+    main = _clip(tmp_path / "cut.mp4", graph, 4)
+    ctx = _ctx(ctx_factory, main, 4.0, **{"face.engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert [s["frame"] for s in r["scenes"]] == [cut], r["scenes"]
+    assert r["scenes"][0]["t"] == pytest.approx(cut / 30, abs=1e-3)
+
+
 def test_take_without_face_engine_records_reason(ctx_factory, tmp_path, monkeypatch):
     """Review focus 2: no face extra installed (or no face visible) must not fail the stage."""
     monkeypatch.setattr(FACE, "_engines", {})
@@ -515,13 +530,69 @@ def test_sample_count_format_duration_does_not_subtract_nonzero_start(tmp_path, 
     assert A._sample_count(tmp_path / "in.mkv", 5.0) == 20
 
 
-def test_proxy_validation_rejects_successful_truncated_output(tmp_path):
+def _late_picture(path: Path, rate: str, frames: int, delay: float) -> Path:
+    """A clip cut from a longer one: the sound starts at zero, the first picture ``delay`` seconds later."""
+    _ff(
+        *("-itsoffset", delay, "-f", "lavfi", "-i", f"testsrc=size=96x54:rate={rate}"),
+        *("-f", "lavfi", "-i", "sine=d=1", "-frames:v", frames, "-c:v", "libx264", "-preset", "ultrafast", path),
+    )
+    return path
+
+
+RATES = ["24000/1001", "30000/1001", "60000/1001", "30"]
+
+
+@pytest.mark.parametrize("rate", RATES)
+def test_every_length_and_start_passes_the_sample_count_check(ctx_factory, tmp_path, rate):
+    """#428: "151 samples, expected 150". The count follows ffmpeg's clock: where the picture starts and ends on it."""
+    from rushes.stages import analyze as A
+
+    for frames in range(50, 56):
+        for delay in (0.05, 0.11):
+            for kind in ("mp4", "mkv"):
+                clip = _late_picture(tmp_path / f"late.{kind}", rate, frames, delay)
+                proxy = tmp_path / "proxy.mkv"
+                subprocess.run(A.proxy_args(clip, proxy, 5.0, (96, 54), "cpu"), check=True, capture_output=True)
+                A.validate_proxy(proxy, expected_samples=A.sample_range(clip, 5.0), fps=5.0)
+
+
+@pytest.mark.parametrize("rate", RATES)
+def test_analyze_runs_on_fractional_frame_rates(ctx_factory, tmp_path, fake_face, rate):
+    frames = 56 if rate == "24000/1001" else 52 if rate == "60000/1001" else 51
+    main = _late_picture(tmp_path / "take.mp4", rate, frames, 0.05)
+    ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    rush = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert rush["samples"] == len(rush["faces"]) > 3
+
+
+def test_a_proxy_two_samples_short_still_fails(tmp_path, monkeypatch):
     from rushes.pipeline import StageFailed
     from rushes.stages import analyze as A
 
+    said: list[str] = []
+    monkeypatch.setattr(A, "log", said.append)
+
+    clip = _late_picture(tmp_path / "take.mp4", "30000/1001", 150, 0.05)
+    proxy = tmp_path / "proxy.mkv"
+    args = A.proxy_args(clip, proxy, 5.0, (96, 54), "cpu")
+    subprocess.run([*args[:-1], "-frames:v", "23", args[-1]], check=True, capture_output=True)
+    with pytest.raises(StageFailed, match="picture of the recording is damaged"):
+        A.validate_proxy(proxy, expected_samples=A.sample_range(clip, 5.0), fps=5.0)
+    assert "23 analyze samples; expected 25" in said[-1]  # the numbers are for the log
+
+
+def test_proxy_validation_rejects_successful_truncated_output(tmp_path, monkeypatch):
+    from rushes.pipeline import StageFailed
+    from rushes.stages import analyze as A
+
+    said: list[str] = []
+    monkeypatch.setattr(A, "log", said.append)
+
     proxy = _clip(tmp_path / "short.mkv", "testsrc2=size=320x180:rate=5", 1)
-    with pytest.raises(StageFailed, match="samples"):
+    with pytest.raises(StageFailed, match="picture of the recording is damaged"):
         A.validate_proxy(proxy, expected_samples=10, fps=5.0)
+    assert "5 analyze samples; expected 10" in said[-1]
 
 
 def test_low_memory_budget_caps_peak_analysis_ffmpeg_jobs(ctx_factory, monkeypatch):
@@ -698,3 +769,52 @@ def test_proxy_records_cpu_when_gpu_acceleration_is_requested(ctx_factory, tmp_p
     state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["analyze"]
     assert state["decode"] == {"main": "cpu"}
     assert len(read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]["faces"]) == 10
+
+
+def test_known_joins_are_cuts_whatever_the_picture_says():
+    """Joined recordings: a join the detector missed is added, one it saw a sample off is not counted twice."""
+    from rushes.stages.analyze import join_samples, with_joins
+
+    known = join_samples([56.52, 102.03, 400.0], 5.0, 0, 750)
+    assert list(known) == [283, 510]  # nearest sample; a join past the end is none
+    assert with_joins([100, 284], known) == [100, 283, 510]
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_two_alike_recordings_joined_are_two_scenes(tmp_path):
+    """The same steady picture on both sides of the join: nothing to see, but the face track must not cross it."""
+    import json
+    import subprocess
+
+    from rushes.pipeline import Ctx, load_stages
+    from rushes.profiles import load
+
+    take = tmp_path / "t"
+    take.mkdir()
+    for i, secs in enumerate((2.6, 3.4), 1):
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=320x180:r=30:d={secs}", "-f", "lavfi", "-i",
+             f"sine=r=48000:d={secs}", "-pix_fmt", "yuv420p", str(take / f"clip{i}.mp4")],
+            check=True,
+        )  # fmt: skip
+    profile = load("vlog", hardware="cpu", overrides=["ingest.clips=clip*.mp4"])
+    ctx = Ctx(take=take, outdir=take / "run", profile=profile)
+    for name in ("ingest", "analyze"):
+        load_stages()[name].fn(ctx)
+    join = json.loads(ctx.w("ingest.json").read_text())["clips"][1]["t0"]
+    scenes = json.loads(ctx.w("analysis.json").read_text())["rushes"]["main"]["scenes"]
+    assert [s["frame"] for s in scenes if abs(s["t"] - join) < 0.05] == [round(join * 30)]
+
+
+def test_proxy_reports_a_full_disk_even_when_the_volume_has_space(ctx_factory, monkeypatch):
+    import threading
+
+    from rushes.contract import RushesError
+    from rushes.stages import analyze
+
+    ctx = ctx_factory()
+    result = subprocess.CompletedProcess(["ffmpeg"], 228, stderr="No space left on device")
+    monkeypatch.setattr(analyze.ffprogress, "run", lambda *a, **k: result)
+    with pytest.raises(RushesError, match="disk is full") as error:
+        analyze._proxy(ctx, ctx.take / "take.mp4", "main", 5, (96, 54), [], threading.Semaphore())
+    assert str(ctx.outdir) in error.value.message

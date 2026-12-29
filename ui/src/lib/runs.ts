@@ -25,8 +25,16 @@ export function orderRuns(rows: RunRow[], times: Record<string, number | null | 
 }
 
 /** The run a take view should open on: the running run, else the newest. */
+/** The view that shows a run best when its project is opened. */
+export function viewOf(run: RunRow): 'storyboard' | 'run' | 'review' {
+  if (!run.running && run.status === 'none' && run.storyboard) return 'storyboard';
+  return !run.running && run.status === 'done' ? 'review' : 'run';
+}
+
 export function leadRun(rows: RunRow[], times: Record<string, number | null | undefined> = {}): RunRow | undefined {
-  return orderRuns(rows, times)[0];
+  const [first, ...rest] = orderRuns(rows, times);
+  // nothing was run yet: the profile that has a storyboard says more than one that has nothing
+  return first?.status === 'none' && !first.running && !first.storyboard ? (rest.find((r) => r.status === 'none' && r.storyboard) ?? first) : first;
 }
 
 export interface Interrupted {
@@ -41,14 +49,14 @@ export interface Interrupted {
  * failed with kind "interrupted" (Ctrl-C, a cancel, or `rushes serve` stopping, which cancels its runs).
  */
 export function interrupted(status: Status | null | undefined): Interrupted | null {
-  const stages = Object.entries(status?.stages ?? {});
+  const stages = Object.entries(status?.stages ?? {}).filter(([name]) => !status?.unneeded?.[name]);
   const hit = stages.find(([, s]) => s.status === 'failed' && (s.kind === 'interrupted' || s.error === 'interrupted'));
   if (!hit) return null;
   const at = hit[1].at ? Date.parse(hit[1].at) / 1000 : NaN;
   return { stage: hit[0], at: Number.isNaN(at) ? null : at, done: stages.filter(([, s]) => s.status === 'done').length };
 }
 
-const STATUS_TEXT: Record<string, string> = { done: 'Finished', failed: 'Stopped', partial: 'Part done', none: 'Not run' };
+const STATUS_TEXT: Record<string, string> = { done: 'Finished', failed: 'Stopped', partial: 'Part done', waiting: 'Waiting for you', none: 'Not run' };
 export const runStatusText = (row: RunRow): string => (row.running ? 'Running' : (STATUS_TEXT[row.status] ?? row.status));
 
 /** "just now", "5 min ago", "3 h ago", "2 days ago", or a date. */

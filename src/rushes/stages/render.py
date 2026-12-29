@@ -5,23 +5,47 @@ Window path otherwise: per-piece mezzanine (written by the last enabled pixel-ch
 or source reads with the picture plan, composite windows split where the overlay set changes, captions last per window,
 lossless FFV1 parts joined with explicit durations, one delivery encode. Both are frame-exact: the master has
 ``sum(f1 - f0) = round(runtime * fps)`` frames, checked here (a mismatch fails the stage with ``gate_failed``).
+
+Invariants:
+- Record the mix and overlays carried by the master. Test: tests/test_toolreport.py::test_master_must_carry_the_result
+- Record the overlays that play over the held last picture too. Test: tests/test_render_timing.py::test_an_end_card_after_the_edit_is_in_the_master_record
+- Fail rendering if the recorded effects mix is missing. Test: tests/test_sound_stage.py::test_sfx_master_missing_means_a_rerun_and_render_never_falls_back
+- Record whether anything in the master was generated. Test: tests/test_generated_media.py::test_a_real_run_notes_it_in_the_finished_files
+- Exclude the effects record from cache inputs when effects are off. Test: tests/test_sound_stage.py::test_render_key_ignores_sfx_record_and_code_when_sfx_is_off
 """
 
 from __future__ import annotations
 
+import importlib
 import shutil
 from dataclasses import replace
 from pathlib import Path
 
-from .. import mezzanine
+from .. import exposure_match, made_facts, mezzanine, nle
+from .. import join_style as J
 from .. import overlays as overlays_mod
 from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
+from ..failed_checks import failed_checks
+from ..fonts import BOLD, BUNDLED, INTER_DIR, REGULAR
+from ..footage import owed
 from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
-from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
+from ..media import (
+    Colour,
+    audio_streams,
+    count_frames,
+    fps_rational,
+    keyframe_gap_s,
+    output_colour,
+    probe,
+    read_from_the_start,
+    source_frame,
+    video_stream,
+)
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
-from ..render import fastpath
+from ..render import fastpath, hwdec, several, watermark
+from ..render.aside import Framing
 from ..render.camera import Seg
 from ..render.compose import (
     Source,
@@ -31,22 +55,55 @@ from ..render.compose import (
     conform_bumper,
     edge_fades,
     encode_delivery,
+    held_runs,
     hold_frame,
     join_audio,
+    runs_past,
+    soften_part_join,
 )
 from ..render.moves_io import load_dissolves, load_segments, moves_input
-from ..render.windows import Window, limit_runs, split_windows
-from ..timeline import from_dicts, intro_frame_range, output_fps
+from ..render.windows import Window, limit_runs, split_range, split_windows
+from ..timeline import from_dicts, intro_frame_range, output_fps, video_offset_s, video_tail_clone_frames
 from ..util import log
+from .picture import load_plan
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
 MAX_RUNS = 8  # pieces (open decoders) per window part
-BUNDLED_FONTS = Path(__file__).resolve().parents[1] / "data" / "fonts"
 
 
-def caption_fontsdir(ctx: Ctx) -> str | None:
-    """Brand fonts when configured; emphasis mode otherwise gets the bundled OFL Inter used by its ASS style."""
-    return ctx.p("brand_values.font_dir") or (str(BUNDLED_FONTS) if ctx.p("captions.mode", "running") == "emphasis" else None)
+def caption_fontsdir(ctx: Ctx) -> str:
+    """The primary caption font directory: the brand's own faces, else the folder of a face that comes with Rushes."""
+    face = BUNDLED.get(str(ctx.p("brand_values.font") or "").casefold())
+    folder = str(ctx.p("brand_values.font_dir") or "")
+    if folder and (face is None or Path(folder).expanduser().is_dir()):
+        return folder
+    return str(face.parent if face else INTER_DIR)
+
+
+def burn_fontsdir(ctx: Ctx, folder: Path | None = None) -> str:
+    """libass accepts one folder. Include the same Inter fallback used for measurement, and the named face of Rushes where the
+    brand's folder does not have it. A brand folder is copied into ``folder`` (the render's own scratch by default; a stage that runs beside the render names one of its own)."""
+    from ..captions_place import font_file  # noqa: PLC0415
+
+    brand = Path(caption_fontsdir(ctx)).expanduser()
+    if brand == INTER_DIR or not brand.is_dir():
+        return str(INTER_DIR)
+    folder = folder or ctx.w(RENDER_DIR) / "fonts"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    for face in brand.iterdir():
+        if face.is_file() and face.suffix.lower() in {".ttf", ".otf", ".ttc"}:
+            shutil.copyfile(face, folder / face.name)
+    family = str(ctx.p("brand_values.font") or "")
+    ours = [(family, False, BUNDLED[family.casefold()])] if family.casefold() in BUNDLED else []
+    for name, bold, face in (("Inter", False, REGULAR), ("Inter", True, BOLD), *ours):
+        if font_file(name, bold, str(brand)) == str(face):
+            target = folder / face.name
+            while target.exists():
+                target = target.with_name("fallback-" + target.name)
+            shutil.copyfile(face, target)
+    return str(folder)
 
 
 def _without_intro_gap(windows: list[Window], intro: dict | None, fps: float) -> list[Window]:
@@ -77,14 +134,65 @@ def master_audio(ctx: Ctx, strict: bool = True) -> Path:
         mix = str(read_artifact(rec, "sfx").get("mix") or "")
         if mix.startswith("work/") and mix != "work/mix.wav":
             if strict and not (ctx.outdir / mix).exists():  # never a silent fallback to the master without its SFX
-                raise StageFailed(f"{mix} is missing, but work/sfx.json says the master carries it", fix="rushes run --from sfx")
+                raise StageFailed(
+                    f"{mix} is missing, but work/sfx.json says the master carries it",
+                    fix="rushes run --from sfx",
+                    detail="The finished sound mix is missing. Recreate the sound effects.",
+                )
             return ctx.outdir / mix
     return ctx.w("mix.wav")
+
+
+def fill_tail(audio: Path, dst: Path) -> Path:
+    """Carry quiet room air through a silent hold or end card, leaving the mix and speech untouched."""
+    import numpy as np
+    import soundfile as sf
+
+    from ..audio import soundpack
+    from ..trims import envelope
+
+    info = sf.info(audio)
+    with sf.SoundFile(audio) as f:
+        sr = f.samplerate
+        start = max(0, len(f) - 20 * sr)
+        f.seek(start)
+        tail = f.read(dtype="float32", always_2d=True)
+    live = np.flatnonzero(envelope(tail, sr) > -75)
+    first = (int(live[-1]) + 1) * round(sr * 0.01) if live.size else 0
+    n = len(tail) - first
+    if n < sr * 0.03:
+        return audio
+    air = soundpack.render("room-air")[:n, : tail.shape[1]].copy()
+    air *= 10 ** (-60 / 20) / np.sqrt(np.mean(air**2))
+    ramp = round(sr * 0.02)
+    air[:ramp] *= np.linspace(0, 1, ramp)[:, None]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with sf.SoundFile(audio) as f:  # r+ refuses WAVs with a LIST (string) header; copied in blocks: two hours are 3 GB
+        with sf.SoundFile(dst, "w", sr, f.channels, info.subtype, format=info.format) as out:
+            for block in f.blocks(20 * sr, frames=start + first, dtype="float32", always_2d=True):
+                out.write(block)
+            out.write(tail[first:] + air)
+    return dst
 
 
 def load_moves(ctx: Ctx) -> list[Seg]:
     """The camera moves of work/moves.json as renderer segments (``stages.moves.load_segments``)."""
     return load_segments(ctx)
+
+
+def load_framing(ctx: Ctx) -> list[Framing]:
+    """How the speaker is framed while large type stands beside them (work/type.json); empty without it."""
+    from ..bigtype.saved import load  # noqa: PLC0415
+
+    doc = load(ctx) or {}
+    return [
+        Framing(
+            int(s["f0"]), int(s["f1"]), int(sc["f0"]), int(sc["f1"]), int(sc["lead"]), int(sc["tail"]), *map(float, s["view"])
+        )
+        for sc in doc.get("scenes") or []
+        for s in sc["shots"]
+        if [round(float(v), 6) for v in s["view"]] != [0.0, 0.0, 1.0]
+    ]
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -93,6 +201,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
     audio = [master] + ([ctx.w("sfx.json")] if master != ctx.w("mix.wav") else [])
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
+    if load_framing(ctx):  # the speaker moved aside for large type
+        fixed.append("type.json")
     fixed += [p.name for p in moves_input(ctx)]  # only when a move is placed: off leaves the render key as it was
     clips = []
     try:
@@ -100,26 +210,96 @@ def _inputs(ctx: Ctx) -> list[Path]:
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
     bumpers = [Path(v).expanduser() for v in (ctx.p("render.intro"), ctx.p("render.outro")) if v]
+    try:
+        mark = watermark.from_ctx(ctx)
+    except StageFailed:  # reported by the stage itself
+        mark = None
+    marks = [mark.image] if mark else []
     return (
-        [ctx.w(f) for f in fixed] + audio + overlays_mod.files(ctx) + clips + bumpers + [ctx.take / "edits.json"]
+        [ctx.w(f) for f in fixed] + audio + overlays_mod.files(ctx) + clips + bumpers + marks + [ctx.take / "edits.json"]
     )  # edits.json: redaction boxes are scan's (redact.json), keyed above
+
+
+def _key_values(ctx: Ctx, values: dict) -> dict:
+    """A picture nobody knew counts as unknown in the finished video until it is rendered with its source known; every
+    other render keeps its key."""
+    lost = owed.lost(owed.of_run(ctx.outdir, ctx.p)) if ctx is not None else []
+    return {**values, "lost": lost} if lost else values
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
     return fastpath.delivery_choices(ctx)
 
 
-def _gate_fail(ctx: Ctx, gate: str, message: str, fix: str) -> None:
+def _gate_fail(ctx: Ctx, gate: str, message: str, value: float, limit: float) -> None:
     """A render gate failed: the master on disk is not publishable. qa.json says so (publish refuses), then fail."""
     res = {"pass": False, "gates": {gate: False}, "failed": [gate], "warned": [], "info": {gate: message}}
-    write_artifact(ctx.o("qa.json"), "qa", res | {"file": str(ctx.o("master.mp4"))})
+    checks = failed_checks([gate], {})
+    checks[0].update(value=value, limit=limit)
+    res["failed_checks"] = checks
+    write_artifact(ctx.o("qa.json"), "qa", res | {"file": "master.mp4"})
     ctx.events.gate(gate, False)
-    raise StageFailed(message, kind="gate_failed", fix=fix)
+    raise StageFailed(
+        message,
+        kind="gate_failed",
+        fix=checks[0]["fix"],
+        failed_checks=checks,
+        detail=checks[0]["sentence"],
+        reportable=gate == "render.frame_count",
+    )
 
 
 def lead_pad_frames(edl: dict, fps: float) -> int:
     """Frames of the held first picture the render puts in front of the edit (``edl.json`` ``lead_pad_s``)."""
     return max(0, round(float(edl.get("lead_pad_s") or 0.0) * fps))
+
+
+def _tail_pad(
+    wl: Window, tail_n: int, sources: WindowSources, overlays: list[dict], enc: EncoderChoice, one: Path, hold: Path
+) -> tuple[list[tuple[Path, int]], set[str]]:
+    """The held last picture after the edit (``tail_n`` frames after window ``wl``, the edit's last), as parts, and the
+    ids of the overlays seen in it. An overlay that runs on past the edit, or starts after it (an end card that waits for
+    the last word), plays over the held picture: the hold is then composed like the windows, on the last picture without
+    those overlays."""
+    on = split_range(wl.f1, wl.f1 + tail_n, sources.fps, [o for o in overlays if str(o["id"]) in sources.overlays])
+    carried = {i for w in on for i in w.overlays}
+    last = replace(wl, out0=wl.out1 - 1 / sources.fps, f0=wl.f1 - 1, overlays=tuple(i for i in wl.overlays if i not in carried))
+    compose_window(last, sources, None, enc, one)
+    hold_frame(one, hold, tail_n, sources.fps, enc, sources.col)
+    if not carried:
+        return [(hold, tail_n)], carried
+    held = replace(
+        sources,
+        base=[(wl.f1, Source(str(hold), 0, tail_n))],  # the held picture, under the overlays that run on
+        pre=[],
+        cam_pre=[],
+        match=[],
+        cam_match=[],
+        fit="pad",  # the held frame is already the output size
+        cam=None,
+        pip=None,
+        redact={},
+        base_size=None,
+        post=[],
+        moves=[],
+        dissolves={},
+        framing=[],
+    )
+    parts = []
+    for k, w in enumerate(on):
+        dst = one.with_name(f"tail_pad_{k:02d}.mkv")
+        compose_window(w, held, None, enc, dst)
+        parts.append((dst, w.frames))
+    return parts, carried
+
+
+def mix_covers_tail(mix: Path, fps: float, edit_frames: int, tail_n: int) -> bool:
+    """The finished mix runs on past the edit through the held tail: the audio stage extends it there when a bed (music,
+    ambience) carries on under the end card (``audio.json`` ``tail``); otherwise it ends with the edit."""
+    import soundfile as sf
+
+    info = sf.info(str(mix))
+    return info.frames / info.samplerate * fps >= edit_frames + tail_n - 0.5
 
 
 def tail_pad_frames(edl: dict, fps: float) -> int:
@@ -134,9 +314,24 @@ def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
         if v:
             p = Path(v).expanduser()
             if not p.exists():
-                raise StageFailed(f"{role} clip not found: {p}", fix=f"fix render.{role} or set it to an empty string")
+                raise StageFailed(
+                    f"{role} clip not found: {p}",
+                    fix=f"fix render.{role} or set it to an empty string",
+                    detail=f"Check that the selected {role} clip is still available.",
+                )
             out.append((role, p))
     return out
+
+
+def _generated(ctx: Ctx, edl: dict) -> made_facts.Facts:
+    """What the new master shows and plays that was generated, noted now, while everything that went in is there."""
+
+    def find() -> made_facts.Facts:
+        mark = watermark.from_ctx(ctx)
+        files = [p for _, p in _bumpers(ctx)] + ([mark.image] if mark else [])
+        return made_facts.in_video(ctx, load_overlays(ctx), *files, pieces=edl["pieces"])
+
+    return made_facts.safely(find)
 
 
 def window_path(
@@ -164,13 +359,14 @@ def window_path(
     r = fps_rational(fps)
     f = float(r)
     pieces = from_dicts(edl["pieces"], fps)
-    off = float(ing.get("offsets", {}).get("main", 0.0))
+    off = video_offset_s(ing, "main")
+    main_tail = video_tail_clone_frames(ing, "main", fps)
     base: list[tuple[int, Source]] = []
     mezz_used = 0
     try:  # work/mezz only when a writer is enabled, and only the pieces its manifest lists
         mezz = mezzanine.resolve(ctx, writer, pieces, fps) if writer else {}
     except RushesError as e:
-        raise StageFailed(e.message, fix=e.fix) from None
+        raise StageFailed(e.message, fix=e.fix, detail="Check the video export settings.") from None
     for k, p in enumerate(pieces):
         if p.frames <= 0:
             continue
@@ -182,20 +378,30 @@ def window_path(
                     f"mezzanine {m.name} has {got} frames; piece {k} needs exactly {p.frames}",
                     kind="gate_failed",
                     fix=f"re-run the {writer} stage: every per-piece writer produces f1 - f0 frames at the output rate",
+                    detail="A processed clip no longer matches the length of the original.",
+                    reportable=True,
                 )
-            base.append((p.f0, Source(str(m), 0, p.frames)))
+            base += held_runs(p.f0, str(m), 0, p.frames, p.hold)
             mezz_used += 1
         else:
-            base.append((p.f0, Source(ing["main"], max(0, round((p.src0 + off) * f)), p.frames)))
+            base += held_runs(p.f0, ing["main"], source_frame(p.src0, off, fps), p.frames, p.hold, main_tail)
     cam = None
     if plan.get("pip") and ing.get("cam"):
         co = float(plan["pip"].get("offset", 0.0))
-        cam = [(p.f0, Source(ing["cam"], max(0, round((p.src0 + co) * f)), p.frames)) for p in pieces if p.frames > 0]
+        cam_tail = video_tail_clone_frames(ing, "cam", fps)
+        cam = [
+            run
+            for p in pieces
+            if p.frames > 0
+            for run in held_runs(p.f0, ing["cam"], source_frame(p.src0, co, fps), p.frames, p.cam_hold, cam_tail)
+        ]
     overlays = load_overlays(ctx)
-    src_pix = video_stream(probe(ing["main"])).get("pix_fmt")
+    vs = video_stream(probe(ing["main"])) or {}
+    src_pix = vs.get("pix_fmt")
     # window parts are always lossless FFV1; render.mezzanine only governs what the pixel stages write
     enc = mezzanine_encoder("ffv1", mezzanine_pix_fmt(src_pix))
     sources = WindowSources(
+        warn=lambda text: ctx.events.notice("warning", text),
         fps=fps,
         rate=f"{r.numerator}/{r.denominator}",
         width=int(plan["width"]),
@@ -204,19 +410,32 @@ def window_path(
         base=base,
         overlays={str(o["id"]): o for o in overlays},
         pre=list(plan.get("pre") or []),
+        cam_pre=list(plan.get("cam_pre") or []),
+        match=exposure_match.timeline(plan, "main", pieces, fps),
+        cam_match=exposure_match.timeline(plan, "cam", pieces, fps),
         fit=plan.get("fit", "pad"),
         cam=cam,
         pip=plan.get("pip") if cam else None,
-        fontsdir=caption_fontsdir(ctx),
+        fontsdir=burn_fontsdir(ctx) if ass else None,
         colour=colour,
         moves=load_moves(ctx),
         dissolves=load_dissolves(ctx),
+        framing=load_framing(ctx),
     )
     rd = ctx.w(RENDER_DIR)
-    for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
+    for old in [
+        *rd.glob("window_*"),
+        *rd.glob("intro*"),
+        *rd.glob("outro*"),
+        *rd.glob("joined*"),
+        *rd.glob("audio*"),
+        *rd.glob("tail_pad*"),
+    ]:
         old.unlink()
     boxes = redact_mod.load(ctx)
     sources.src_size = redact_mod.frame_size(ing["main"]) if boxes else (0, 0)  # decoded (rotated) size, like OCR's
+    if cam and any(b.get("rush") == "cam" for b in boxes):
+        sources.cam_size = redact_mod.frame_size(ing["cam"])
     blur = redact_mod.as_windows(boxes, *sources.src_size)
     sources.redact = {str(o["id"]): o for o in blur}
     intro_decision = edl.get("intro")
@@ -229,7 +448,11 @@ def window_path(
         total = round(float(edl["runtime"]) * fps)
         lo, hi = max(0, lo), min(total, hi)
         if hi <= lo:
-            raise StageFailed(f"render range {lo}-{hi} is empty", kind="gate_failed")
+            raise StageFailed(
+                f"render range {lo}-{hi} is empty",
+                kind="gate_failed",
+                detail="Choose a range that includes some of the recording.",
+            )
         selected = (lo, hi)
         windows = [
             Window(max(lo, w.f0) / fps, min(hi, w.f1) / fps, max(lo, w.f0), min(hi, w.f1), w.overlays)
@@ -241,17 +464,22 @@ def window_path(
         raise StageFailed(
             f"render range {selected[0]}-{selected[1]} contains only the configured intro",
             kind="gate_failed",
+            detail="Choose a range that includes some of the recording.",
         )
-    parts: list[tuple[Path, int]] = []
-    for i, w in enumerate(windows):
-        dst = rd / f"window_{i:04d}.mkv"
-        before = sum(n for _, n in parts)
-        with ctx.events.piece(piece=i, pieces=len(windows), before=before, frames=w.frames, total=edit_frames, span=(0.0, 0.8)):
-            compose_window(w, sources, ass, enc, dst)  # its ffmpeg reports frames while it runs (render.ff)
-        parts.append((dst, w.frames))
-        ctx.events.frame(dst, t=w.frames / 2 / fps, piece=i, t_out=w.out0 + w.frames / 2 / fps)  # live, throttled
-        done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
-        ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
+    planned = len(windows)
+    sources.hwdec = hwdec.exact(ctx, [s.path for _, s in base if s.path == ing["main"]] + ([ing["cam"]] if cam else []))
+    read_mb = {"": _picture_mb(vs), ing["main"]: _picture_mb(vs)}
+    if cam:
+        read_mb[ing["cam"]] = _picture_mb(video_stream(probe(ing["cam"])) or {})
+    gap_s = max(keyframe_gap_s(p) for p in read_mb if p) if any(s.path == ing["main"] for _, s in base) or cam else 0.0
+    for name in sorted({Path(p).name for p in read_mb if p and read_from_the_start(p)}):
+        text = f"{name} was cut without encoding it again, so it is read from its start for every piece, which takes longer"
+        log(f"render: {text}")
+        ctx.events.notice("notice", f"{text}. Converted once with a video program it is faster.")
+    todo = several.plan(ctx, windows, sources, read_mb, gap_s)
+    windows = todo.windows  # the long ones in parts
+    # windows are most of the work; the delivery encode is the last fifth
+    parts = several.compose_all(ctx, todo, sources, ass, enc, rd, (0.0, 0.8))
     mix = master_audio(ctx)
     timeline_frames = round(float(edl["runtime"]) * f)
     spans: list[list[int]] = []
@@ -261,18 +489,25 @@ def window_path(
         else:
             spans.append([w.f0, w.f1])
     audio_segments: list[tuple] = [(mix, hi - lo, lo) for lo, hi in spans] if selected else [(mix, timeline_frames)]
+    shown = {oid for w in windows for oid in w.overlays}
     bumper_frames = intro_frames = timeline_intro_frames = 0
+    inserts: list[Path] = []
     tail_n = 0 if selected else tail_pad_frames(edl, fps)
-    if tail_n and windows:  # the speech runs straight on in the source: hold the last picture, silent, after the last word
+    if tail_n and windows:  # the speech runs straight on in the source: hold the last picture after the last word
         one, hold = rd / "tail_pad_one.mkv", rd / "tail_pad.mkv"
         wl = windows[-1]
-        compose_window(replace(wl, out0=wl.out1 - 1 / fps, f0=wl.f1 - 1), sources, None, enc, one)
-        hold_frame(one, hold, tail_n, fps, enc, sources.col)
+        held, held_ids = _tail_pad(wl, tail_n, sources, overlays, enc, one, hold)
+        parts += held
+        shown |= held_ids
         bumper_frames += tail_n
-        parts.append((hold, tail_n))
-        audio_segments.append((None, tail_n))
+        if mix_covers_tail(mix, fps, timeline_frames, tail_n):  # a music bed carries on under the hold (audio stage)
+            audio_segments[-1] = (mix, timeline_frames + tail_n)
+        else:  # silence, filled with room air (fill_tail)
+            audio_segments.append((None, tail_n))
     for role, clip in [] if selected else _bumpers(ctx):  # a selected edit range never includes delivery bumpers
-        n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
+        insert_part = rd / f"{role}.mkv"
+        n = conform_bumper(clip, sources, enc, insert_part)
+        inserts.append(insert_part)
         bumper_frames += n
         if role == "intro":
             if intro_decision and intro_decision.get("place") == "after_hook":
@@ -282,6 +517,8 @@ def window_path(
                         f"conformed intro has {n} frames; the EDL planned {planned}",
                         kind="gate_failed",
                         fix="re-run cut so the intro duration and output frame rate are current",
+                        detail="A processed clip no longer matches the length of the original.",
+                        reportable=True,
                     )
                 a, b = intro_frame_range(edl) or (0, 0)
                 k = sum(w.f1 <= a for w in windows)
@@ -304,19 +541,68 @@ def window_path(
         intro_frames = pad_n
         parts.insert(0, (hold, pad_n))
         audio_segments.insert(0, (None, pad_n))
+    mark = watermark.from_ctx(ctx)  # the stings' spans before the soft joins below rename their parts
+    mark_skip = watermark.skip_ranges(parts, inserts, f) if mark else []
+    mark_chain = watermark.chain(mark, sources.width, sources.height, mark_skip) if mark else None
+    transition_s = 0.0 if selected else J.join_s(ctx.p, "bumper")  # transitions.bumper, else the render key
+    insert_edges: list[dict] = []
+    if transition_s > 0 and inserts:
+        serial = 0
+        for insert in inserts:
+            i = next((j for j, (path, _n) in enumerate(parts) if path == insert), -1)
+            for edge in (i, i + 1):
+                if edge <= 0 or edge >= len(parts):
+                    continue
+                pa, na = parts[edge - 1]
+                pb, nb = parts[edge]
+                da, db = rd / f"soft_{serial:02d}_a.mkv", rd / f"soft_{serial:02d}_b.mkv"
+                mixed = soften_part_join(pa, na, pb, nb, round(transition_s * fps / 2), fps, enc, sources.col, da, db)
+                parts[edge - 1], parts[edge] = (da, na), (db, nb)
+                boundary = sum(n for _p, n in parts[:edge])
+                insert_edges.append({"frame": boundary, "transition_frames": 2 * mixed, "hard": False})
+                serial += 1
+    elif inserts:
+        for insert in inserts:
+            i = next((j for j, (path, _n) in enumerate(parts) if path == insert), -1)
+            for edge in (i, i + 1):
+                if 0 < edge < len(parts):
+                    insert_edges.append({"frame": sum(n for _p, n in parts[:edge]), "transition_frames": 0, "hard": True})
     audio = mix
     if selected or bumper_frames:
         ch = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
         audio = rd / ("audio_range.wav" if selected else "audio_full.wav")
         join_audio(audio_segments, fps, audio, ch)
+    if not selected:
+        audio = fill_tail(audio, rd / "tail.wav")
     listing = rd / "joined.ffconcat"
     concat_windows(parts, fps, listing)
     frames = edit_frames + bumper_frames
+    # the edit's fade-up / fade-down shapes the edit only, never a bumper beside it; where the insert crossfade already
+    # softens that join, it is left out (a dip to black inside the dissolve)
+    roles = {role for role, _clip in ([] if selected else _bumpers(ctx))}
+    intro_before = "intro" in roles and not timeline_intro_frames  # an after-hook sting sits inside the edit
+    fade_in = float(edl.get("fade_in_s") or 0) if not selected or selected[0] == 0 else 0.0
+    fade_out = float(edl.get("fade_out_s") or 0) if not selected or selected[1] == timeline_frames else 0.0
+    if transition_s > 0:
+        fade_in = 0.0 if intro_before else fade_in
+        fade_out = 0.0 if "outro" in roles else fade_out
     dst, used, last = master, None, None
+    fades = edge_fades(
+        fade_in,
+        fade_out,
+        intro_frames / f,
+        (edit_frames if selected else timeline_frames) / f,
+        intro=intro_before,
+        outro="outro" in roles,
+    )
+    bitrate = audio_bitrate or ctx.p("render.audio_bitrate", "384k")
+    tries = choices or _delivery_choices(ctx)
     # one piece over every attempt: a GPU encode that falls back to CPU starts its count again, which the piece (and
     # the stage's high-water mark) keeps from running the fraction backwards
     with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames, span=(0.8, 1.0)):
-        for choice in choices or _delivery_choices(ctx):
+        if choices is None:  # the run's own master (not a draft proxy): the worker's encoder when it is faster (#702)
+            used = _remote_delivery(ctx, parts, audio, dst, fps, frames, bitrate, colour, fades, mark, mark_skip, sources, tries)
+        for choice in [] if used is not None else tries:
             log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
             try:
                 encode_delivery(
@@ -326,16 +612,12 @@ def window_path(
                     dst,
                     fps=fps,
                     frames=frames,
-                    audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
+                    audio_bitrate=bitrate,
                     colour=colour,
-                    fades=edge_fades(
-                        float(edl.get("fade_in_s") or 0) if not selected or selected[0] == 0 else 0.0,
-                        float(edl.get("fade_out_s") or 0) if not selected or selected[1] == timeline_frames else 0.0,
-                        intro_frames / f,
-                        (edit_frames if selected else timeline_frames) / f,
-                    ),
+                    fades=fades,
+                    mark=mark_chain,
                 )
-                used = {"accel": choice.accel, "encoder": choice.encoder}
+                used = {"accel": choice.accel, "encoder": choice.encoder, "args": list(choice.cargs)}  # what ran
                 break
             except StageFailed as e:
                 last = e
@@ -344,12 +626,14 @@ def window_path(
                     + ("falling back to CPU" if choice.accel != "cpu" else "no fallback left")
                 )
     if used is None:
-        raise last or StageFailed("delivery encode failed")
+        raise last or StageFailed("delivery encode failed", detail="The finished video could not be saved.")
     ctx.events.progress(fraction=1.0, frames=frames, message="delivery encode")
     result = {
         "encoder": used,
         "path": "windows",
-        "windows": len(windows),
+        "windows": planned,
+        "overlay_ids": sorted(shown),
+        "mix": f"work/{mix.name}",
         "mezzanine": enc.encoder,
         "mezzanine_writer": writer,
         "mezzanine_pieces": mezz_used,
@@ -358,11 +642,61 @@ def window_path(
         "intro_frames": intro_frames,
         "tail_pad_frames": tail_n,
         "timeline_intro_frames": timeline_intro_frames,
+        "parts_bytes": sum(p.stat().st_size for p, _ in parts),  # the next run reckons its space with it (workfiles)
         "intro_place": (intro_decision or {}).get("place", "start"),
+        "insert_edges": insert_edges,
+        "bumper_transition_s": transition_s,
     }
     if selected:
         result["frame_range"] = list(selected)
     return result
+
+
+def _picture_mb(vs: dict) -> float:
+    """What a decoder of this stream holds per picture, in MB (AV1's holds half as many again)."""
+    one = several.picture_mb(int(vs.get("width") or 1920), int(vs.get("height") or 1080), str(vs.get("pix_fmt") or "yuv420p"))
+    return one * (1.5 if vs.get("codec_name") == "av1" else 1.0)
+
+
+def _remote_delivery(
+    ctx: Ctx,
+    parts: list[tuple[Path, int]],
+    audio: Path,
+    dst: Path,
+    fps: float,
+    frames: int,
+    bitrate: str,
+    colour: Colour,
+    fades: list[str],
+    mark: watermark.Mark | None,
+    mark_skip: list[tuple[float, float]],
+    sources: WindowSources,
+    tries: list[EncoderChoice],
+) -> dict | None:
+    """The delivery encode on the remote worker's encoder when `rushes.engines.encode.lane` sends it there: the encoder
+    that ran, or None (this machine encodes). A worker that fails hands the encode back here, said in the run (#84)."""
+    encode_api = importlib.import_module("rushes.engines.encode")  # transport code: outside render's code key
+    frames_api = importlib.import_module("rushes.engines.frames")
+    bound, why = encode_api.lane(ctx)
+    if bound is None:
+        if str(ctx.profile.get("hardware.where.render", "auto") or "auto") == "remote":  # chosen, not possible: said
+            msg = f"render: the remote worker was chosen for the delivery encode, but {why}; it encodes here"
+            log(f"WARNING: {msg}")
+            ctx.events.notice("warning", msg, stage=ctx.stage)
+        return None
+    req = encode_api.request(
+        parts, audio, fps=fps, frames=frames, codec=str(ctx.p("hardware.codec", "h264")),
+        quality=int(ctx.p("hardware.quality", 20)), audio_bitrate=bitrate, colour=colour, fades=fades, mark=mark,
+        size=(sources.width, sources.height), skip=mark_skip,
+    )  # fmt: skip
+    log(f"render: delivery encode on the remote worker ({why})")
+    try:
+        return encode_api.run_remote(bound, req, ctx, dst)
+    except RushesError as e:
+        if not frames_api.may_fall_back(ctx, e):
+            raise
+        frames_api.fell_back(ctx, bound, e, tries[0].accel, 1)
+        return None
 
 
 def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colour: Colour) -> dict:
@@ -377,19 +711,44 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         fps,
         plan,
         ass,
-        caption_fontsdir(ctx),
+        burn_fontsdir(ctx) if ass else None,
         cam,
-        float(ing.get("offsets", {}).get("main", 0.0)),
+        video_offset_s(ing, "main"),
         colour,
         load_moves(ctx),
         load_dissolves(ctx),
         edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"])),
+        main_tail_clone=video_tail_clone_frames(ing, "main", fps),
+        cam_tail_clone=video_tail_clone_frames(ing, "cam", fps),
+        mark=watermark.chain(mark, plan["width"], plan["height"]) if (mark := watermark.from_ctx(ctx)) else None,
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames):  # one long encode
-        used = fastpath.encode(ctx, graph, inputs, master_audio(ctx), fps, frames, ctx.o("master.mp4"), colour)
+        mix = master_audio(ctx)
+        audio = fill_tail(mix, ctx.w(RENDER_DIR) / "tail.wav")
+        used = fastpath.encode(ctx, graph, inputs, audio, fps, frames, ctx.o("master.mp4"), colour)
     ctx.events.progress(fraction=1.0, frames=frames, message="single-pass encode")
-    return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0, "intro_frames": 0}
+    return {
+        "encoder": used,
+        "path": "fast",
+        "mix": f"work/{mix.name}",
+        "overlay_ids": [],
+        "frames": frames,
+        "bumper_frames": 0,
+        "intro_frames": 0,
+    }
+
+
+def _picture_ends_early(ing: dict, edl: dict, plan: dict) -> bool:
+    fps = output_fps(edl, ing)
+    pieces = from_dicts(edl["pieces"], fps)
+    for role in ["main"] + (["cam"] if plan.get("pip") and ing.get("cam") else []):
+        offset = video_offset_s(ing, "main") if role == "main" else plan["pip"]["offset"]
+        runs = fastpath.piece_starts(pieces, fps, offset, role=role)
+        last = max((a + (1 if any(held) else n) for a, n, *held in runs), default=0)
+        if runs_past(ing[role], last, video_tail_clone_frames(ing, role, fps), fps):
+            return True
+    return False
 
 
 def in_source_order(pieces: list[dict]) -> bool:
@@ -399,6 +758,9 @@ def in_source_order(pieces: list[dict]) -> bool:
 
 @stage(
     "render",
+    edits=("redact?",),
+    version=7,
+    key_values=_key_values,
     reads=[
         *(
             "render",
@@ -406,25 +768,46 @@ def in_source_order(pieces: list[dict]) -> bool:
             "hardware.encode",
             "hardware.codec",
             "hardware.quality",
+            "hardware.where.render",  # the remote worker's encoder, when chosen for it (#702)
             "captions.burn",
             "captions.mode",
+            "brand_values.font",
             "brand_values.font_dir",
+            "brand_values.templates_dir",  # whether a card template holds a generated picture
+            "brand_values.logo",  # the watermark's image when render.watermark_image is empty
         ),
-        *("cache.range_max_gb", *MEZZANINE_KEYS),
+        *("cache.range_max_gb", *MEZZANINE_KEYS, "transitions.bumper"),
     ],
     inputs=_inputs,
     outputs=["out/master.mp4"],
     tool="ffmpeg",
     needs=[
         *(f"work/{f}" for f in ("edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json")),
-        *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
-        *("work/camoverlay/**", "work/graphics/**", "work/layout/**", "work/cards/**"),  # overlay clips in manifests
-        *("work/moves.json", "work/broll/**", "work/sfx.json", "work/mix_sfx.wav"),
+        *(f"work/{f}" for f in ("audio.json", "broll.json", "scenes.json", "cards.json")),  # what was generated in it
+        *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json", "work/pins/*.json"),
+        *(
+            "work/camoverlay/**",
+            "work/graphics/**",
+            "work/layout/**",
+            "work/cards/**",
+            "work/scenes/**",
+        ),  # overlay clips in manifests
+        *(
+            "work/moves.json",
+            "work/broll.json",
+            "work/broll/**",
+            "work/sfx.json",
+            "work/mix_sfx.wav",
+            "work/type.json",
+            "work/spokentype/**",
+        ),
     ],
     writes=[
         "out/master.json",
         "out/master.part.mp4",
+        "out/master.part.sound/**",
         "out/qa.json",
+        "out/timeline-layered.otio",
         "work/render/**",
         "work/master.filter",
     ],  # qa.json: removed (a new master is ungated) or failed
@@ -436,7 +819,7 @@ def render(ctx: Ctx) -> None:
     ing, edl, plan = (
         read_artifact(ctx.w("ingest.json"), "ingest"),
         read_artifact(ctx.w("edl.json"), "edl"),
-        read_artifact(ctx.w("picture.json"), "picture"),
+        load_plan(ctx.w("picture.json"), ctx.profile),
     )
     burn = (
         bool(ctx.p("captions.burn", True))
@@ -455,18 +838,24 @@ def render(ctx: Ctx) -> None:
         and not lead_pad_frames(edl, output_fps(edl, ing))
         and not tail_pad_frames(edl, output_fps(edl, ing))
         and in_source_order(edl["pieces"])
+        and not _picture_ends_early(ing, edl, plan)  # the window path holds the last picture and says so, or says why it cannot
     )
     rd = ctx.w(RENDER_DIR)
     try:
         info = fast_path(ctx, ing, edl, plan, ass, colour) if fast else window_path(ctx, ing, edl, plan, ass, writer, colour)
         dst = ctx.o("master.mp4")
         got = count_frames(dst)
+        if fast and got < info["frames"]:  # its recording ends a picture earlier than it says
+            log("render: the recording ends before the edit does; its last picture is held")
+            info = window_path(ctx, ing, edl, plan, ass, writer, colour)
+            got = count_frames(dst)
         if got != info["frames"]:
             _gate_fail(
                 ctx,
                 "render.frame_count",
                 f"master has {got} frames; the EDL (and bumpers) need exactly {info['frames']}",
-                "report a bug with work/edl.json and the render filter scripts in work/",
+                got,
+                info["frames"],
             )
         pr = probe(dst)
         vs = video_stream(pr)
@@ -478,7 +867,8 @@ def render(ctx: Ctx) -> None:
                 ctx,
                 "render.av_duration",
                 f"master audio lasts {da:.3f} s, the picture {dv:.3f} s (more than one frame apart)",
-                "check work/mix.wav (the audio stage) and the bumpers' audio",
+                abs(dv - da),
+                1 / fps,
             )
         ctx.events.preview(dst)
     finally:
@@ -494,8 +884,12 @@ def render(ctx: Ctx) -> None:
         "expected_frames": info["frames"],
         "colour": {"space": colour.space, "primaries": colour.primaries, "trc": colour.trc, "range": "tv"},
         **info,
+        "shown": owed.of_run(ctx.outdir, ctx.p),  # whose pictures are in this very file (rushes.footage.owed)
     }
+    out["generated"] = _generated(ctx, edl).record(dst)
     write_artifact(ctx.o("master.json"), "master", out)
+    if layered := nle.write_layered(ctx):  # render.export_timeline = "layered": every decision on its own track
+        log(f"render: layered timeline {layered.name}")
     log(
         f"render: {dst.name} {out['width']}x{out['height']} {out['frames']} frames via {info['encoder']['encoder']} ({info['path']} path)"
     )

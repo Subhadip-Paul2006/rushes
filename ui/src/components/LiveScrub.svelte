@@ -2,7 +2,11 @@
   // #22 live scrub: scrub through every frame rendered so far while the run is going, and "Live" to jump back to the
   // newest frame and follow it. Touch first: pointer events with capture, a 44 px track, no hover-only parts.
   import { fmtTime } from '../lib/runModel';
+  import type { Decided } from '../lib/agentModel';
+  import type { Peaks } from '../lib/types';
+  import Icon from './Icon.svelte';
   import { nearestFrame, newestFrame, renderedSpans, stepFrame, type KeptFrame } from '../lib/frameStrip';
+  import { popIn, popOut } from '../lib/motion';
 
   let {
     frames,
@@ -10,6 +14,9 @@
     duration,
     following = $bindable(true),
     pinned = $bindable(null),
+    peaks = null,
+    decisions = [],
+    live = true,
   }: {
     frames: KeptFrame[];
     stage: string;
@@ -17,6 +24,10 @@
     duration: number;
     following?: boolean;
     pinned?: KeptFrame | null;
+    peaks?: Peaks | null;
+    decisions?: Decided[];
+    /** a run is going; else the newest picture is the last one it made */
+    live?: boolean;
   } = $props();
 
   const newest = $derived(newestFrame(frames));
@@ -27,6 +38,18 @@
   let dragT = $state<number | null>(null);
   const headT = $derived(dragT ?? (following ? (newest?.t_out ?? 0) : (pinned?.t_out ?? 0)));
   const pct = (t: number) => `${Math.min(100, Math.max(0, (t / span) * 100))}%`;
+  const markers = $derived(decisions.flatMap((d) => {
+    const t = (d as Decided & { video_t?: number }).video_t;
+    return typeof t === 'number' && Number.isFinite(t) ? [{ t, unsure: d.confidence != null && d.confidence < 0.7 }] : [];
+  }));
+  const wave = $derived.by(() => {
+    if (!peaks?.peaks?.length) return '';
+    const n = peaks.peaks.length; let max = 0; let path = '';
+    for (const [lo, hi] of peaks.peaks) max = Math.max(max, Math.abs(lo), Math.abs(hi));
+    max ||= 1;
+    for (let i = 0; i < n; i++) { const [lo, hi] = peaks.peaks[i]; const x = ((i + .5) / n) * 1000; path += `M${x.toFixed(1)} ${(50 - hi / max * 44).toFixed(1)}V${(50 - lo / max * 44).toFixed(1)}`; }
+    return path;
+  });
 
   let track: HTMLDivElement;
   function tAt(e: PointerEvent): number {
@@ -59,6 +82,11 @@
     following = true;
     pinned = null;
   }
+  function togglePlayback() {
+    if (!following) return goLive();
+    following = false;
+    pinned = newest;
+  }
   function key(e: KeyboardEvent) {
     let f: KeptFrame | null = null;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') f = stepFrame(frames, headT, e.key === 'ArrowLeft' ? -1 : 1);
@@ -79,9 +107,9 @@
 </script>
 
 <div class="scrub" role="group" aria-label="Live scrub">
-  <button class="live" class:on={following} aria-pressed={following} onclick={goLive} title="Jump to the newest rendered frame and follow it">
-    <i aria-hidden="true"></i>{following ? 'Live edge' : 'Go live'}
-  </button>
+  <button class="play btn icon ghost" aria-label={following ? 'Pause preview' : 'Play preview'} onclick={togglePlayback}><Icon name={following ? 'pause' : 'play'} /></button>
+  <span class="tc mono num" aria-hidden="true">{fmtTime(headT, true)}</span>
+  <div class="wrap">
   <div
     class="track"
     bind:this={track}
@@ -98,39 +126,39 @@
     onpointercancel={up}
     onkeydown={key}
   >
-    <span class="rail" aria-hidden="true"></span>
+    {#if wave}<svg class="wave" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path d={wave} /></svg>{/if}
     {#each spans as [a, b], i (i)}
-      <span class="done" style="left:{pct(a)};width:max(4px, calc({pct(b)} - {pct(a)}))" aria-hidden="true"></span>
+      <span class="rendered" style="left:{pct(a)};width:max(4px, calc({pct(b)} - {pct(a)}))" aria-hidden="true"></span>
     {/each}
     {#each frames as f (f.seq)}<i class="tick" style="left:{pct(f.t_out)}" aria-hidden="true"></i>{/each}
+    {#each markers as marker}<i class="decision" class:unsure={marker.unsure} style="left:{pct(marker.t)}" aria-hidden="true"></i>{/each}
     <span class="head" class:following={following && dragT === null} style="left:{pct(headT)}" aria-hidden="true"></span>
   </div>
-  <span class="tc mono num" aria-hidden="true">{fmtTime(headT, true)}<small>&nbsp;/ {fmtTime(last, true)} rendered</small></span>
+  <!-- only once you have scrubbed away from the newest frame -->
+  {#if !following && frames.length}
+    <button class="live btn sm" data-command="run.live" onclick={goLive} title={live ? 'Follow the newest picture (L)' : 'Show the last picture this run made (L)'} in:popIn out:popOut>{live ? 'Jump to live' : 'Newest picture'} <kbd class="kbd">L</kbd></button>
+  {/if}
+  </div>
 </div>
 
 <style>
-  .scrub { display: flex; align-items: center; gap: 12px; flex: none; padding: 0 4px; }
-  .live { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; min-width: 108px; padding: 0 14px; border-radius: var(--r-pill); border: 1px solid var(--c-line); background: var(--c-raised); color: var(--c-muted); font-weight: 600; cursor: pointer; }
-  .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--c-faint); }
-  .live.on { color: var(--c-text); border-color: color-mix(in srgb, var(--c-accent) 60%, transparent); }
-  .live.on i { background: var(--c-accent); box-shadow: 0 0 8px var(--c-accent); animation: pulse 1.6s ease-in-out infinite; }
-  .track { position: relative; flex: 1; height: 44px; cursor: pointer; touch-action: none; user-select: none; }
-  .rail, .done { position: absolute; top: 50%; height: 8px; margin-top: -4px; border-radius: 4px; }
-  .rail { left: 0; right: 0; background: var(--c-raised); }
-  .done { background: color-mix(in srgb, var(--c-picture) 55%, transparent); }
-  .tick { position: absolute; top: 50%; width: 2px; height: 14px; margin: -7px 0 0 -1px; border-radius: 1px; background: var(--c-picture); opacity: 0.8; }
-  .head { position: absolute; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5); transition: left var(--m-fast) var(--m-ease); }
-  .head.following { box-shadow: 0 0 0 4px color-mix(in srgb, var(--c-accent) 45%, transparent), 0 1px 6px rgba(0, 0, 0, 0.5); }
+  /* the same strip as the overview on Review (the whole video, a faint waveform, a tick per decision), with what
+     has been rendered so far filled in and the playhead in the danger colour */
+  .scrub { display: flex; align-items: center; gap: var(--s-4); flex: none; }
+  .play { flex: none; }
+  .tc { flex: none; min-width: 7ch; text-align: right; font-size: var(--fs-sm); color: var(--c-text); }
+  .wrap { position: relative; flex: 1; min-width: 0; }
+  .track { position: relative; height: var(--h-touch); overflow: hidden; border-radius: var(--r-xs); background: var(--c-raised); cursor: ew-resize; touch-action: none; user-select: none; }
+  .rendered { position: absolute; top: 0; bottom: 0; background: var(--c-hover); }
+  .wave { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .tick, .decision, .head { z-index: 2; }
+  .wave path { stroke: var(--c-faint); stroke-width: 1; vector-effect: non-scaling-stroke; opacity: 0.45; }
+  .tick { position: absolute; bottom: 0; width: 1px; height: 6px; background: var(--c-faint); }
+  .decision { position: absolute; top: 12px; bottom: 12px; width: 2px; margin-left: -1px; background: var(--c-faint); }
+  .decision.unsure { background: var(--c-warning); }
+  .head { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--c-playhead); transition: left var(--m-fast) var(--ease); }
+  .head::before { content: ''; position: absolute; top: 0; left: -3px; width: 7px; height: 5px; background: var(--c-playhead); clip-path: polygon(0 0, 100% 0, 50% 100%); }
   .track:active .head { transition: none; }
-  .tc { flex: none; min-width: 150px; text-align: right; font-size: var(--fs-sm); color: var(--c-text); }
-  .tc small { color: var(--c-muted); font-size: var(--fs-xs); }
-  @media (prefers-reduced-motion: reduce) {
-    .head { transition: none; }
-    .live.on i { animation: none; }
-  }
-  @media (max-width: 600px) {
-    .scrub { gap: 8px; }
-    .live { min-width: 96px; padding: 0 10px; }
-    .tc { display: none; }
-  }
+  .live { position: absolute; z-index: 3; top: 50%; right: var(--s-4); gap: var(--s-3); translate: 0 -50%; background: var(--c-surface); box-shadow: var(--e-pop); }
+  @media (prefers-reduced-motion: reduce) { .head { transition: none; } }
 </style>

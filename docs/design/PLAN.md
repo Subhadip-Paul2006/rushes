@@ -1,9 +1,6 @@
 # Rushes v0.2 to v1.0 implementation plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: use subagent-driven-development (recommended) or executing-plans to
-> implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking. Commit locally with the
-> repository's configured identity and no AI trailers of any kind; never push, open PRs or publish unless the
-> maintainer asks.
+> **Historical plan.** The checkboxes are not kept up to date. Pick work from the [issues](../../ROADMAP.md), not from here.
 
 **Goal:** take Rushes from a working v0.1 (CPU, simple picture) to a launched v1.0 with professional picture quality,
 four more formats, a publishing and analytics loop, and an open-source release.
@@ -87,7 +84,7 @@ Until task F0 lands, use `.venv/bin/pytest` and `.venv/bin/ruff` instead of `uv 
 - A matte comparison report (`docs/explanation/matting-benchmark.md`) lists mediapipe, birefnet and (if installed)
   matanyone2 on the benchmark clip: stability, halo score, fps and peak memory per backend.
 - The screen-tutorial sample (synthetic screen + camera) produces a rounded camera overlay that never covers captions or
-  graphics, and thumbnails whose scorecards pass.
+  graphics, and distinct thumbnails whose compositor and privacy gates pass.
 - `rushes --json` outputs use the v1 envelope; `rushes contract --json` exists and docs reference it.
 - README, ROADMAP, CHANGELOG, stage pages and the profile reference updated; scrub check passes; no new dependency
   outside the licence rules.
@@ -434,7 +431,7 @@ list[tuple]`.
 def guided_upsample(alpha_lo: np.ndarray, guide_hi: np.ndarray, r: int, eps: float) -> np.ndarray
     # result clamped between erode3x3(alpha_lo) and dilate3x3(alpha_lo), upsampled
 def temporal_filter(alphas: Iterable[np.ndarray], lumas: Iterable[np.ndarray], strength: float) -> Iterator[np.ndarray]
-    # motion-adaptive EMA: w = clip(0.4 + 8 * d, 0.4, 1) scaled by strength; d = blurred |luma_t - luma_t-1|
+    # motion-adaptive EMA: w = clip(0.5 + 8 * d, 0.5, 1) scaled by strength; d = blurred |luma_t - luma_t-1|
 def feather(alpha: np.ndarray, px: float) -> np.ndarray
 ```
 
@@ -459,9 +456,9 @@ def test_guided_upsample_respects_clamp(): ...
 (`birefnet` model files with sha256; `mediapipe-selfie` model), schema/`base.toml` (`[matte] enabled = false`,
 `engine = "birefnet"`, `[matte.params] model = "hr-matting"`, `temporal = 0.6`), `qa.py` gates.
 
-**Interfaces:** `MatteReq(rush: Path, f0: int, f1: int, fps: float, seed_mask: Path | None)`;
-`MatteRes(alpha: Path, frames: int)` (FFV1 gray16le); stage writes `work/matte/<piece>.mkv` and
-`work/matte.json` (`{piece: {engine, backend, frames, stability, area}}`).
+**Interfaces:** `MatteReq(rush: Path, f0: int, f1: int, fps: float, seed_mask: Path | None, stride: int = 1)`;
+`MatteRes(alpha: Path, frames: int)` (FFV1 gray16le); stage writes consumer-scoped `work/matte/<range>.mkv` files and
+`work/matte.json` (`{range: {piece, out, consumers, stride, engine, backend, frames, stability, area}}`).
 
 **Gates (in qa):** `matte_stability` (default max 0.010), `matte_empty` (subject area >= 0.02 where the face track has a
 face).
@@ -616,24 +613,11 @@ Laplacian variance in the box drops >= 90 %); `test_manual_redact_box_applied`.
 
 - [ ] Steps as standard. Commit: `feat(scan): blur on-screen secrets instead of only failing`.
 
-#### Task V11: thumbnails v2 (picker, cut-out, HTML templates, scorecard)
+#### Task V11: thumbnails v2
 
-**Files:** create `src/rushes/thumbs/pick.py`, `cutout.py`, `score.py`, `src/rushes/engines/thumbnail_render.py`
-(port, `hyperframes-still`, `playwright`, `pillow` engines, fake), `src/rushes/data/templates/thumbnail/{split,
-text-behind,screen-callout}/`, modify `stages/thumbnails.py`, schema (`thumbnails.templates`, `thumbnails.engine`,
-`thumbnails.face_range = [0.20, 0.55]`, `thumbnails.min_contrast = 4.5`); `tests/test_thumbs.py`.
-
-**Interfaces:** `def pick_frames(analysis: dict, rush: Path, n: int) -> list[float]` (eye contact relative to the take's
-median pose); `def cutout(frame: Path, matte: BoundEngine) -> tuple[Path, dict]` (RGBA + face box);
-`def scorecard(png: Path, words: list[dict], spec: dict) -> dict` (ocr_320, contrast_min, words, face_h, corner_clear,
-greyscale_ok, clutter, pass, score).
-
-**Tests:** `test_scorecard_fails_unreadable_small_text` (synthetic 12 px text -> ocr_320 < 1);
-`test_contrast_measured_behind_glyphs`; `test_corner_text_fails`; `test_thumbnails_without_face_use_text_layout`
-(Review focus 2); `test_never_calls_generative_or_upscale_on_face` (engines list contains no such engine; the upscale
-helper refuses an input with a detected face).
-
-- [ ] Steps as standard. Commit: `feat(thumbnails): real-frame cut-outs, HTML templates, feed-size scorecard`.
+Superseded by the single thumbnail director path documented in `docs/stages/thumbnails.md`: distinct real-frame
+picks, one cached matte per candidate, schema-checked creative direction, deterministic assembly, and the native
+thumbnail compositor with feed-size and clipping gates.
 
 #### Task V12: QA additions and `rushes review`
 
@@ -746,7 +730,9 @@ gives structured feedback and signs off cut, look and package before the expensi
 
 ### v0.3 track: desktop app spike (exploration, after the review loop)
 
-Design note: [desktop-app.md](desktop-app.md). Explore a desktop app that is a UI version of Rushes: whether it unlocks
+D3 is decided: a Tauri app around the local web UI, in `desktop/` ([ADR 0022](adr/0022-desktop-app-tauri-engine-from-one-commit.md)).
+
+Design: [desktop-app.md](desktop-app.md). Explore a desktop app that is a UI version of Rushes: whether it unlocks
 visual iteration in the review step and lets the creator watch progress while the video is made. Sequenced after
 R1-R4; the engine stays headless and every UI or agent action stays possible via CLI/JSON. The app hosts the
 user's own agent session (single pane of glass) through a provider-neutral `agent` port.
@@ -758,7 +744,7 @@ user's own agent session (single pane of glass) through a provider-neutral `agen
 | D2 spike prototype | clickable prototype (recommended shape: local web UI from `rushes serve`, 127.0.0.1 only, wrapped in Tauri) on a real public-domain take, with the agent session inside it: live progress, draft + decision list, approve/reject, a note, partial re-run | latency from click to updated draft measured on CPU for a moved graphic, a rejected cut and a profile key change; a full in-app session (agent first pass, two rounds of visual feedback with partial re-runs, sign-off) with time per round; shell install size and memory per OS tried |
 | D3 go / no-go | written decision: shape (thin CLI client, local web UI + Tauri, or native toolkit), packaging per OS, licence check, engine work needed | decision recorded as an ADR; nothing in the UI that the CLI cannot do |
 
-### v0.3 track: creator in the driver's seat (North Star)
+### v0.3 track: the creator steers (North Star)
 
 Checked against the North Star in [DESIGN.md](DESIGN.md#north-star): the creator can shape every decision alongside the
 agent, or go fully hands-off. These items feed the D2 review screen and build on R2 decision ids, R3 feedback, R4
@@ -822,6 +808,14 @@ in the backlog in this order. Audible and visible fixes get before/after preview
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.
 
+## Track: onboarding, home computers and profile sharing
+
+Design, not built. From install to a finished first video without a terminal:
+[plans/onboarding.md](plans/onboarding.md). Other computers on your network, paired and reserved:
+[plans/home-computers.md](plans/home-computers.md). Sharing, rating and improving styles:
+[plans/profile-sharing.md](plans/profile-sharing.md). Packages, dependencies and acceptance checks:
+[plans/onboarding-build-order.md](plans/onboarding-build-order.md).
+
 ## Milestone v0.4: publishing and the analytics feedback loop
 
 | Task | Deliverable | Acceptance test |
@@ -846,7 +840,7 @@ read back; an analytics report on fixture data; every publisher refuses public w
 |---|---|---|
 | L1 stability contract | ADR 0012 tiers applied; `rushes_json` frozen at 1; deprecations cleared | contract test diff against v0.4 shows only additions for stable commands |
 | L2 profile packs | `rushes profile pack` export/import; community pack convention | a pack round-trips; `--profile-path` consumes it |
-| L3 docs site | MkDocs Material on GitHub Pages; Diataxis layout complete; generated reference; drift check in CI | link check passes; every stage has reference + how-to; tutorials run verbatim in CI (doc tests) |
+| L3 docs site | MkDocs Material; Diataxis layout complete; generated reference; drift check in CI | link check passes; every stage has reference + how-to; tutorials run verbatim in CI (doc tests) |
 | L4 demo assets | 12-20 s before/after MP4 under 10 MB (1280x720, burned captions, silent-friendly), animated WebP fallback, CLI SVG cast, PNG poster, `demo/SOURCES.md`; gallery of three profiles | footage per `docs/design/demo-plan.md` (open decision 3 resolved: public-domain/CC footage, never the author), credit line in the caption; metadata stripped (`-map_metadata -1`); scrub check on media tags passes |
 | L5 README final | 180-240 lines: logo, one-line definition, 5 badges, nav row, demo, two-line install + agent setup prompt, why, quickstart, how it works, profiles, tools table, comparison (verified cells), status, contributing, licence | a newcomer follows it verbatim in a clean container on Linux and macOS |
 | L6 packaging | PyPI trusted publishing (open decision 5), provenance attestations, `pipx`/`uv tool install rushes` on Linux/macOS/Windows | install + `rushes doctor` + sample run on each OS in CI |

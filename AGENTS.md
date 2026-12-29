@@ -5,14 +5,15 @@ Instructions for AI coding agents working on this repository. (Agents that *use*
 
 ## Pick work
 
-1. Read [docs/TODO.md](docs/TODO.md), or run `python3 scripts/gen_todo.py --stdout` for the live list. It is ordered by
-   priority (`priority: P0` first), then milestone ([ROADMAP.md](ROADMAP.md)), then issue number.
-2. Take the first item that is not labelled `status: in progress`. Prefer `good first issue` and `help wanted` when
-   you are new here. A P0 (broken or blocking) always jumps the queue; only a maintainer labels P0.
+1. Where to start, in order: [docs/get-involved.md](docs/get-involved.md). Live priority list:
+   `python3 scripts/gen_todo.py --stdout` (`priority: P0` first, then milestone, then issue number).
+2. Take the first item that is not labelled `status: in progress`. A P0 (broken or blocking) always jumps the queue;
+   only a maintainer labels P0.
 3. Comment on the issue to claim it before you start, and open the PR within a few days or release the claim.
 4. Check open pull requests first so you do not duplicate one. If the work needs a design decision, ask on the issue.
-5. Design docs: [ROADMAP.md](ROADMAP.md) (milestones and their "done when"), [docs/design/DESIGN.md](docs/design/DESIGN.md),
-   [docs/design/PLAN.md](docs/design/PLAN.md), [docs/architecture.md](docs/architecture.md), [docs/stages/](docs/stages/).
+5. Design docs: [ROADMAP.md](ROADMAP.md) (milestones and their "done when"),
+   [docs/architecture.md](docs/architecture.md), [docs/stages/](docs/stages/), and the older
+   [docs/design/DESIGN.md](docs/design/DESIGN.md) and [docs/design/PLAN.md](docs/design/PLAN.md).
 
 ## Do not
 
@@ -32,6 +33,7 @@ Instructions for AI coding agents working on this repository. (Agents that *use*
 - `components/registry.yaml` every third-party component; `rushes deps docs` renders `docs/components/`.
 - `skills/` agent skills (ours in `skills/rushes/`, vendored ones keep their LICENSE and UPSTREAM.md).
 - `examples/sample-take/` CC0 test media used by the end-to-end test.
+- Read a module's Invariants block before editing it and update each changed rule together with its test.
 
 ## Commands
 
@@ -39,9 +41,12 @@ Instructions for AI coding agents working on this repository. (Agents that *use*
 uv sync --group dev --extra asr
 uv run ruff check src tests
 uv run ruff format --check src tests
+uv run python scripts/check-change.py  # fast tests for this change (add --list to preview)
 uv run ty check src                  # non-blocking
-uv run pytest -q                     # unit + e2e (needs ffmpeg); pytest -m "not e2e" for units only
+uv run pytest -q -n auto -m "not budget and not e2e and not smoke"  # units: what a PR's CI runs (fast tier)
+uv run pytest -q                     # everything incl. the e2e video edit (needs ffmpeg): what runs on main after a merge
 scripts/scrub_check.sh        # must pass before every commit
+scripts/check-fast.sh            # run before every push: lint, format, lock, scrub, actionlint, zizmor (~1 min)
 ```
 
 ## Rules
@@ -59,3 +64,14 @@ scripts/scrub_check.sh        # must pass before every commit
 8. Pull requests: Conventional Commit title, one change per PR, tests and a `changelog.d/<PR number>.<type>.md` (or `+slug.<type>.md`) fragment (never a `CHANGELOG.md` edit) for `src/` changes, `scripts/scrub_check.sh` clean, the
    template filled in. CONTRIBUTING.md "How a PR gets merged" and "What the PR bot checks" are the merge rules; run
    `python3 scripts/pr_review.py --pr N --dry-run` to see what the PR bot will say. No tool trailers in commits or PRs.
+9. CI has two tiers with the same check names: a PR runs the fast tier (units only, minutes); every push to `main`, so
+   every merge, runs the full tier (end-to-end video edit, smoke, budgets). The coverage limit is enforced only with `full-ci`. There is no merge queue:
+   a maintainer squash-merges a PR once its required checks are green. The full tier therefore sees your change only
+   after it landed, unless the PR carries the label `full-ci`: ask for it on changes to the pipeline, stages or
+   rendering. If the full tier fails on `main`, fixing or reverting comes before new work. A PR's checks leave out what
+   the change cannot reach (`scripts/ci/affected.py`); a test that reads `docs/`, `ui/`, `site/`, `desktop/` or a
+   top-level document must be listed in `tests/outside.py`, and fails until it is.
+10. Our best examples live in one hub, `docs/assets/showcase.toml`: the README picture, the edited video, thumbnails,
+    studio pictures, the feature list. When your change makes a better one, or adds a feature or screen users will see,
+    update the hub and every place it lists (README, docs, website) without being asked. `scripts/showcase_check.py`
+    fails while a place in this repository is behind; `--site` also checks the website and lists what to look at again.

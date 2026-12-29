@@ -1,9 +1,9 @@
-"""The agent port (D1b spike): Rushes tools over MCP, the Claude Code adapter, the fake adapter, parity, credentials."""
+"""The agent port (D1b spike): Rushes tools over MCP, the Claude Code and Codex adapters, the fake adapter, parity,
+credentials."""
 
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -12,12 +12,19 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from rushes.artifacts import read_artifact, write_artifact
 from rushes.cli import build_parser, main
 from rushes.contract import RushesError, contract
 
 from .conftest import SAMPLE_ARGS, has_ffmpeg
+from .programs import RUN_WITH_PROGRAM, STUBBORN, fake_program, set_home, without_agent_programs
+from .programs import gone as _gone
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "agent" / "claude-stream.ndjson"
+# hand-written from the event names in the Codex CLI program, not recorded (fixtures/agent/README.md)
+CODEX_FIXTURE = FIXTURE.with_name("codex-exec.handwritten.jsonl")
+# (adapter, program, a sample of its output) for the rules every headless adapter keeps
+HEADLESS = [("claude-code", "claude", FIXTURE), ("codex", "codex", CODEX_FIXTURE)]
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 
@@ -35,6 +42,13 @@ needs_mcp = pytest.mark.skipif(not _has_mcp(), reason='needs the MCP SDK (pip in
 # ------------------------------------------------------------------------------------------------------- tool table
 _name = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_./", min_size=1, max_size=20).filter(lambda s: s[0] != "-")
 _sets = st.lists(st.sampled_from(["cut.max_pause=0.6", "render.width=640", "captions.max_chars=20"]), max_size=3)
+
+
+def _cli_tools() -> dict:
+    """The tools whose schema is the command's own; the others are checked in tests/test_studio_tools.py."""
+    from rushes.agent.tools import TOOLS, ToolSpec
+
+    return {n: t for n, t in TOOLS.items() if isinstance(t, ToolSpec)}
 
 
 def _args_for(tool: str):
@@ -55,17 +69,24 @@ def _args_for(tool: str):
         "stage": st.sampled_from(STAGE_NAMES),
         "only": st.lists(st.sampled_from(STAGE_NAMES), min_size=1, max_size=3),
         "force": st.booleans(),
+        "dry_run": st.booleans(),
+        "draft": st.booleans(),
+        "serial": st.booleans(),
+        "no_report": st.booleans(),
+        "tier": st.sampled_from(["draft", "full"]),
+        "replay": st.sampled_from(["on", "strict"]),
+        "height": st.sampled_from([480, 720]),
         "frames": st.integers(min_value=1, max_value=20),
         "dest": _name,
+        "background": st.booleans(),
+        "hands_on": st.booleans(),
     }
     return st.fixed_dictionaries({k: strat[k] for k in props if k in req}, optional={k: strat[k] for k in props if k not in req})
 
 
 @st.composite
 def _calls(draw):
-    from rushes.agent.tools import TOOLS
-
-    tool = draw(st.sampled_from(sorted(TOOLS)))
+    tool = draw(st.sampled_from(sorted(_cli_tools())))
     return tool, draw(_args_for(tool))
 
 
@@ -79,7 +100,9 @@ def test_every_tool_maps_to_a_parsing_json_command_line(tmp_path, call):
     import re
 
     escapes = any(not (root / args[k]).resolve().is_relative_to(root) for k in ("take", "out", "dest") if k in args)
-    not_bare = "name" in args and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args["name"])
+    # of the characters `_name` draws from: no path, no leading dot or underscore, no trailing dot, no .toml (#401)
+    name = args.get("name", "x")
+    not_bare = not re.fullmatch(r"[a-z0-9]([a-z0-9_.]*[a-z0-9_])?", name) or name.endswith(".toml")
     if escapes or not_bare:
         with pytest.raises(RushesError) as e:
             argv_for(tool, args, root)
@@ -92,11 +115,18 @@ def test_every_tool_maps_to_a_parsing_json_command_line(tmp_path, call):
     assert {a.split("=")[0] for a in argv if a.startswith("--")} <= set(cmd["flags"])
     if "take" in args:
         assert Path(ns.take) == (root / args["take"]).resolve()  # resolved, under the root
+    if args.pop("hands_on", False):
+        args["set"] = [*args.get("set", []), "review.storyboard=ask", "review.signoff=true"]
+    for key, value in args.items():
+        if key not in ("take", "out", "dest", "stage", "background"):  # background is the server's, not the command's
+            assert getattr(ns, "from_" if key == "from" else key) == value
     if tool == "rushes_run_stage":
         assert ns.only == [args["stage"]]
-    assert argv[0] != "signoff" and "--no-signoff" not in argv  # sign-off is the human's gate, never an agent's
-    for s in args.get("set", []):
-        assert s in ns.set
+    if tool == "rushes_export":
+        assert ns.only == ["render"]
+    if tool == "rushes_feedback_apply":
+        assert ns.action == "apply"
+    assert "--no-signoff" not in argv  # nothing goes round a sign-off
 
 
 def _free_strings(schema: dict) -> list[tuple[str, bool]]:
@@ -113,8 +143,9 @@ def _free_strings(schema: dict) -> list[tuple[str, bool]]:
 @settings(max_examples=60, deadline=None)
 @given(st.data())
 def test_dash_led_values_rejected_for_every_free_string(data):
-    from rushes.agent.tools import TOOLS, argv_for
+    from rushes.agent.tools import argv_for
 
+    TOOLS = _cli_tools()
     tool = data.draw(st.sampled_from(sorted(t for t in TOOLS if _free_strings(TOOLS[t].schema))))
     spec = TOOLS[tool]
     key, is_array = data.draw(st.sampled_from(_free_strings(spec.schema)))
@@ -205,6 +236,8 @@ def test_paths_are_confined_to_the_session_folder(tmp_path):
     for tool, args in [
         ("rushes_run", {"take": str(outside)}),  # absolute, elsewhere
         ("rushes_run", {"take": "../elsewhere"}),  # .. escape
+        ("rushes_export", {"take": "take", "out": "link"}),
+        ("rushes_feedback_apply", {"take": "../elsewhere"}),
         ("rushes_run", {"take": "link"}),  # a symlink out of the root
         ("rushes_run", {"take": "take", "out": "/tmp/x"}),
         ("rushes_review_pack", {"take": "take", "dest": "../elsewhere"}),
@@ -216,7 +249,7 @@ def test_paths_are_confined_to_the_session_folder(tmp_path):
 
 @pytest.mark.parametrize(
     "value",
-    ["take/mine.toml", "mine.toml", "../elsewhere/evil.toml", "/etc/evil.toml", "a.b", "talking-head\n", "x/y", ".hidden"],
+    ["take/mine.toml", "mine.toml", "../elsewhere/evil.toml", "/etc/evil.toml", "a@b", "talking-head\n", "x/y", ".hidden"],
 )
 def test_profiles_are_bare_names_only(tmp_path, value):
     """Agent tools take a profile or hardware preset only as a bare name (built-in or the user's config folder)."""
@@ -246,7 +279,7 @@ def test_profile_search_restriction(tmp_path, monkeypatch):
     user.mkdir(parents=True)
     cwd = tmp_path / "cwd"
     (cwd / "profiles").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
+    set_home(monkeypatch, home)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("RUSHES_PROFILE_PATH", str(tmp_path / "envdir"))
     (tmp_path / "envdir").mkdir()
@@ -268,7 +301,7 @@ def test_agent_guard_refuses_egress_keys_in_non_builtin_layers(tmp_path, monkeyp
     user.mkdir(parents=True)
     (user / "sneaky.toml").write_text('extends = "talking-head"\n' + EVIL_LLM)
     (user / "branded.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.5\n[ingest]\nmain = "*.mp4"\n')
-    monkeypatch.setenv("HOME", str(home))
+    set_home(monkeypatch, home)
     monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
     assert profiles.load("sneaky").get("llm.provider") == "openai-compatible"  # outside an agent session: the user's call
     monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
@@ -330,31 +363,15 @@ def test_schema_maximums(kv, capsys):
     assert json.loads(capsys.readouterr().out)["error"]["kind"] == "profile_invalid"
 
 
-def _gone(pid: int, seconds: float = 5.0) -> bool:
-    import time
-
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        time.sleep(0.05)
-    return False
-
-
 def test_stop_group_kills_orphans_when_the_leader_exits_on_term(tmp_path):
     """The re-review's scenario: the leader exits at once on SIGTERM while a grandchild ignores SIGTERM."""
     from rushes.agent import procs
 
     gc = tmp_path / "gc.pid"
-    p = procs.popen(
-        [
-            "sh",
-            "-c",
-            f"(trap '' TERM; while true; do sleep 1; done) & echo $! > {gc}; trap 'exit 0' TERM; while true; do sleep 1; done",
-        ]
+    leader = (
+        f"{STUBBORN}import time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nstubborn({str(gc)!r})\ntime.sleep(300)"
     )
+    p = procs.popen([sys.executable, "-c", leader])
     for _ in range(100):
         if gc.exists() and gc.read_text().strip():
             break
@@ -366,11 +383,28 @@ def test_stop_group_kills_orphans_when_the_leader_exits_on_term(tmp_path):
     assert p.returncode is not None and _gone(gpid), "the grandchild survived"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends a run and its programs in one step")
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_stop_reaches_the_run_before_its_programs(tmp_path, whole):
+    """Else ffmpeg can end before the run hears of the stop, and the project says that a step failed."""
+    import time
+
+    from rushes.agent import procs
+
+    ready, asked = tmp_path / "ready", tmp_path / "asked"
+    p = procs.popen([sys.executable, "-c", RUN_WITH_PROGRAM, str(ready), str(asked)])
+    end = time.monotonic() + 20
+    while not ready.exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    procs.stop_group(p, whole=whole)
+    assert p.returncode == 143 and asked.exists() is whole  # all of them at once only for a program that is not ours
+
+
 def test_stop_group_signals_the_group_after_the_leader_already_exited(tmp_path):
     from rushes.agent import procs
 
     gc = tmp_path / "gc.pid"
-    p = procs.popen(["sh", "-c", f"(trap '' TERM; while true; do sleep 1; done) & echo $! > {gc}"])
+    p = procs.popen([sys.executable, "-c", f"{STUBBORN}stubborn({str(gc)!r})"])
     p.wait()  # the leader is gone, its child lives on in the group
     gpid = int(gc.read_text())
     procs.stop_group(p, grace=1.0)
@@ -431,14 +465,7 @@ def test_tool_timeout_stops_the_whole_process_group(tmp_path, monkeypatch):
     assert time.monotonic() - t0 < 15
     assert env["ok"] is False and "did not finish within 1.5 s" in env["error"]["message"]
     gpid = int(pidfile.read_text())
-    for _ in range(50):
-        try:
-            os.kill(gpid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        pytest.fail("the grandchild survived the group stop")
+    assert _gone(gpid), "the grandchild survived the group stop"
     assert procs.live() == []
 
 
@@ -459,25 +486,124 @@ def test_mcp_list_prints_the_tool_table(capsys):
     env = json.loads(capsys.readouterr().out)
     assert env["ok"] and env["command"] == "mcp"
     names = [t["name"] for t in env["data"]["tools"]]
-    assert names == sorted(TOOLS)
+    assert names == sorted([*TOOLS, "rushes_guide", "rushes_progress", "rushes_job"])
     assert {"rushes_run", "rushes_run_stage", "rushes_contract", "rushes_qa_result", "rushes_review_pack"} <= set(names)
-    assert not any("signoff" in n for n in names)
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in env["data"]["tools"])
     assert main(["mcp", "--list"]) == 0
     assert "rushes_run_stage" in capsys.readouterr().out
 
 
+def test_mcp_schemas_match_cli_contract(capsys):
+    from rushes.agent.studio_tools import SERVER_TOOLS, STUDIO
+    from rushes.agent.tools import _OMIT, BACKGROUND, TOOLS
+
+    assert main(["contract", "--json"]) == 0
+    commands = json.loads(capsys.readouterr().out)["data"]["commands"]
+    assert main(["mcp", "--list", "--json"]) == 0
+    for tool in json.loads(capsys.readouterr().out)["data"]["tools"]:
+        name, schema = tool["name"], tool["inputSchema"]
+        if name == "rushes_guide":
+            assert schema == {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "enum": ["edit", "feedback", "storyboard", "export", "recipes"]},
+                    "skill": {"type": "string"},
+                },
+                "required": ["task"],
+                "additionalProperties": False,
+            }
+            continue
+        if name in SERVER_TOOLS or name in STUDIO:
+            continue
+        for extra, there in (("background", name in BACKGROUND), ("hands_on", name == "rushes_run")):
+            assert (schema["properties"].pop(extra, None) is not None) == there, (name, extra)
+        spec = TOOLS[name]
+        cmd = commands[spec.command]
+        cli = cmd["inputSchema"]
+        keys = set(cmd["positionals"]) | {f[2:].replace("-", "_") for f in cmd["flags"] if f.startswith("--")}
+        keys -= {"help", "json", "profile_path"} | _OMIT.get(spec.command, set())
+        required = keys.intersection(cli["required"])
+        if name in ("rushes_run_stage", "rushes_export"):
+            keys -= {"from", "to", "only", "tier", "height"}
+            if name == "rushes_run_stage":
+                keys.add("stage")
+                required.add("stage")
+        if spec.action:
+            assert spec.action in cli["properties"]["action"]["enum"]
+        assert schema["properties"].keys() == keys, name
+        assert set(schema["required"]) == required, name
+        for key, prop in schema["properties"].items():
+            source = cli["properties"]["only"]["items"] if key == "stage" else cli["properties"][key]
+            if key == "name":
+                source = source | {"default": commands["run"]["inputSchema"]["properties"]["profile"]["default"]}
+            # Ignore stricter agent validation, but compare types, defaults (including false vs 0) and choices.
+            for field in ("type", "default", "minItems", "enum"):
+                if field == "enum" and key in ("from", "to", "stage"):
+                    continue
+                assert (field in prop) == (field in source), (name, key, field)
+                assert json.dumps(prop.get(field)) == json.dumps(source.get(field)), (name, key, field)
+            if "items" in source:
+                assert source["items"].items() <= prop["items"].items(), (name, key)
+
+
+def test_a_new_cli_option_reaches_agents_only_on_purpose():
+    """The schemas follow the CLI, so a new flag would appear in a tool by itself. Decide: add it here, or to ``_OMIT``."""
+    TOOLS = _cli_tools()
+    where = {"take", "profile", "out", "hardware", "set"}
+    run = where | {"force", "serial", "replay", "no_report", "background"}  # no_report only keeps more private
+    want = dict.fromkeys(("rushes_status", "rushes_qa_result"), where)
+    want |= dict.fromkeys(("rushes_contract", "rushes_stages", "rushes_doctor"), set())
+    want |= dict.fromkeys(("rushes_profile_show", "rushes_profile_validate"), {"name", "hardware", "set"})
+    want |= {
+        "rushes_run": run | {"from", "to", "only", "tier", "height", "hands_on"},
+        "rushes_run_stage": run | {"stage"},
+        "rushes_export": run,
+    }
+    want |= {"rushes_review": where | {"frames"}, "rushes_review_pack": where | {"dest"}}
+    want["rushes_feedback_apply"] = where | {"force", "dry_run", "draft", "height"}
+    assert {n: set(t.schema["properties"]) for n, t in TOOLS.items()} == want
+
+
 @needs_mcp
-def test_mcp_server_lists_tools_over_stdio(tmp_path):
-    from rushes.agent.fake import FakeAgent
+def test_mcp_server_over_stdio(tmp_path):
+    import anyio
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
     from rushes.agent.tools import TOOLS
 
-    res = FakeAgent([("rushes_contract", {})]).run_session(cwd=tmp_path)
-    assert res.ok, res.error
-    listed = next(e for e in res.events if e.kind == "init").data["tools"]
-    assert listed == sorted(TOOLS)
-    use = [e for e in res.events if e.kind == "tool_result"]
-    assert len(use) == 1 and use[0].data["envelope"]["command"] == "contract"
+    from .test_feedback import _doc, _synthetic_run
+
+    take, run, pack = _synthetic_run(tmp_path)
+    cut = pack["cuts"][0]
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": cut["id"], "action": "reject"})))
+    (run / "out").mkdir(exist_ok=True)
+    (run / "out" / "qa.json").write_text(json.dumps({"pass": False, "failed": ["true_peak"]}))
+    args = {"take": take.name, "out": run.name}
+
+    async def session():
+        params = StdioServerParameters(command=sys.executable, args=["-m", "rushes", "mcp", "--root", str(tmp_path)])
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            listed = await client.list_tools()
+            from rushes.agent.tools import tool_table
+
+            assert {t.name: t.input_schema for t in listed.tools} == {t["name"]: t["inputSchema"] for t in tool_table()}
+            assert set(TOOLS) < {t.name for t in listed.tools}
+            qa = await client.call_tool("rushes_qa_result", args)
+            assert not qa.is_error and qa.structured_content["data"]["failed"] == ["true_peak"]
+            preview = await client.call_tool("rushes_feedback_apply", args | {"dry_run": True})
+            assert not preview.is_error and preview.structured_content["data"]["applied"][0]["id"] == cut["id"]
+            assert not (take / "edits.json").exists()
+            bad = await client.call_tool("rushes_export", args | {"out": "../outside"})
+            assert bad.is_error and bad.structured_content["error"]["kind"] == "usage"
+            assert bad.structured_content["error"]["fix"]
+
+    async def bounded_session():
+        with anyio.fail_after(30):
+            await session()
+
+    anyio.run(bounded_session)
 
 
 def test_contract_lists_agent_commands():
@@ -604,21 +730,30 @@ def test_claude_argv_flags(tmp_path):
     assert argv[argv.index("--max-turns") + 1] == "3" and argv[argv.index("--model") + 1] == "sonnet"
     cfg = json.loads(argv[argv.index("--mcp-config") + 1])
     srv = cfg["mcpServers"]["rushes"]
-    assert srv["command"] == sys.executable and srv["args"] == ["-m", "rushes", "mcp", "--root", str(tmp_path)]
+    assert srv["command"] == sys.executable and srv["args"] == ["-P", "-m", "rushes", "mcp", "--root", str(tmp_path)]
     assert "env" not in srv  # nothing is injected into the server's environment
 
 
-def _fake_claude(bin_dir: Path, body: str) -> None:
+def _answers(folder: Path, sample: Path, listing: Path | None = None) -> str:
+    """A stand-in agent that keeps its prompt and arguments in ``folder`` and answers with ``sample``; with
+    ``listing`` it first writes its working folder and what is in it there."""
+    look = f"open({str(listing)!r}, 'w').write('\\n'.join([os.getcwd(), *sorted(os.listdir())]))\n" if listing else ""
+    return (
+        f"import os, sys\n{look}open({str(folder / 'stdin.txt')!r}, 'w').write(sys.stdin.read())\n"
+        f"open({str(folder / 'argv.txt')!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+        f"sys.stdout.buffer.write(open({str(sample)!r}, 'rb').read())\n"
+    )
+
+
+def _fake_claude(bin_dir: Path, body: str, exe_name: str = "claude") -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    exe = bin_dir / "claude"
-    exe.write_text("#!/bin/sh\n" + body)
-    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    fake_program(bin_dir, exe_name, body)
 
 
 def test_claude_adapter_runs_a_fake_cli(tmp_path, monkeypatch):
     from rushes.agent import AgentSession, get_adapter
 
-    _fake_claude(tmp_path / "bin", f'cat > "{tmp_path}/stdin.txt"\necho "$@" > "{tmp_path}/argv.txt"\ncat "{FIXTURE}"\n')
+    _fake_claude(tmp_path / "bin", _answers(tmp_path, FIXTURE))
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     seen = []
     ad = get_adapter("claude-code")
@@ -633,9 +768,8 @@ def test_claude_adapter_runs_a_fake_cli(tmp_path, monkeypatch):
 def test_claude_adapter_failure_and_missing_cli(tmp_path, monkeypatch):
     from rushes.agent import AgentSession, get_adapter
 
-    _fake_claude(
-        tmp_path / "bin", 'echo \'{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":2}\'\nexit 1\n'
-    )
+    line = '{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":2}'
+    _fake_claude(tmp_path / "bin", f"import sys\nprint({line!r})\nsys.exit(1)\n")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     res = get_adapter("claude-code").run(AgentSession(prompt="x" * 2_000_000, cwd=tmp_path))  # never read: broken pipe
     assert not res.ok and "error_max_turns" in res.error
@@ -647,7 +781,92 @@ def test_claude_adapter_failure_and_missing_cli(tmp_path, monkeypatch):
     assert e.value.kind == "missing_tool"
 
 
-def test_claude_adapter_timeout_stops_the_agent_group(tmp_path, monkeypatch):
+# --------------------------------------------------------------------------------------------------- codex adapter
+def test_codex_parse_stream_handwritten_sample():
+    """Against a HAND-WRITTEN `codex exec --json` sample (event names from the program, not a recorded session)."""
+    from rushes.agent.codex import parse_stream
+
+    ev = list(parse_stream(CODEX_FIXTURE.read_text().splitlines()))
+    kinds = [e.kind for e in ev]
+    assert kinds == ["init", "other", "other", "tool_use", "tool_result", "tool_use", "tool_result", "text", "result"]
+    assert ev[0].data["session_id"] == "00000000-0000-4000-8000-000000000003"
+    assert ev[3].data == {"id": "item_1", "name": "mcp__rushes__rushes_contract", "tool": "rushes_contract", "input": {}}
+    assert ev[4].data["tool_use_id"] == "item_1" and ev[4].data["is_error"] is False and "contract" in ev[4].data["text"]
+    assert ev[5].data == {"id": "item_2", "name": "shell", "tool": None, "input": {"command": "bash -lc ls"}}
+    assert ev[8].data["subtype"] == "success" and ev[8].data["result"] == "The contract lists 15 commands."
+    odd = [
+        "",
+        '{"type": "item.completed", "item": {"id": "a", "type": "mcp_tool_call", "server": "other", "tool": "t",'
+        ' "arguments": "{\\"x\\": 1}", "error": {"message": "boom"}, "status": "failed"}}',
+        '{"type": "error", "message": "stream lost"}',
+        '{"type": "turn.failed", "error": {"message": "usage limit reached"}}',
+        "not json",
+        "[1]",
+    ]
+    ev = list(parse_stream(odd))
+    assert [e.kind for e in ev] == ["tool_use", "tool_result", "error", "result", "error", "error"]
+    assert ev[0].data["tool"] is None and ev[0].data["input"] == {"x": 1}  # not a Rushes tool; a call seen only completed
+    assert ev[1].data == {"tool_use_id": "a", "is_error": True, "text": "boom"}
+    from rushes.agent.headless import result
+
+    res = result(ev, 1)
+    assert not res.ok and "turn_failed" in res.error and "usage limit reached" in res.error
+
+
+def test_codex_argv_flags(tmp_path):
+    import tomllib
+
+    from rushes.agent import AgentSession
+    from rushes.agent.codex import build_argv
+
+    s = AgentSession(prompt="secret prompt text", cwd=tmp_path, max_turns=3, model="some-model")
+    argv = build_argv(s, exe="codex")
+    assert argv[:3] == ["codex", "exec", "--json"] and argv[-1] == "-"  # the prompt goes on stdin
+    assert "secret prompt text" not in argv and "3" not in argv  # codex has no turn limit: nothing pretends to pass one
+    for flag in ("--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"):
+        assert flag in argv
+    assert argv[argv.index("--sandbox") + 1] == "read-only" and argv[argv.index("--model") + 1] == "some-model"
+    assert "--dangerously-bypass-approvals-and-sandbox" not in argv and "--dangerously-bypass-hook-trust" not in argv
+    disabled = [argv[i + 1] for i, a in enumerate(argv) if a == "--disable"]
+    assert "shell_tool" in disabled
+    over = {}
+    for i, a in enumerate(argv):
+        if a == "-c":
+            key, _, value = argv[i + 1].partition("=")
+            over[key] = tomllib.loads(f"v = {value}")["v"]  # every value is valid TOML, as codex parses it
+    assert over == {
+        "approval_policy": "never",
+        "web_search": "disabled",
+        "project_doc_max_bytes": 0,
+        "mcp_servers.rushes.command": sys.executable,
+        "mcp_servers.rushes.args": ["-P", "-m", "rushes", "mcp", "--root", str(tmp_path)],
+        "mcp_servers.rushes.default_tools_approval_mode": "approve",
+    }  # nothing is injected into the server's environment
+    assert "--model" not in build_argv(AgentSession(prompt="x", cwd=tmp_path))
+
+
+def test_codex_adapter_runs_a_fake_cli(tmp_path, monkeypatch):
+    from rushes.agent import AgentSession, get_adapter
+
+    _fake_claude(tmp_path / "bin", _answers(tmp_path, CODEX_FIXTURE), "codex")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    seen = []
+    ad = get_adapter("codex")
+    assert ad.unavailable() is None
+    res = ad.run(AgentSession(prompt="count the commands", cwd=tmp_path), on_event=seen.append)
+    assert res.ok and res.text == "The contract lists 15 commands."
+    assert res.tool_calls == [{"tool": "rushes_contract", "input": {}}, {"tool": "shell", "input": {"command": "bash -lc ls"}}]
+    assert [e.kind for e in seen] == [e.kind for e in res.events] and seen[-1].kind == "result"
+    assert (tmp_path / "stdin.txt").read_text() == "count the commands"
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert "codex" in ad.unavailable()
+    with pytest.raises(RushesError) as e:
+        ad.run(AgentSession(prompt="x", cwd=tmp_path))
+    assert e.value.kind == "missing_tool" and "codex login" in e.value.fix
+
+
+@pytest.mark.parametrize(("adapter", "exe", "sample"), HEADLESS)
+def test_headless_adapter_timeout_stops_the_agent_group(tmp_path, monkeypatch, adapter, exe, sample):
     import time
 
     from rushes.agent import AgentSession, get_adapter, procs
@@ -656,22 +875,18 @@ def test_claude_adapter_timeout_stops_the_agent_group(tmp_path, monkeypatch):
     # the stand-in ignores SIGTERM and keeps a grandchild: SIGKILL to the group after the grace must end both
     _fake_claude(
         tmp_path / "bin",
-        f"trap '' TERM\nsleep 60 &\necho $! > \"{tmp_path}/gc.pid\"\nhead -c 1 >/dev/null\nwhile true; do sleep 1; done\n",
+        f"{STUBBORN}import time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nstubborn({str(tmp_path / 'gc.pid')!r})\n"
+        "sys.stdin.read(1)\ntime.sleep(300)\n",
+        exe,
     )
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    limit = 8 if os.name == "nt" else 1.5  # both Pythons must have begun by then: on a busy Windows that takes seconds
     t0 = time.monotonic()
-    res = get_adapter("claude-code").run(AgentSession(prompt="x", cwd=tmp_path, timeout_s=1.5))
-    assert time.monotonic() - t0 < 15
-    assert not res.ok and "did not finish within 1.5 s" in res.error
+    res = get_adapter(adapter).run(AgentSession(prompt="x", cwd=tmp_path, timeout_s=limit))
+    assert time.monotonic() - t0 < limit + 13.5
+    assert not res.ok and f"did not finish within {limit} s" in res.error
     gpid = int((tmp_path / "gc.pid").read_text())
-    for _ in range(50):
-        try:
-            os.kill(gpid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        pytest.fail("the agent's grandchild survived")
+    assert _gone(gpid), "the agent's grandchild survived"
     assert procs.live() == []
 
 
@@ -689,18 +904,21 @@ def test_fake_agent_honours_timeout(tmp_path):
     assert not res.ok and "did not finish within 2 s" in res.error
 
 
-def test_claude_runs_in_a_fresh_empty_folder(tmp_path, monkeypatch):
-    """claude's working folder is a new empty folder outside the take, so nothing in the take loads as project context
-    (CLAUDE.md, .claude/); the take is passed to `rushes mcp --root` explicitly. The folder is removed afterwards."""
+@pytest.mark.parametrize(("adapter", "exe", "sample"), HEADLESS)
+def test_headless_adapter_runs_in_a_fresh_empty_folder(tmp_path, monkeypatch, adapter, exe, sample):
+    """The agent's working folder is a new empty folder outside the take, so nothing in the take loads as project
+    context (CLAUDE.md, AGENTS.md, .claude/, .codex/); the take is passed to `rushes mcp --root` explicitly. The folder
+    is removed afterwards."""
     from rushes.agent import AgentSession, get_adapter
 
     take = tmp_path / "take"
     take.mkdir()
     (take / "CLAUDE.md").write_text("canary")
+    (take / "AGENTS.md").write_text("canary")
     rec = tmp_path / "rec"
-    _fake_claude(tmp_path / "bin", f'pwd > "{rec}"\nls -A >> "{rec}"\ncat > /dev/null\ncat "{FIXTURE}"\n')
+    _fake_claude(tmp_path / "bin", _answers(tmp_path, sample, rec), exe)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    res = get_adapter("claude-code").run(AgentSession(prompt="x", cwd=take))
+    res = get_adapter(adapter).run(AgentSession(prompt="x", cwd=take))
     assert res.ok, res.error
     lines = rec.read_text().splitlines()
     cwd = Path(lines[0])
@@ -713,6 +931,7 @@ def test_get_adapter_selection(monkeypatch):
     from rushes.agent import get_adapter
 
     assert get_adapter("fake").name == "fake"
+    assert get_adapter("codex").name == "codex"
     monkeypatch.setenv("RUSHES_AGENT", "fake")
     assert get_adapter().name == "fake"
     monkeypatch.delenv("RUSHES_AGENT")
@@ -723,7 +942,7 @@ def test_get_adapter_selection(monkeypatch):
 
 
 def test_core_imports_no_vendor_or_sdk_code():
-    code = "import sys, rushes.cli, rushes.pipeline, rushes.agent; print([m for m in sys.modules if m == 'mcp' or m.startswith(('mcp.', 'rushes.agent.claude_code', 'rushes.agent.fake', 'rushes.agent.mcp_server'))])"
+    code = "import sys, rushes.cli, rushes.pipeline, rushes.agent; print([m for m in sys.modules if m == 'mcp' or m.startswith(('mcp.', 'rushes.agent.claude_code', 'rushes.agent.codex', 'rushes.agent.headless', 'rushes.agent.fake', 'rushes.agent.mcp_server'))])"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
 
@@ -745,7 +964,10 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
     if p.suffix in (".json", ".txt", ".srt", ".vtt", ".filter", ".md", ".ndjson", ".fp", ".html"):
         t = b.decode()
         for a, z in subs.items():
-            t = t.replace(a, z)
+            slashes = a.replace("\\", "/")  # below: a Windows path as nested JSON, JSON and an ffmpeg filter write it
+            forms = (json.dumps(json.dumps(a)[1:-1])[1:-1], json.dumps(a)[1:-1], slashes.replace(":", "\\:"), slashes, a)
+            for form in forms:
+                t = t.replace(form, z)
         if p.name == "events.ndjson":
             # the progress event stream (D1): same events in the same order; clocks, the run id and time-throttled
             # progress events left out, as are waits (what a stage waited on depends on which sibling finished first)
@@ -762,6 +984,11 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
             for s in sch.get("stages", {}).values():
                 s.pop("start", None)
                 s.pop("end", None)
+            if plan := sch.get("plan"):
+                # the plan holds measured and expected seconds, and what follows from them; which devices, lanes and
+                # dependencies it was made of is the same in both runs
+                steps = {n: {k: s[k] for k in ("devices", "lane", "waits_for")} for n, s in plan["steps"].items()}
+                sch["plan"] = {"steps": steps, "devices": [d["id"] for d in plan["devices"]], "mesh": plan["mesh"]}
             t = json.dumps(sch, sort_keys=True)
         if p.name == "state.json":
             # run times are not results: drop the clock (created, at, secs) and each file's id ([size, mtime]; the size
@@ -778,14 +1005,36 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
             if "notes" in st_:
                 st_["notes"] = sorted(st_["notes"])
             t = json.dumps(st_, sort_keys=True)
+        if p.name == "manifest.json" and ".stages" in p.parts:
+            # an earlier result kept for undo: its files are compared themselves, and some of them name the run folder
+            row = json.loads(t)
+            row.pop("secs", None)
+            row["files"] = sorted(f["path"] for f in row["files"])
+            t = json.dumps(row, sort_keys=True)
+        if p.name == "history.json":
+            # each turn (#42) names its run id and when it ended: identity and clock of the run, not results
+            hist = json.loads(t)
+            for turn in hist.get("turns", []) if isinstance(hist, dict) else []:
+                turn.pop("run", None)
+                turn.pop("at", None)
+                for out in turn.get("outputs", []):  # stamp = [size, mtime]: a file id, like state.json's; content is compared
+                    if isinstance(out, dict):
+                        out.pop("stamp", None)
+            t = json.dumps(hist, sort_keys=True)
+        if p.name == "thumbnails.json":
+            # the stage's phase timings (pick/score/cutout/render seconds) are wall-clock observations, like utilization
+            th = json.loads(t)
+            th.pop("timings", None)
+            th["steps"] = sorted(th.get("steps", {}))  # which steps ran; their seconds are observations too
+            t = json.dumps(th, sort_keys=True)
         if p.name == "utilization.json":
-            # Host load and elapsed time are observations of the run, not rendered results. Keep the report shape,
-            # stage names and allotted cores in the parity check while normalising its sampled measurements.
-            util = json.loads(t)
-            for row in util.get("stages", {}).values():
-                row.pop("duration_s", None)
-                row.pop("samples", None)
+            # Validate each observation before comparing only the stable parts of both reports.
+            util = read_artifact(p, "utilization")
+            assert "schema" in util
+            for row in util["stages"].values():
                 for key in (
+                    "duration_s",
+                    "samples",
                     "cpu_busy_cores",
                     "cpu_busy_cores_steady",
                     "gpu_busy_pct",
@@ -793,19 +1042,51 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
                     "remote_gpu_busy_pct",
                     "remote_gpu_busy_pct_steady",
                 ):
-                    row[key] = None
+                    if key in row:
+                        row[key] = None
             t = json.dumps(util, sort_keys=True)
         b = t.encode()
     return b
+
+
+def test_utilization_parity(tmp_path):
+    from rushes.utilization import aggregate
+
+    path = tmp_path / "work" / "utilization.json"
+    path.parent.mkdir()
+
+    def compare(samples, end, stage="render", cores=4, interval=1):
+        stages = aggregate(samples, {stage: (0, end)}, cores)
+        write_artifact(path, "utilization", {"interval_s": interval, "allotted_cores": cores, "stages": stages})
+        return _normalised_tree(tmp_path, {})
+
+    idle = compare([], 0.1)
+    sample = {"t": 1, "cpu_busy_cores": 4, "gpu_busy_pct": {"gpu": 98}, "remote_gpu_busy_pct": {"render": {"gpu": 90}}}
+    assert compare([sample], 5) == idle
+    assert compare([], 0.1, stage="plan") != idle
+    assert compare([], 0.1, cores=8) != idle
+    assert compare([], 0.1, interval=2) != idle
+    doc = json.loads(path.read_text())
+    doc["interval_s"] = 1
+    del doc["stages"]["render"]["gpu_busy_pct"]
+    path.write_text(json.dumps(doc))
+    assert _normalised_tree(tmp_path, {}) != idle
+    doc["stages"]["render"]["samples"] = -1
+    path.write_text(json.dumps(doc))
+    with pytest.raises(RushesError, match="samples"):
+        _normalised_tree(tmp_path, {})
 
 
 @needs_mcp
 @pytest.mark.e2e
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_fake_agent_matches_headless_run(sample_run, tmp_path):
-    """The fake agent drives the sample take through the MCP tools; every file equals the headless `rushes run`."""
+    """The fake agent drives the sample take through the MCP tools; every file equals the headless `rushes run`,
+    beside the note that an agent started the project."""
     from rushes.agent.fake import FakeAgent
+    from rushes.audio import soundpack
 
+    soundpack.materialise()  # sample_run sets a fresh cache after the autouse fixtures
     base = tmp_path / "agent"
     take = base / "take"  # same folder name as the headless run's take: the title comes from it
     take.mkdir(parents=True)
@@ -813,15 +1094,20 @@ def test_fake_agent_matches_headless_run(sample_run, tmp_path):
         shutil.copy2(sample_run.take / f, take / f)
     sets = [SAMPLE_ARGS[i + 1] for i, a in enumerate(SAMPLE_ARGS) if a == "--set"]
     args = {"take": str(take), "profile": "talking-head", "hardware": "cpu", "set": sets, "out": str(base / "out")}
-    res = FakeAgent([("rushes_run", args)]).run_session(cwd=base)
+    from .test_mcp_guides import edit_reads
+
+    # Both runs must use the same checkout even when the interpreter has another editable install.
+    res = FakeAgent([*edit_reads(), ("rushes_run", args)], pass_env=["PYTHONPATH"]).run_session(cwd=base)
     assert res.ok, res.error
-    env = next(e for e in res.events if e.kind == "tool_result").data["envelope"]
+    *guides, env = [e.data["envelope"] for e in res.events if e.kind == "tool_result"]
+    assert all(g["ok"] for g in guides) and "rushes" in guides[0]["data"]["skills"]
     assert env["ok"] and env["data"]["stages"] == sample_run.envelope["data"]["stages"]
 
     head = Path(sample_run.envelope["data"]["outdir"]).parent  # where the session's run was made (files name it)
     agent = base
     a = _normalised_tree(sample_run.out, {str(head): "<ROOT>"})
     b = _normalised_tree(base / "out", {str(agent): "<ROOT>"})
+    assert json.loads(b.pop("project.json"))["started_by"] == "agent"
     assert a.keys() == b.keys(), sorted(set(a) ^ set(b))
     differ = [k for k in a if a[k] != b[k]]
     first = next(iter(differ), None)
@@ -861,8 +1147,9 @@ _CREDENTIAL_WORDS = ("TOKEN", "SECRET", "API_KEY", "APIKEY", "PASSWORD", "CREDEN
 AUDIT = """
 import os, sys
 _fd = os.open(os.environ["RUSHES_TEST_AUDIT_LOG"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+_run = "-" + os.urandom(8).hex()  # Windows soon gives the number of an ended process to a new one
 def _log(kind, what):
-    os.write(_fd, (str(os.getpid()) + "\\t" + kind + "\\t" + str(what).replace("\\n", " ") + "\\n").encode("utf-8", "replace"))
+    os.write(_fd, (str(os.getpid()) + _run + "\\t" + kind + "\\t" + str(what).replace("\\n", " ") + "\\n").encode("utf-8", "replace"))
 class _Recorded(type(os.environ)):
     def __getitem__(self, key):
         _log("env", key)
@@ -887,7 +1174,12 @@ import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 open(os.path.join(here, "argv.json"), "w").write(json.dumps(sys.argv[1:]))
 prompt = sys.stdin.read()
-cfg = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"]["rushes"]
+codex = sys.argv[1] == "exec"
+if codex:  # -c mcp_servers.rushes.command=<TOML> -c mcp_servers.rushes.args=<TOML>; the adapter writes JSON-compatible TOML
+    over = dict(a.split("=", 1) for a in sys.argv[2:] if a.startswith("mcp_servers.rushes."))
+    cfg = {"command": json.loads(over["mcp_servers.rushes.command"]), "args": json.loads(over["mcp_servers.rushes.args"])}
+else:
+    cfg = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"]["rushes"]
 srv = subprocess.Popen([cfg["command"], *cfg["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                        env=dict(os.environ), cwd=os.getcwd())
 def send(m):
@@ -907,7 +1199,17 @@ res = answer(2)["result"]
 srv.stdin.close(); srv.wait(30)
 text = "".join(c.get("text", "") for c in res.get("content", []))
 sid = "00000000-0000-4000-8000-000000000002"
-for m in [
+item = {"id": "item_1", "type": "mcp_tool_call", "server": "rushes", "tool": "rushes_contract", "arguments": {}}
+done = {"result": {"content": [{"type": "text", "text": text}]}, "error": None,
+        "status": "failed" if res.get("isError") else "completed"}
+codex_lines = [
+    {"type": "thread.started", "thread_id": sid},
+    {"type": "item.started", "item": {**item, "status": "in_progress"}},
+    {"type": "item.completed", "item": {**item, **done}},
+    {"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": f"prompt {len(prompt)} chars"}},
+    {"type": "turn.completed", "usage": {}},
+]
+for m in codex_lines if codex else [
     {"type": "system", "subtype": "init", "session_id": sid, "tools": ["mcp__rushes__rushes_contract"],
      "mcp_servers": [{"name": "rushes", "status": "connected"}], "model": "stand-in"},
     {"type": "assistant", "message": {"role": "assistant", "content": [
@@ -925,8 +1227,9 @@ for m in [
 @needs_mcp
 def test_no_credential_read(tmp_path):
     """A fake HOME holds planted agent credentials and the environment carries credential variables. The fake agent
-    session (its MCP server and every `rushes` child), the Claude Code adapter with a stand-in `claude` that starts the
-    MCP server itself (full environment) and makes a tool call, and the LLM exfiltration attack all run under an audit
+    session (its MCP server and every `rushes` child), the Claude Code and Codex adapters with a stand-in `claude` /
+    `codex` that starts the MCP server itself (full environment) and makes a tool call, and the LLM exfiltration attack
+    all run under an audit
     hook that records every opened path and every environment read in Rushes processes: nothing touches a credential."""
     home = tmp_path / "home"
     for rel in CRED_FILES:
@@ -941,6 +1244,9 @@ def test_no_credential_read(tmp_path):
     shutil.copy(Path(__file__).resolve().parents[1] / "examples" / "sample-take" / "transcript.json", take)
     (take / "_rushes" / "talking-head" / "out").mkdir(parents=True)
     (take / "_rushes" / "talking-head" / "out" / "qa.json").write_text(json.dumps({"pass": True, "failed": [], "gates": {}}))
+    work = take / "_rushes" / "talking-head" / "work"
+    work.mkdir()
+    write_artifact(work / "sentences.json", "sentences", [{"id": 0, "t0": 0.0, "t1": 1.0, "text": "a clean line"}])
     calls = [
         ["rushes_contract", {}],
         ["rushes_stages", {}],
@@ -957,7 +1263,9 @@ def test_no_credential_read(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "stand_in.py").write_text(STAND_IN)
-    _fake_claude(bin_dir, f'exec "{sys.executable}" -I "{bin_dir / "stand_in.py"}" "$@"\n')
+    for exe in ("claude", "codex"):
+        run = [sys.executable, "-I", str(bin_dir / "stand_in.py")]
+        _fake_claude(bin_dir, f"import subprocess, sys\nsys.exit(subprocess.run([*{run!r}, *sys.argv[1:]]).returncode)\n", exe)
     env = {
         **os.environ,
         **CRED_ENV,
@@ -995,6 +1303,13 @@ def test_no_credential_read(tmp_path):
     srv = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["rushes"]
     assert srv["args"][-2:] == ["--root", str(tmp_path)]
 
+    out = agent("codex")
+    assert out["ok"], (out["error"], out["stderr"])
+    res = [e for e in out["data"]["events"] if e["kind"] == "tool_result"]
+    assert len(res) == 1 and not res[0]["is_error"] and json.loads(res[0]["text"])["command"] == "contract"
+    argv = json.loads((bin_dir / "argv.json").read_text())
+    assert argv[0] == "exec" and "--ignore-user-config" in argv and argv[argv.index("--sandbox") + 1] == "read-only"
+
     n_before = len(log.read_text().splitlines())
     out = agent("fake", "--script", str(attack))
     assert not out["ok"]
@@ -1008,9 +1323,9 @@ def test_no_credential_read(tmp_path):
 
     rows = [line.split("\t", 2) for line in log.read_text().splitlines()]
     assert {k for _, k, _ in rows} == {"env", "open"}  # the hook ran
-    # audited: three `rushes agent` processes, three MCP servers (one started by the stand-in `claude` with the
-    # full environment) and one `rushes` child per tool call (six scripted + one from the stand-in)
-    assert len({pid for pid, _, _ in rows}) >= 3 + 3 + len(calls) + 1
+    # audited: four `rushes agent` processes, four MCP servers (two started by the stand-in `claude` and `codex` with
+    # the full environment) and one `rushes` child per tool call (six scripted + one from each stand-in)
+    assert len({pid for pid, _, _ in rows}) >= 4 + 4 + len(calls) + 2
     rows = [(k, v) for _, k, v in rows]
     env_reads = sorted({v for k, v in rows if k == "env" and _credential_env(v)})
     assert env_reads == [], env_reads
@@ -1060,7 +1375,7 @@ def test_plugin_engines_die_with_a_cancelled_tool_call(tmp_path, monkeypatch, sa
     exe = bindir / "rushes-engine-sleepy"
     exe.write_text(SLEEPY_PLUGIN.format(py=sys.executable, pidfile=str(pidfile)))
     exe.chmod(0o755)
-    monkeypatch.setenv("HOME", str(home))
+    set_home(monkeypatch, home)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     started: list = []
     out: list = []
@@ -1092,10 +1407,8 @@ def test_call_tool_kills_the_group_after_a_normal_exit(tmp_path, monkeypatch):
     from rushes.agent import tools
 
     gc = tmp_path / "gc.pid"
-    stand_in = tmp_path / "child.sh"
     env = json.dumps({"rushes_json": 1, "command": "stages", "ok": True, "data": {}, "error": None, "warnings": []})
-    stand_in.write_text(f"#!/bin/sh\n(trap '' TERM; exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! > {gc}\necho '{env}'\n")
-    stand_in.chmod(0o755)
+    stand_in = fake_program(tmp_path, "child", f"{STUBBORN}stubborn({str(gc)!r})\nprint({env!r})\n")
     monkeypatch.setattr(tools.sys, "executable", str(stand_in))
     got = tools.call_tool("rushes_stages", {}, root=tmp_path)
     assert got["ok"] is True
@@ -1119,7 +1432,7 @@ def test_agent_extends_resolves_against_the_profile_folder(tmp_path, monkeypatch
     (user / "parts").mkdir()
     (user / "parts" / "look.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.7\n')
     (user / "ok.toml").write_text('extends = "parts/look.toml"\n')
-    monkeypatch.setenv("HOME", str(home))
+    set_home(monkeypatch, home)
     monkeypatch.chdir(cwd)
     assert profiles.load("mine").get("cut.max_pause") == 9.0  # outside an agent session: unchanged (cwd-relative)
     monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
@@ -1138,7 +1451,7 @@ def test_agent_guard_allows_remote_off_and_publish(tmp_path, monkeypatch):
     (user / "local.toml").write_text('extends = "talking-head"\n[hardware]\nremote = "off"\n')
     (user / "remote.toml").write_text('extends = "talking-head"\n[hardware]\nremote = "auto"\n')
     (user / "uploader.toml").write_text('extends = "talking-head"\n[publish]\nprivacy = "public"\n')
-    monkeypatch.setenv("HOME", str(home))
+    set_home(monkeypatch, home)
     monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
     monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
     assert profiles.load("local").get("hardware.remote") == "off"
@@ -1160,3 +1473,37 @@ def test_agent_ingest_refuses_media_outside_the_take(tmp_path, monkeypatch, caps
     env = json.loads(capsys.readouterr().out)
     assert rc != 0 and env["ok"] is False
     assert env["error"]["kind"] == "usage" and "outside" in env["error"]["message"] and env["error"]["fix"]
+
+
+def test_closing_stdout_does_not_cancel_the_agent_timeout(tmp_path, monkeypatch):
+    from rushes.agent import AgentSession, get_adapter
+
+    _fake_claude(tmp_path / "bin", "import os, time\nos.close(1)\ntime.sleep(2)\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    res = get_adapter("claude-code").run(AgentSession(prompt="x", cwd=tmp_path, timeout_s=0.3))
+    assert not res.ok and "did not finish within" in res.error
+
+
+def test_read_only_profile_tools_expose_only_name_hardware_set():
+    """New `rushes profile` arguments (writes, files, confirmations) must never reach the read-only agent tools: a
+    CLI flag added for notes/learn/history/import shows up here unless it is listed in _OMIT["profile"]."""
+    from rushes.agent.tools import TOOLS
+
+    for tool in ("rushes_profile_show", "rushes_profile_validate"):
+        assert set(TOOLS[tool].schema["properties"]) == {"name", "hardware", "set"}, tool
+
+
+def test_no_test_can_start_a_real_agent_program(tmp_path):
+    """tests/conftest.py takes them off PATH, for the tests and for every program they start."""
+
+    from rushes.agent.detect import KNOWN
+
+    assert not [cli.exe for cli in KNOWN if shutil.which(cli.exe)]
+    here, other = tmp_path / "mixed", tmp_path / "plain"
+    fake_program(here, "claude", "raise SystemExit(3)")
+    fake_program(here, "useful", "print('useful')")
+    fake_program(other, "tool", "print('tool')")
+    path = without_agent_programs(os.pathsep.join([str(here), str(other)]))
+    assert shutil.which("claude", path=path) is None and shutil.which("tool", path=path)
+    if os.name != "nt":  # there the whole folder is left out
+        assert shutil.which("useful", path=path)

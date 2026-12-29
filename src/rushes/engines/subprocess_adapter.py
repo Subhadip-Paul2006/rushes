@@ -12,6 +12,10 @@ A port may prepare a request before it goes out (``Port(prepare=...)``): the mat
 
 When the engine's port declares a typed result (``Port(result=MatteRes)``), ``res`` is turned into it: every field
 must be present (or have a default), and a ``Path`` field must name a file inside the job's scratch folder.
+
+Invariants:
+- Classify malformed manifest and run responses as protocol errors. Test: tests/test_engines.py::test_subprocess_protocol_garbage_is_protocol_error
+- Pass PATH to plugins while excluding unlisted environment variables. Test: tests/test_engines.py::test_subprocess_env_is_scrubbed
 """
 
 from __future__ import annotations
@@ -45,16 +49,23 @@ ENV_KEEP = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "LD_LIBRARY_PATH
 ENV_KEEP_WINDOWS = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
     "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERNAME",
+    "NODEFAULTCURRENTDIRECTORYINEXEPATH",
 }  # fmt: skip
 ENV_PREFIXES = ("LC_", "CUDA_", "NVIDIA_", "HIP_", "ROCR_", "HSA_", "GPU_")
+SIGN_IN = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")  # a driver prefix does not let through a sign-in that shares it
 
 
 def scrubbed_env(extra: Sequence[str] = (), prefixes: Sequence[str] = ()) -> dict[str, str]:
     """The plugin's environment: ``ENV_KEEP`` (plus ``ENV_KEEP_WINDOWS`` on Windows), GPU and locale prefixes,
-    ``extra`` names and names starting with ``prefixes``."""
+    ``extra`` names and names starting with ``prefixes``. A sign-in arrives only when ``extra`` or ``prefixes`` ask for it."""
     keep = ENV_KEEP | set(extra) | (ENV_KEEP_WINDOWS if os.name == "nt" else set())
-    pre = ENV_PREFIXES + tuple(prefixes)
-    return {k: v for k, v in os.environ.items() if k.upper() in keep or k in keep or k.startswith(pre)}
+
+    def wanted(k: str) -> bool:
+        if k.upper() in keep or k in keep or (prefixes and k.startswith(tuple(prefixes))):
+            return True
+        return k.startswith(ENV_PREFIXES) and not k.upper().endswith(SIGN_IN)
+
+    return {k: v for k, v in os.environ.items() if wanted(k)}
 
 
 def settings_prefix(exe: str | Path) -> str:
@@ -280,14 +291,21 @@ def typed_result(family: str, res: Any, scratch: Path, name: str = "plugin") -> 
                 raise EngineError("protocol", f"{name}: result lacks {k!r} ({rt.__name__})")
             continue
         v = res[k]
-        if Path in (hints.get(k), *typing.get_args(hints.get(k))) and v is not None:
-            p = Path(str(v))
-            p = (root / p if not p.is_absolute() else p).resolve()
-            if not p.is_relative_to(root) or not p.exists():
+        if Path in (hints.get(k), *typing.get_args(hints.get(k))) and (v is not None or hints.get(k) is Path):
+            try:  # an absolute path stays as it is; none at all is the folder, no file
+                p = (root / str(v or "")).resolve()
+                inside = p.is_relative_to(root) and p.is_file()
+            except (OSError, ValueError):  # no name a file can have
+                inside = False
+            if not inside:
                 raise EngineError("protocol", f"{name}: result {k} must be a file in the job folder, got {v!r}")
             v = p
         elif hints.get(k) is int and not (isinstance(v, int) and not isinstance(v, bool)):
             raise EngineError("protocol", f"{name}: result {k} must be an integer, got {v!r}")
+        elif hints.get(k) is str and v is None and f.default is not dataclasses.MISSING:
+            continue  # nothing to say: the default stands
+        elif hints.get(k) is str and not isinstance(v, str):
+            raise EngineError("protocol", f"{name}: result {k} must be text, got {v!r}")
         kw[k] = v
     return rt(**kw)
 
@@ -373,7 +391,7 @@ def announce(m: Manifest, via: str) -> None:
     )
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(m.terms + "\n")
+        marker.write_text(m.terms + "\n", encoding="utf-8")
     except OSError:
         pass  # a read-only cache: the terms show again next time
 

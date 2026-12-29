@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sys
 
 import pytest
 
@@ -11,6 +12,7 @@ pytest.importorskip("starlette")
 from PIL import Image  # noqa: E402
 
 from .conftest import has_ffmpeg  # noqa: E402
+from .measurements import in_own_process, with_peak  # noqa: E402
 from .test_serve_api import AUTH, make_client, serve_layout  # noqa: E402
 
 M = "/media/take/talking-head"
@@ -93,6 +95,46 @@ def test_before_after_errors(served):
     assert r.status_code == 404 and r.json()["error"]["fix"]
 
 
+def test_compare_says_which_stages_have_pictures_and_the_run_that_keeps_them(served):
+    """#455: Before / after offers only the stages it can show; one without pictures carries the reason and the run
+    request (accepted by POST run) that makes them again and keeps them."""
+    from rushes.setkeys import is_safe_set_key
+
+    c = make_client(served)
+    r = c.get("/api/takes/take/compare", params={"profile": "talking-head"}, headers=AUTH)
+    assert r.status_code == 200
+    by = {s["stage"]: s for s in r.json()["data"]["stages"]}
+    assert list(by) == ["skin", "bokeh", "render"]
+    assert by["render"] == {"stage": "render", "ok": True}
+    for stage in ("skin", "bokeh"):
+        s = by[stage]
+        assert s["ok"] is False and "removed once the master passes QA" in s["why"]
+        assert s["run"] == {"only": ["skin", "bokeh"], "force": True, "set": ["render.keep_mezzanine=true"]}
+        assert all(is_safe_set_key(x.split("=")[0]) for x in s["run"]["set"])  # POST run takes it
+        assert "render.keep_mezzanine=true" in s["fix"]
+    mezz = served / "take" / "_rushes" / "talking-head" / "work" / "mezz"
+    mezz.mkdir()
+    (mezz / "0000.mkv").write_bytes(b"")
+    by = {
+        s["stage"]: s
+        for s in c.get("/api/takes/take/compare", params={"profile": "talking-head"}, headers=AUTH).json()["data"]["stages"]
+    }
+    assert by["skin"] == {"stage": "skin", "ok": True} and by["bokeh"]["ok"] is True
+
+
+def test_compare_on_a_run_without_a_master_says_not_made_yet(served):
+    run = served / "take" / "_rushes" / "talking-head"
+    (run / "out" / "master.mp4").unlink()
+    by = {
+        s["stage"]: s
+        for s in make_client(served)
+        .get("/api/takes/take/compare", params={"profile": "talking-head"}, headers=AUTH)
+        .json()["data"]["stages"]
+    }
+    assert by["render"]["ok"] is False and by["render"]["why"] == "no master yet" and "run" not in by["render"]
+    assert by["skin"]["ok"] is False and by["skin"]["why"] == "no skin picture yet"
+
+
 def test_before_after_refuses_source_outside_root(served, tmp_path):
     run = served / "take" / "_rushes" / "talking-head" / "work"
     edl = json.loads((run / "edl.json").read_text())
@@ -108,6 +150,7 @@ def test_peaks_cached(served):
     assert r.status_code == 200, r.text[:300]
     d = r.json()["data"]
     assert d["schema"] == "rushes.peaks/1" and d["source"] == "out/master.mp4" and len(d["peaks"]) == 500
+    assert d["from"] == "master"
     assert all(-1 <= lo <= hi <= 1 for lo, hi in d["peaks"]) and max(hi for _, hi in d["peaks"]) > 0.01
     cache = served / "take" / "_rushes" / "talking-head" / "work" / "peaks.json"
     m = cache.stat().st_mtime_ns
@@ -117,6 +160,18 @@ def test_peaks_cached(served):
     assert len(d100["peaks"]) == 100 and cache.stat().st_mtime_ns == m  # another n folds the cached base, no ffmpeg
     assert min(lo for lo, _ in d100["peaks"]) == min(lo for lo, _ in d["peaks"])
     assert c.get("/api/takes/take/data/peaks", params={"n": 5}, headers=AUTH).status_code == 400
+
+
+def test_the_recordings_own_peaks_beside_a_master(served):
+    """of=source: what a dragged cut edge brings back is drawn from the recording, also when a master exists."""
+    c = make_client(served)
+    master = c.get("/api/takes/take/data/peaks", params={"n": 300}, headers=AUTH).json()["data"]
+    own = c.get("/api/takes/take/data/peaks", params={"n": 300, "of": "source"}, headers=AUTH).json()["data"]
+    assert own["schema"] == "rushes.peaks/1" and own["from"] == "source" and len(own["peaks"]) == 300
+    assert own["source"] != master["source"] == "out/master.mp4"
+    assert c.get("/api/takes/take/data/peaks", params={"n": 300}, headers=AUTH).json()["data"] == master
+    r = c.get("/api/takes/take/data/peaks", params={"of": "mix"}, headers=AUTH)
+    assert r.status_code == 400 and "video or source" in r.text
 
 
 # ------------------------------------------------------------------------------------------------ OBS-style multi-file take
@@ -135,6 +190,26 @@ def obs_root(tmp_path):
     return tmp_path / "root"
 
 
+def test_sources_payload_includes_picture_delay_without_http(tmp_path, monkeypatch):
+    from rushes.serve import app
+
+    cam = tmp_path / "cam.mkv"
+    cam.write_bytes(b"video")
+    ingest = tmp_path / "ingest.json"
+    ingest.write_text(
+        json.dumps(
+            {
+                "cam": str(cam),
+                "offsets": {"cam": 0.12},
+                "video_delays": {"cam": {"video_delay_ms": 300, "source": "measured"}},
+            }
+        )
+    )
+    monkeypatch.setattr(app, "_probe", lambda _path: {"duration": 2.0, "width": 320, "height": 180, "fps": 30.0, "audio": 1})
+    row = app._sources([cam], ingest)[0]
+    assert row["offset"] == 0.12 and row["video_delay_ms"] == 300 and row["video_delay_source"] == "measured"
+
+
 def test_sources_roles_before_and_after_ingest(obs_root):
     c = make_client(obs_root)
     t = c.get("/api/takes", headers=AUTH).json()["data"][0]
@@ -147,13 +222,20 @@ def test_sources_roles_before_and_after_ingest(obs_root):
     take = obs_root / "obs-take"
     (work / "ingest.json").write_text(
         json.dumps(
-            {"main": str(take / "program.mkv"), "cam": str(take / "cam.mkv"), "audio_file": None, "offsets": {"cam": 0.12}}
+            {
+                "main": str(take / "program.mkv"),
+                "cam": str(take / "cam.mkv"),
+                "audio_file": None,
+                "offsets": {"cam": 0.12},
+                "video_delays": {"cam": {"video_delay_ms": 300, "source": "measured"}},
+            }
         )
     )
     t = c.get("/api/takes", headers=AUTH).json()["data"][0]
     by = {s["file"]: s for s in t["sources"]}
     assert by["program.mkv"]["role"] == "main" and by["program.mkv"]["from"] == "ingest"
     assert by["cam.mkv"]["role"] == "cam" and by["cam.mkv"]["offset"] == 0.12
+    assert by["cam.mkv"]["video_delay_ms"] == 300 and by["cam.mkv"]["video_delay_source"] == "measured"
     assert by["screen.mkv"]["role"] == "screen" and t["profiles"] == ["screen-tutorial"]
 
 
@@ -189,32 +271,59 @@ def test_draft_range_seeks_etag_and_cookie(obs_root):
     assert head.status_code == 200 and int(head.headers["content-length"]) == len(data) and head.content == b""
 
 
-def test_media_range_on_a_large_sparse_file(tmp_path):
+def _make_sparse(f) -> None:
+    """Windows writes zeros up to the last byte unless the file is marked sparse first; Linux and macOS need nothing."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    control = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+    control.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        *[wintypes.LPVOID, wintypes.DWORD] * 2,
+        wintypes.LPDWORD,
+        wintypes.LPVOID,
+    ]
+    done = wintypes.DWORD()
+    fsctl_set_sparse = 0x900C4
+    if not control(msvcrt.get_osfhandle(f.fileno()), fsctl_set_sparse, None, 0, None, 0, ctypes.byref(done), None):
+        pytest.skip("this disk has no sparse files, and a real 4 GiB file is too much for a test")
+
+
+def test_media_range_on_a_large_sparse_file(tmp_path, request):
     """A 4 GiB master (sparse: no disk used) is served by Range from disk: the body is streamed in chunks and memory
     stays flat, never the whole file."""
-    import tracemalloc
-
     root = tmp_path / "root"
     out = root / "take" / "_rushes" / "talking-head" / "out"
     out.mkdir(parents=True)
     (root / "take" / "take.mp4").write_bytes(b"\x00")
     big = out / "master.mp4"
     size = 4 << 30
+    request.addfinalizer(lambda: big.unlink(missing_ok=True))  # pytest keeps its folder, often in memory (/tmp)
     with open(big, "wb") as f:
-        f.truncate(size)
-        f.seek(size - 4)
+        _make_sparse(f)
+        f.seek(size - 4)  # never f.truncate(size): on Windows it writes every zero up to the size
         f.write(b"TAIL")
+    peak = in_own_process(_range_peak, root, size)
+    assert peak < 64 << 20, peak  # the response holds about one range, never the 4 GiB file
+
+
+def _range_peak(root, size):
     c = make_client(root)
-    tracemalloc.start()
+    _, peak = with_peak(_read_ranges, c, size)
+    r = c.head(f"{M}/master", headers=AUTH)  # a full GET would stream the whole size; HEAD shows it is offered
+    assert r.status_code == 200 and int(r.headers["content-length"]) == size and r.headers["accept-ranges"] == "bytes"
+    return peak
+
+
+def _read_ranges(c, size):
     r = c.get(f"{M}/master", headers={**AUTH, "Range": f"bytes={size - 4}-"})
     assert r.status_code == 206 and r.content == b"TAIL" and r.headers["content-range"] == f"bytes {size - 4}-{size - 1}/{size}"
     r = c.get(f"{M}/master", headers={**AUTH, "Range": "bytes=1000000000-1008388607"})  # 8 MiB from the middle
     assert r.status_code == 206 and len(r.content) == 8 << 20
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert peak < 64 << 20, peak  # the response holds about one range, never the 4 GiB file
-    r = c.head(f"{M}/master", headers=AUTH)  # a full GET would stream the whole size; HEAD shows it is offered
-    assert r.status_code == 200 and int(r.headers["content-length"]) == size and r.headers["accept-ranges"] == "bytes"
 
 
 def test_peaks_cache_write_never_follows_a_planted_link(served, tmp_path):

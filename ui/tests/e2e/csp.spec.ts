@@ -11,9 +11,10 @@ test('the built UI runs under the serve CSP without a violation', async ({ page 
   });
   const res = await page.goto('#/');
   expect(res?.headers()['content-security-policy']).toContain("script-src 'self'");
-  await expect(page.getByRole('heading', { name: 'Takes' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Projects/ })).toBeVisible();
   await page.goto('#/take/sample-take/talking-head/run');
-  await expect(page.getByLabel('Pipeline stages')).toBeVisible();
+  await page.locator('.phases button').first().click();
+  await expect(page.locator('.run-view section .step').first()).toBeVisible();
   await page.goto('#/take/sample-take/talking-head/review');
   await page.getByRole('tab', { name: 'Before / after' }).click();
   await page.getByLabel('Stage to compare').selectOption('render');

@@ -21,6 +21,21 @@
     "warnings"
   ],
   "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["time", "kind", "reason"],
+        "properties": {
+          "time": {"type": "number", "minimum": 0},
+          "kind": {"enum": ["caption", "cut", "picture", "sound"]},
+          "reason": {"type": "string"},
+          "replacement": {"type": "string"},
+          "decision": {"type": "object"}
+        },
+        "additionalProperties": false
+      }
+    },
     "schema": {
       "const": "rushes.review_pack/1"
     },
@@ -100,6 +115,14 @@
           "minimum": 0
         },
         "layout": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "joins": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cold_open": {
           "type": "integer",
           "minimum": 0
         }
@@ -197,8 +220,72 @@
               "type": "integer"
             }
           },
+          "reason": {
+            "type": "string",
+            "description": "a piece without words: why it is in the edit, in plain words"
+          },
           "text": {
             "type": "string"
+          },
+          "words": {
+            "type": "array",
+            "description": "the words of the piece's sentences: what it plays and, at their place, what is out of it. A change of the piece takes them out or puts them back (feedback words)",
+            "items": {
+              "type": "object",
+              "required": ["ref", "text", "src0", "src1"],
+              "properties": {
+                "ref": {"type": "string", "pattern": "^word:", "description": "word:<rush>:<start>-<end> in milliseconds of the recording: what feedback words and edits.json cut_words name"},
+                "text": {"type": "string"},
+                "src0": {"type": "number"},
+                "src1": {"type": "number"},
+                "out": {"enum": ["hand", "trim", "left"], "description": "why it does not play: taken out by a person, by the cut itself (trims), or left out by the approved storyboard; absent: it plays"},
+                "entry": {"type": "string", "description": "hand: the edits.json cut_words entry"},
+                "trim": {"type": "string", "description": "trim: the trim that took it out (keep_trims)"},
+                "sid": {"type": "integer", "description": "left: its sentence"},
+                "rest": {"const": true, "description": "trim, left: a piece ends or starts right beside it, so a part of its sound can still be heard. A change can take it out by hand as well"},
+                "tight": {"const": true, "description": "it plays and runs into the word beside it: taken out, the cut may be heard"},
+                "join": {"enum": ["close", "silent"], "description": "hand: close = it ran into its neighbour, listen to the cut; silent = it had no sound of its own"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "sentences": {
+            "type": "array",
+            "description": "the piece's sentences with their whole take times: a dragged edge (feedback edges) keeps a sentence when it passes the middle of the part inside the piece",
+            "items": {
+              "type": "object",
+              "required": [
+                "sid",
+                "src0",
+                "src1"
+              ],
+              "properties": {
+                "sid": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "src0": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "src1": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "reasons": {
+                  "type": "array",
+                  "description": "the cut flags that drop the sentence unless edits.json keep holds it (absent: none)",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "cold_open": {
+            "const": true,
+            "description": "the cold open's copy of a line that also plays in the body: steer it through the cold_open decision"
           }
         },
         "additionalProperties": false
@@ -215,7 +302,6 @@
           "anchor",
           "key",
           "stale",
-          "sid",
           "src0",
           "src1",
           "text",
@@ -255,7 +341,8 @@
             "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "sid": {
-            "type": "integer"
+            "type": "integer",
+            "description": "the sentence; absent for a stretch without words that edits.json cut_spans leaves out"
           },
           "src0": {
             "type": "number",
@@ -264,6 +351,10 @@
           "src1": {
             "type": "number",
             "minimum": 0
+          },
+          "rush": {
+            "type": "string",
+            "description": "a stretch without words: the rush it is in"
           },
           "text": {
             "type": "string"
@@ -274,7 +365,11 @@
             "items": {
               "type": "string"
             },
-            "description": "retake flags (retake, filler ...), edits.json, or that the cut engine left it outside every kept piece"
+            "description": "why it is out: retake flags (retake, filler ...), edits.json, or storyboard, length, not_chosen, quiet, partly, cut_off, damaged, no_voice, no_clean_cut; unknown when no record says it"
+          },
+          "chosen_by": {
+            "const": "model",
+            "description": "present when a reason is a flag a model added (flags.json model, retakes.llm); absent for the rules"
           }
         },
         "additionalProperties": false
@@ -455,6 +550,10 @@
               "null"
             ],
             "description": "the plan's sentence (the anchor)"
+          },
+          "chosen_by": {
+            "const": "model",
+            "description": "present when a model chose the chapter (plan.json source llm); absent for rules and hand-set chapters"
           },
           "src": {
             "type": [
@@ -953,8 +1052,13 @@
               "push-in",
               "punch-in",
               "ken-burns",
+              "screen-reframe",
+              "region-punch-in",
+              "reaction-punch-in",
               "cut-cover",
-              "dissolve"
+              "dissolve",
+              "pull-out",
+              "drift"
             ]
           },
           "out0": {
@@ -1082,6 +1186,22 @@
           "ref": {
             "type": "string",
             "description": "the id in work/audio.json or work/sfx.json"
+          },
+          "track": {
+            "type": "object",
+            "description": "music: a file of the person's own or a generated one, where it starts and ends (s of the track as it is used); audio.music_start_s and audio.music_end change it",
+            "required": ["length", "start", "end", "own_ending", "wave", "steps"],
+            "properties": {
+              "length": {"type": "number"},
+              "start": {"type": "number"},
+              "end": {"type": ["number", "null"], "description": "null: it repeats"},
+              "own_ending": {"type": "boolean", "description": "the video closes with the music's own ending"},
+              "ending_film": {"type": "number", "description": "where that ending falls in the video"},
+              "why_not": {"type": "string", "description": "why the ending that was asked for is not used"},
+              "wave": {"type": "array", "items": {"type": "integer"}, "description": "how loud it is over its length, 0 to 100"},
+              "steps": {"type": "array", "items": {"type": "string"}, "description": "what was done to it"}
+            },
+            "additionalProperties": false
           },
           "candidates": {
             "type": "array",
@@ -1419,6 +1539,148 @@
         },
         "additionalProperties": false
       }
+    },
+    "joins": {
+      "type": "array",
+      "description": "Joins where the sound leads or trails the picture (cut.split_edits): J the sound first, L the picture first; reject for a straight cut",
+      "items": {
+        "type": "object",
+        "required": ["id", "rev", "n", "anchor", "key", "kind", "frames", "out0", "reason", "stale"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^split:[0-9a-f]{10,64}(-[0-9]+)?$"},
+          "rev": {"type": "string"},
+          "n": {"type": "integer", "minimum": 1},
+          "anchor": {"const": "take"},
+          "key": {"type": "array"},
+          "kind": {"enum": ["J", "L"]},
+          "frames": {"type": "integer", "minimum": 1},
+          "out0": {"type": "number"},
+          "reason": {"type": "string"},
+          "stale": {"type": "boolean"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "cold_open": {
+      "type": "array",
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "rev",
+          "n",
+          "anchor",
+          "key",
+          "sids",
+          "source",
+          "reason",
+          "text",
+          "out0",
+          "out1",
+          "stale"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^cold_open:[0-9a-f]{10,64}(-[0-9]+)?$"
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "key": {
+            "type": "array",
+            "minItems": 1
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "anchor": {
+            "const": "take"
+          },
+          "sids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "source": {
+            "enum": [
+              "auto",
+              "phrase",
+              "edits"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "description": "The line the video opens on, copied from later in the take (cut.cold_open): reject for none, change with sid for another sentence"
+    },
+    "thread": {
+      "type": "object",
+      "description": "the take's steering thread (thread.json): its newest messages and the command that adds one",
+      "required": [
+        "messages",
+        "say"
+      ],
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "from",
+              "text"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "from": {
+                "enum": [
+                  "you",
+                  "rushes"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "applied",
+                  "noted",
+                  "unchanged"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "say": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

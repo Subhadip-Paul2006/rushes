@@ -75,3 +75,56 @@ describe('Session event stream', () => {
     s.close();
   });
 });
+
+it('a slow status reply from before the render cannot put the previous master back', async () => {
+  const { app } = await import('../../src/lib/app.svelte');
+  const { Session } = await import('../../src/lib/session.svelte');
+  const s = new Session('t', 'p');
+  const status = (key: string) => ({ schema: '', take: 't', profile: 'p', stages: { render: { status: 'done', key } } });
+  s.status = status('first');
+  let finish!: () => void;
+  const read = vi.spyOn(app.client, 'status')
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(status('first')); }))
+    .mockResolvedValue(status('second'));
+  try {
+    const slow = s.refreshStatus();
+    await s.refreshStatus();
+    finish();
+    await slow;
+    expect(s.masterUrl).toContain('rev=second');
+  } finally { read.mockRestore(); }
+});
+
+it('keeps skipped profile keys pending after Apply', async () => {
+  const { app } = await import('../../src/lib/app.svelte');
+  const { Session } = await import('../../src/lib/session.svelte');
+  const s = new Session('t', 'p');
+  const save = vi.spyOn(app.client, 'saveFeedback').mockResolvedValue({});
+  try {
+    s.changes = [{ id: 'band', label: 'Move captions', profile: { 'captions.position': 0.8, 'captions.size': 0.05 } }];
+    await s.dropApplied([], [{ path: 'profile.captions.size', source: 'profile', op: 'set', value: 0.05 }]);
+    expect(s.feedbackFile().profile).toEqual({ 'captions.position': 0.8 });
+    expect(save).toHaveBeenCalledWith('t', 'p', s.feedbackFile(), 'none');
+  } finally {
+    save.mockRestore();
+  }
+});
+
+it('keeps a change that was made again after it was sent to the run (#1050)', async () => {
+  const { app } = await import('../../src/lib/app.svelte');
+  const { Session } = await import('../../src/lib/session.svelte');
+  const s = new Session('t', 'p');
+  const save = vi.spyOn(app.client, 'saveFeedback').mockResolvedValue({});
+  const at = (time: number) => ({ id: 'graphic:l3', label: '', fb: { id: 'graphic:l3', rev: '1', action: 'change', time } }) as never;
+  const cut = { id: 'cut:a', label: '', fb: { id: 'cut:a', rev: '1', action: 'change', edges: { src1: 2 } } } as never;
+  try {
+    s.changes = [at(1), cut];
+    s.sent = s.changes;
+    s.changes = [at(3), cut];
+    await s.written({ applied: [{ id: 'graphic:l3', action: 'change' }, { id: 'cut:a', action: 'change' }], conflicts: [], changes: [], edits_changed: true, next: null, warnings: [] });
+    expect(s.changes).toEqual([at(3)]);
+    expect(save).toHaveBeenCalledOnce();
+  } finally {
+    save.mockRestore();
+  }
+});

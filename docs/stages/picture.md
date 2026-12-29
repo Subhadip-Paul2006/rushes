@@ -4,13 +4,30 @@
 
 ## What it does
 
-Plans the look of the video: single camera or picture-in-picture, how a source with another aspect ratio fills the canvas, optional denoise, a LUT and a simple grade. It does not touch pixels itself. It writes a filter plan that `render` applies in the same single ffmpeg pass as the cut and the captions, so there is no extra generation loss.
+The picture plan controls layout, fit, denoise, LUT, grade and camera exposure. Render applies exposure after the grade and before moves and fit. The exposure correction also follows the camera into presenter clips, camera cards, Shorts and thumbnail frames; screens and inserts keep their own light. Denoise, LUT and `eq` apply to the main video only (also when that is a screen recording) and to Shorts made from it, not to a separate camera file, an insert or a thumbnail frame.
 
-## v0.1 status
+### Matching light
 
-**Simple.** Layout, fit, denoise, LUT and eq are implemented. Background blur and skin evening are their own stages
+With `picture.exposure = "auto"`, Rushes matches sustained lighting changes within each camera setup. Picture plans the entire recording from analysis, so changing a cut never changes the look or reruns the picture plan. A return to the same view shares its reference. Different angles, moving shots and uncertain views keep their own light. A take with nothing to match gets the whole-take lift instead: one constant curve from at most seven frames, capped at 1.2 stops, and none when the scene already spans the tonal range. Choose `"match"` to skip that lift.
+
+**For a deliberate lighting change**, such as switching off the lights during a scene, set `picture.exposure = "off"` to disable both matching and the whole-take lift. Rushes cannot infer intent within a fixed view. To keep matching but bound the exposure change, lower `picture.match_max_stops` from its default of 0.9.
+
+Analyze reads up to five 160-pixel-wide frames per second from its existing proxy. Run analyze again to enable matching on older analyses without light samples or setup numbers. Rushes looks for at least two seconds of similar background structure in small grayscale thumbnails, removing mean and contrast and giving less weight to the lower frame. A missing face uses the nearest known box in that setup, even across a long gap. A setup without a box uses background measurements. A lone main rush requires face evidence.
+
+Each setup uses the look covering the most recorded seconds in that view. A sustained alternative with over five percentage points less clipping takes precedence. An exposure jump of 0.6 seconds or more that moves the subject and the room together and then comes back counts too, so a piece does not flare up mid-sentence. A median filter rejects flashes. The correction holds between changes and interpolates across ramps, using refined scene boundaries for abrupt changes. The curve keeps sub-white luma below white and limits the lift at or below code 32 to five levels in 8-bit video. Chroma shifts by at most five levels per channel.
+
+No automatic lift, neither the match nor the take-wide one, brightens a frame so far that skin or a bright area such as the sky would newly clip: the highlights in the recording set the limit. A part that is an evenly dimmed copy of the same view, such as an opening faded by a programme, is different: there the subject, the room and the highlights all differ from the rest by one factor. It gets one plain gain for light and colour, so it comes all the way back and no part of it ends up brighter than the view already is elsewhere. Light is matched only within a view the camera holds still. A handheld or walking shot keeps the light it was recorded in, so sun and shade pass as they were.
+
+In `work/picture.json`, each camera role records references and reasons under `setups`. Each stretch gives its setup number (zero for uncertain views) and take times. Start and end values give stops, gamma, U, V and the even gain. The before and after values summarize proxy measurements before and after applying the planned curve. They exclude other grades, compositing and delivery compression.
+
+[QA](qa.md) combines the plan with the light samples in `work/analysis.json` and the final edit. It compares subject brightness only at cuts within one known setup. During a freeze, both QA and render use the held source frame. Source-range caches hold ungraded pixels. The renderer selects the correction by the original frame even when a window starts partway through a processed piece.
+
+## Status
+
+**Simple.** Layout, fit, denoise, LUT, eq and exposure matching are implemented. Background blur and skin evening are their own stages
 now: [bokeh](bokeh.md) (`bokeh.enabled = true`, with the subject matte of [matte](matte.md)) and [skin](skin.md)
-(`skin.enabled = true`). Planned: auto-zoom for screen recordings, driven by a cursor and click log.
+(`skin.enabled = true`). Close-ups on a screen recording belong to
+[moves](moves.md#screen-reframing-hands-off-default), which goes by the size of the text. Rushes keeps no cursor or click log.
 
 `[picture] plugins` is reserved and should stay empty. The names it once reserved, `bgblur` and `skin`, fail the stage
 with the key to set instead (`bokeh.enabled` or `skin.enabled`); any other name fails too.
@@ -24,39 +41,42 @@ Alternatives:
 | Tool | Licence | Note |
 |---|---|---|
 | BiRefNet (ONNX, matte stage) | MIT code and weights | Soft person matte, see [matte](matte.md). Always an explicit model. |
-| MediaPipe | Apache-2.0 | Roadmap: face and person mask. |
+| MediaPipe | Apache-2.0 | Face and person masks, in the [matte](matte.md) stage. |
 | SAM 3 | Meta custom licence (commercial use allowed with a prohibited-use list) | Plugin only. |
 | MatAnyone 2 | S-Lab 1.0, non-commercial | Plugin only (`plugins/rushes-matanyone2`, opt in with `plugins.allow`). Never a default. |
-| Video Depth Anything | Apache-2.0 (Small); Base and Large CC-BY-NC | Roadmap option for portrait blur. Small only in core. |
+| Video Depth Anything | Apache-2.0 (Small); Base and Large CC-BY-NC | Depth for background blur, in the [bokeh](bokeh.md) stage. Small only in core. |
 | colour-science and OpenColorIO | BSD-3-Clause | Generate a `.cube` LUT, applied with ffmpeg. |
 | Gyroflow | GPL-3.0 | Plugin only (stabilization with gyro data). |
 | VidStab (libvidstab) | GPL-2+ | Used only inside a GPL ffmpeg build, as a separate process. |
 
 ## Profile keys it reads
 
-`[picture]`, `render.width`, `render.height`.
+`[picture]`, `ingest.cam`, `render.width`, `render.height`, `camoverlay.enabled`.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `picture.layout` | `"single"` | `single` is the main video. `pip` puts the camera file over it in a corner (falls back to `single` with no camera). |
+| `picture.layout` | `"single"` | `single` is the main video. `pip` puts the camera file over it in a corner (falls back to `single` with no camera, or when `camoverlay.enabled` is on: that stage then places the camera). |
 | `picture.pip_corner` | `"bottom-right"` | Corner for the camera: `bottom-right`, `bottom-left`, `top-right`, `top-left`. |
 | `picture.pip_size` | `0.22` | Camera width as a share of the frame width. |
 | `picture.pip_margin` | `0.025` | Gap to the frame edges as a share of the frame width. |
 | `picture.fit` | `"pad"` | `crop` fills the frame, `pad` adds black bars, `blur` fills the bars with a blurred copy. |
 | `picture.denoise` | `"off"` | `off`, `light` or `medium` (ffmpeg `hqdn3d`). |
-| `picture.lut` | `""` | Path to a `.cube` LUT applied to the main video. The stage fails if the file is missing. |
+| `picture.lut` | `""` | Path to a `.cube` LUT applied to the main video; a relative path starts at the folder you run `rushes` in. The stage fails if the file is missing. |
 | `picture.eq` | `""` | Extra ffmpeg `eq` arguments, for example `contrast=1.03:saturation=1.05`. |
+| `picture.exposure` | `"auto"` | Use `auto` for automatic matching and take-wide lift, `match` for matching only or `off` to disable both. |
+| `picture.exposure_strength` | `1.0` | Strength of the camera correction from 0 to 1. |
+| `picture.match_max_stops` | `0.9` | Limit on the exposure adjustment in stops when matching. |
 | `picture.plugins` | `[]` | Reserved, keep empty: `bgblur` and `skin` are now `bokeh.enabled` and `skin.enabled`. |
 | `render.width`, `render.height` | `1920`, `1080` | Canvas size. |
 
 ## Inputs and outputs
 
-- Input: `work/ingest.json` (camera file and its offset).
-- `work/picture.json`: layout, fit, the list of filters to apply first, canvas size, picture-in-picture geometry and camera offset (`plugins_skipped` is always empty).
+- Inputs: `work/ingest.json` and `work/analysis.json`.
+- `work/picture.json`: layout, fit, filter lists, exposure measurements and reasons by role, canvas size, picture-in-picture geometry and camera offset (`plugins_skipped` is always empty).
 
 ## GPU and hardware
 
-CPU in v0.1: everything is an ffmpeg software filter. The hardware table lists ONNX (cuda, rocm, directml, metal, openvino, cpu) and PyTorch (cuda, rocm, metal, cpu) backends for this stage, for the roadmap matting models. Those models will run through ONNX Runtime where possible, with CPU as the fallback.
+CPU: everything here is an ffmpeg software filter. The models that use a GPU run in their own stages: [matte](matte.md), [skin](skin.md) and [bokeh](bokeh.md).
 
 ## How to drive it
 
@@ -64,12 +84,12 @@ CPU in v0.1: everything is an ffmpeg software filter. The hardware table lists O
 rushes run <take> --profile screen-tutorial --only picture
 rushes run <take> --profile talking-head --set picture.denoise=light --set picture.eq=contrast=1.03 --only picture render
 rushes run <take> --profile vlog --set picture.lut=./looks/warm.cube --only picture render
-rushes run <take> --profile screen-tutorial --set picture.pip_corner=top-left --set picture.pip_size=0.18
+rushes run <take> --profile gameplay --set picture.pip_corner=top-left --set picture.pip_size=0.18
 ```
 
 ## How to update the tool
 
-Registry ids: `ffmpeg`, `colour-science-ffmpeg-lut3d`, `birefnet`, `mediapipe`, `skin-retouch` (roadmap, built into Rushes), `sam-3` and `matanyone-2` and `gyroflow` (plugins).
+Registry ids: `ffmpeg`, `colour-science-ffmpeg-lut3d`, `birefnet`, `mediapipe`, `skin-retouch` (built into Rushes, see [skin](skin.md)), `sam-3` and `matanyone-2` and `gyroflow` (plugins).
 
 ```
 rushes deps check birefnet mediapipe

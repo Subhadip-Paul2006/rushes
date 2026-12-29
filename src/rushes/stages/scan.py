@@ -5,73 +5,46 @@ card numbers (Luhn-checked). gitleaks (MIT) adds its rule set when installed. OC
 is opt-in via [scan] ocr and the rushes[ocr] extra. With [scan] redact (default) a secret or personal datum found on
 screen is blurred by the render instead of failing the run: the stage writes ``work/redact.json`` (output time, see
 ``rushes.redact``) from the OCR hits and from the ``redact`` boxes of ``edits.json``.
+
+Invariants:
+- Read repeated frames once and apply each hit window separately. Test: tests/test_scan_one_pass.py::test_repeated_frames_keep_each_privacy_window
+- Sample the first and last frames of each kept piece for OCR. Test: tests/test_ocr_sampling.py::test_text_at_a_piece_edge_is_always_read
+- Cover text visible for at least one sampling interval with OCR hit windows. Test: tests/test_ocr_sampling.py::test_text_on_longer_than_a_step_is_always_read
+- Decode all OCR samples of a rush in one ffmpeg pass, the frame a seek to each would read. Test: tests/test_scan_one_pass.py::test_one_ffmpeg_pass_per_rush_reads_the_same_frames
+- Join OCR lines only where text wraps; a hit across a wrap gets the lines' box. Test: tests/test_ocr_lines.py::test_table_cells_side_by_side_are_not_one_phone_number
 """
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import subprocess
+from collections.abc import Iterable
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import numpy as np
+
+from .. import disclosure, privacy
 from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
+from ..contract import RushesError
+from ..detect import PII, gitleaks, luhn, scan_text  # noqa: F401 - the text detectors, re-exported
+from ..media import fps_of, probe, video_stream
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
-from ..secrets import SECRETS
-from ..timeline import from_dicts
-from ..util import log, run, which
+from ..privacy import transcript_digest
+from ..screen_samples import PROXY_FILTER, clock, decode_frames
+from ..timeline import from_dicts, video_offset_s
+from ..util import fhash, jsave, log, mmss, stderr_of
 
-PII = [
-    ("email", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-    ("phone", r"(?<!\d)(\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)"),
-    ("card-number", r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"),
-]
-
-
-def luhn(digits: str) -> bool:
-    d = [int(c) for c in re.sub(r"\D", "", digits)]
-    if len(d) < 13:
-        return False
-    s = sum(d[-1::-2]) + sum(sum(divmod(2 * x, 10)) for x in d[-2::-2])
-    return s % 10 == 0
-
-
-def scan_text(text: str, secrets: bool = True, pii: bool = True, words: list[str] | None = None) -> list[dict]:
-    hits = []
-    for kind, pats in (("secret", SECRETS if secrets else []), ("pii", PII if pii else [])):
-        for name, p in pats:
-            for m in re.finditer(p, text, re.I if name == "spoken-password" else 0):
-                if name == "card-number" and not luhn(m.group(0)):
-                    continue
-                hits.append({"kind": kind, "rule": name, "match": m.group(0)})
-    for p in words or []:
-        for m in re.finditer(p, text, re.I):
-            hits.append({"kind": "word", "rule": p, "match": m.group(0)})
-    return hits
-
-
-def gitleaks(text: str) -> list[dict]:
-    if not which("gitleaks"):
-        return []
-    r = subprocess.run(
-        ["gitleaks", "stdin", "--no-banner", "--report-format", "json", "--report-path", "-", "--exit-code", "0"],
-        input=text,
-        capture_output=True,
-        text=True,
-    )
-    try:
-        import json  # noqa: PLC0415
-
-        return [
-            {"kind": "secret", "rule": f"gitleaks:{f.get('RuleID')}", "match": f.get("Secret", "")[:8] + "..."}
-            for f in json.loads(r.stdout or "[]")
-        ]
-    except ValueError:
-        return []
-
-
-# One frame every 3 s of kept footage. A hit stands until the neighbouring samples (one step either side): text that
-# appears or goes away between two samples is then still covered. Finding the exact onset by bisection would cost
-# several OCR passes per edge; the conservative window costs nothing but some extra blur.
+# OCR samples of each kept piece (`sample_times`): its first and last frame, a frame every ``[scan] ocr_step`` seconds
+# (default 3), and a frame after every picture change (a scroll, pan, zoom or cut-away: `scene_times`). A hit stands
+# until the neighbouring samples, which did not see the text (`hit_windows`): text that appears or goes away between
+# two samples is then still covered. Finding the exact onset by bisection would cost several OCR passes per edge.
 OCR_STEP = 3.0
+SCENE_THRESHOLD = 0.04  # ffmpeg scene score that counts as a picture change (screen scrolls score about 0.05-0.3)
+SCENE_GAP = 1.0  # at most one scene sample per second: a moving camera must not turn into OCR on every frame
 OCR_WIDTH = 1280
 
 
@@ -101,49 +74,223 @@ def _image_size(path) -> tuple[int, int]:
         return im.size
 
 
-def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
+def members(ctx: Ctx, edl: dict) -> list[tuple[str, str, float]]:
+    """Every picture rush of the take as ``(role, file, video offset)``: the main rush, and the camera when there is
+    one (its picture-in-picture shows the same Take time)."""
+    f_ing = ctx.w("ingest.json")
+    ing = read_artifact(f_ing, "ingest") if f_ing.exists() else {}
+    # a run folder without an ingest record (edl.json alone) has no delay to apply
+    out = [("main", str(edl["source"]), video_offset_s(ing, "main") if ing else 0.0)]
+    if ing.get("cam"):
+        out.append(("cam", str(ing["cam"]), video_offset_s(ing, "cam")))
+    return out
+
+
+def sample_times(src0: float, src1: float, step: float, frame: float, scenes: Iterable[float] = ()) -> list[float]:
+    """When to OCR a kept piece ``[src0, src1)``: its first frame, every ``step`` s, its last frame, and each scene
+    change inside it. Sorted; samples closer than half a frame are one."""
+    last = max(src0, src1 - frame)
+    ts = {src0}
+    t = src0 + step
+    while t < last:
+        ts.add(t)
+        t += step
+    ts |= {x for x in scenes if src0 <= x < last}
+    out: list[float] = []
+    for t in sorted(ts):
+        if not out or t - out[-1] >= frame / 2:
+            out.append(t)
+    if last - out[-1] < frame / 2:  # the piece's own edges are always the exact samples
+        out[-1] = last if len(out) > 1 else out[-1]
+    if out[-1] != last:
+        out.append(last)
+    return out
+
+
+def hit_windows(samples: list[float], step: float) -> list[tuple[float, float, float]]:
+    """``(t, from, to)`` per sample: a hit at ``t`` stands from the previous sample to the next one (one ``step``
+    beyond the first and the last), so text seen at ``t`` and not at its neighbours is covered wherever it was."""
+    return [
+        (t, samples[k - 1] if k else t - step, samples[k + 1] if k + 1 < len(samples) else t + step)
+        for k, t in enumerate(samples)
+    ]
+
+
+def scene_times(src: str, t0: float, t1: float, offset: float, threshold: float) -> list[float]:
+    """Take times in ``[t0, t1)`` where the rush's picture changes (ffmpeg's scene score over ``threshold``, on a
+    small proxy), at most one per `SCENE_GAP`."""
+    if threshold <= 0 or t1 <= t0:
+        return []
+    a = max(0.0, t0 + offset)
+    err = stderr_of(
+        ["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{a:.3f}", "-t", f"{t1 + offset - a:.3f}", "-i", src, "-an"]
+        + ["-vf", f"scale=160:-2,select='gt(scene,{threshold:g})',showinfo", "-f", "null", "-"]
+    )
+    out: list[float] = []
+    for m in re.finditer(r"pts_time:\s*([0-9.]+)", err):
+        t = a + float(m.group(1)) - offset
+        if t0 <= t < t1 and (not out or t - out[-1] >= SCENE_GAP):
+            out.append(t)
+    return out
+
+
+def ocr_settings(ctx: Ctx) -> tuple[float, float]:
+    """``(step, scene threshold)`` from ``[scan] ocr_step`` and ``ocr_scene``."""
+    return float(ctx.p("scan.ocr_step", OCR_STEP) or OCR_STEP), float(ctx.p("scan.ocr_scene", SCENE_THRESHOLD) or 0.0)
+
+
+def ocr_frames(ctx: Ctx, edl: dict) -> tuple[list[dict], dict[str, str]]:
+    """OCR hits on every member, and the OCR coverage per member: ``sampled`` (`sample_times` of every kept piece),
+    or ``failed`` when the engine or a requested frame is missing (never read as "nothing found")."""
+    index = ctx.w("scan_frames/main.json")
+    index.unlink(missing_ok=True)
+    rushes = members(ctx, edl)
     eng = _ocr_engine()
     if eng is None:
-        log('scan: [scan] ocr is on but rapidocr is not installed (pip install "rushes[ocr]"); skipped')
-        return []
+        log('scan: [scan] ocr is on but rapidocr is not installed (pip install "rushes[ocr]"); OCR coverage failed')
+        return [], {role: "failed" for role, _, _ in rushes}
     d = ctx.w("scan_frames")
     d.mkdir(exist_ok=True)
     scan_args = (bool(ctx.p("scan.secrets")), bool(ctx.p("scan.pii")), ctx.p("scan.words"))
+    step, scene = ocr_settings(ctx)
+    main_frame = 1.0 / float(edl.get("fps") or edl.get("out_fps") or 30.0)
     hits = []
-    for i, p in enumerate(edl["pieces"]):
-        t = p["src0"] + 0.5
-        while t < p["src1"]:
-            f = d / f"f{i:04d}_{t:.1f}.png"
-            run(
-                ["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", edl["source"], "-frames:v", "1"]
-                + ["-vf", f"scale={OCR_WIDTH}:-2", f]
-            )
-            res = eng(str(f))
-            txts = list(getattr(res, "txts", None) or [])
-            boxes = list(getattr(res, "boxes", None) if getattr(res, "boxes", None) is not None else [])
-            w, h = _image_size(f)
-            found: set[tuple[str, str]] = set()
-            for k, line in enumerate(txts):  # per line: the hit gets the line's box (what the render blurs)
-                box = _norm_box(boxes[k], w, h) if k < len(boxes) else None
-                for hit in scan_text(line, *scan_args):
-                    found.add((hit["rule"], hit["match"]))
-                    hits.append(dict(hit, source="ocr", src_t=round(t, 2), span=[round(t - OCR_STEP, 2), round(t + OCR_STEP, 2)]))
-                    if box:
-                        hits[-1]["box"] = box
-            for hit in scan_text(" ".join(txts), *scan_args):  # patterns that cross lines: no box, so not blurrable
-                if (hit["rule"], hit["match"]) not in found:
-                    hits.append(dict(hit, source="ocr", src_t=round(t, 2)))
-            t += OCR_STEP
+    coverage = {role: "sampled" for role, _, _ in rushes}
+    for role, src, video_offset in rushes:  # the frame shown at Take time t is the rush's VIDEO time t + offset
+        tag = "" if role == "main" else f"{role}-"
+        frame = main_frame if role == "main" else 1.0 / fps_of(video_stream(probe(src)) or {})
+        samples = []  # (frame file, take time, window, seek)
+        for i, p in enumerate(edl["pieces"]):
+            s0, s1 = float(p["src0"]), float(p["src1"])
+            ts = sample_times(s0, s1, step, frame, scene_times(src, s0, s1, video_offset, scene))
+            for t, lo, hi in hit_windows(ts, step):
+                f = d / f"{tag}f{i:04d}_{t:.3f}.png"
+                f.unlink(missing_ok=True)
+                # The first frame at or after the seek, halfway between frame timestamps so rounding a frame boundary
+                # up cannot skip the intended frame.
+                samples.append((f, t, (lo, hi), max(0.0, t + video_offset - frame / 2)))
+        if not samples:
+            continue
+        timing = clock(src)
+        seeks = {s[3] for s in samples}
+        groups = {"ocr": (seeks, f"scale={OCR_WIDTH}:-2")}
+        if role == "main":
+            groups["proxy"] = seeks, PROXY_FILTER
+        proxies = {}
+        with TemporaryDirectory(dir=d) as tmp:
+            decoded = decode_frames(src, groups, Path(tmp), timing)
+            frames = decoded["ocr"]
+            for pts, png in decoded.get("proxy", {}).values():
+                if pts not in proxies:
+                    proxies[pts] = png.replace(d / png.name)
+            for f, _, _, seek in samples:
+                if seek in frames:
+                    shutil.copyfile(frames[seek][1], f)
+        lines, records = {}, {}
+        for f, t, window, seek in samples:
+            if not f.is_file() or not f.stat().st_size:
+                coverage[role] = "failed"
+                continue
+            pts = frames[seek][0]
+            if pts not in lines:
+                lines[pts] = ocr_lines(eng(str(f)), f)
+            found = _line_hits(*lines[pts], t, role, scan_args, window)
+            hits += found
+            if pts in proxies and pts not in records:
+                texts, boxes = lines[pts]
+                # Never copy detected private text into the framing cache, including hits across line wraps.
+                records[pts] = [
+                    seek,
+                    proxies[pts].name,
+                    [["" if found else text, box] for text, box in zip(texts, boxes, strict=False) if box],
+                ]
+        if records:
+            jsave(index, {"source": fhash([src]), "frames": records})
+    return hits, coverage
+
+
+def _wraps(a: dict, b: dict) -> bool:
+    """Line box ``b`` continues line box ``a`` (wrapped text): it starts below ``a``, at most a line height under it,
+    and overlaps it across. A cell beside ``a`` (a table row) or a column further over is not a continuation."""
+    line = max(a["h"], b["h"])
+    below = b["y"] >= a["y"] + a["h"] / 2 and b["y"] - (a["y"] + a["h"]) <= line
+    return below and min(a["x"] + a["w"], b["x"] + b["w"]) > max(a["x"], b["x"])
+
+
+def _union(boxes: list[dict]) -> dict:
+    x0, y0 = min(b["x"] for b in boxes), min(b["y"] for b in boxes)
+    x1, y1 = max(b["x"] + b["w"] for b in boxes), max(b["y"] + b["h"] for b in boxes)
+    return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+
+
+def wrapped_runs(txts: list[str], boxes: list[dict | None]) -> list[list[int]]:
+    """Runs of consecutive lines read as one text, for patterns that cross a line: lines that wrap onto each other.
+    Without a box for every line nothing tells a wrap from a neighbour, so all lines are one run (as before)."""
+    if len(boxes) < len(txts) or any(b is None for b in boxes):
+        return [list(range(len(txts)))] if len(txts) > 1 else []
+    runs, cur = [], [0]
+    for k in range(1, len(txts)):
+        if _wraps(boxes[k - 1], boxes[k]):
+            cur.append(k)
+        else:
+            runs.append(cur)
+            cur = [k]
+    runs.append(cur)
+    return [r for r in runs if len(r) > 1]
+
+
+def ocr_lines(res, f) -> tuple[list[str], list[dict | None]]:
+    """An OCR result's line texts and their normalised boxes (fewer boxes than lines when the engine gave none)."""
+    txts = list(getattr(res, "txts", None) or [])
+    quads = list(getattr(res, "boxes", None) if getattr(res, "boxes", None) is not None else [])
+    if not quads:
+        return txts, []
+    w, h = _image_size(f)
+    return txts, [_norm_box(q, w, h) for q in quads[: len(txts)]]
+
+
+def _ocr_hits(eng, f, t: float, role: str, scan_args: tuple, window: tuple[float, float]) -> list[dict]:
+    return _line_hits(*ocr_lines(eng(str(f)), f), t, role, scan_args, window)
+
+
+def _line_hits(txts, boxes, t: float, role: str, scan_args: tuple, window: tuple[float, float]) -> list[dict]:
+    span = [round(window[0], 3), round(window[1], 3)]
+    found: set[tuple[str, str]] = set()
+    hits = []
+    for k, line in enumerate(txts):  # per line: the hit gets the line's box (what the render blurs)
+        box = boxes[k] if k < len(boxes) else None
+        for hit in scan_text(line, *scan_args):
+            found.add((hit["rule"], hit["match"]))
+            hits.append(dict(hit, source="ocr", rush=role, src_t=round(t, 3), span=span))
+            if box:
+                hits[-1]["box"] = box
+    for run_ in wrapped_runs(txts, boxes):  # patterns that cross a wrapped line
+        text, starts = "", []
+        for k in run_:
+            starts.append(len(text) + (1 if text else 0))
+            text = f"{text} {txts[k]}" if text else txts[k]
+        for hit in scan_text(text, *scan_args):
+            if (hit["rule"], hit["match"]) in found:
+                continue
+            found.add((hit["rule"], hit["match"]))
+            hits.append(dict(hit, source="ocr", rush=role, src_t=round(t, 3)))
+            at = text.find(hit["match"])
+            on = [k for k, s in zip(run_, starts, strict=True) if s < at + len(hit["match"]) and s + len(txts[k]) > at]
+            if at >= 0 and len(boxes) >= len(txts) and all(boxes[k] for k in on):  # boxed: blurrable like a line hit
+                hits[-1].update(span=span, box=_union([boxes[k] for k in on]))
     return hits
 
 
 MASKED = "[masked]"  # a fixed placeholder: neither the text nor its length is kept
 
 
-def _is_main(rush: str, edl: dict) -> bool:
+def _role(rush: str, roles: list[tuple[str, str, float]]) -> str | None:
+    """The member a manual box names (a role, or the rush's file name), or None when it names none of them."""
     from pathlib import Path  # noqa: PLC0415
 
-    return rush in redact_mod.MAIN_NAMES or Path(rush).name == Path(edl["source"]).name
+    if rush in redact_mod.MAIN_NAMES:
+        return "main"
+    return next((role for role, src, _ in roles if rush == role or Path(rush).name == Path(src).name), None)
 
 
 def _bad_manual_box(r) -> str | None:
@@ -161,19 +308,57 @@ def _bad_manual_box(r) -> str | None:
         return "t1 must be after t0 (both >= 0)"
     if not (w > 0 and h > 0 and 0 <= x and 0 <= y and x + w <= 1 + 1e-9 and y + h <= 1 + 1e-9):
         return "the box (x, y, w, h) must lie inside the frame, w and h > 0"
+    if "patch" in r and not isinstance(r["patch"], bool):
+        return "patch must be true or false"
     return None
+
+
+def _patch(ctx: Ctx, r: dict, src: str, offset: float) -> dict:
+    """``{"patch": {file, src_t, reason}}`` for a manual box that asks to paint its region out from a clean frame
+    (#483, ``rushes.patch``), or ``{"patch_refused": why}`` when it cannot be done without a seam (the box is blurred)."""
+    from .. import patch as patch_mod  # noqa: PLC0415
+
+    box = {k: float(r[k]) for k in "xywh"}
+    size = redact_mod.frame_size(src)
+    w = min(480, size[0]) // 2 * 2
+    h = max(2, round(size[1] * w / max(1, size[0]) / 2) * 2)
+
+    def gray_at(t: float):  # noqa: ANN202
+        try:
+            raw = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t + offset):.6f}", "-i", src, "-map", "0:v:0", "-frames:v", "1",
+                 "-vf", f"scale={w}:{h}:flags=area,format=gray", "-f", "rawvideo", "-"],
+                capture_output=True, check=True,
+            ).stdout  # fmt: skip
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return np.frombuffer(raw, np.uint8).reshape(h, w) if len(raw) == w * h else None
+
+    t0, t1 = float(r["t0"]), float(r["t1"])
+    got = patch_mod.find_clean(gray_at, box, t0, t1, 0.0, t1 + patch_mod.REACH_S)
+    if not got["ok"]:
+        log(f"scan: patch at {t0:.2f}-{t1:.2f} s refused ({got['reason']}); the box is blurred instead")
+        return {"patch_refused": got["reason"]}
+    dst = patch_mod.patch_file(ctx.work, src, got["src_t"], box, size)
+    if not dst.is_file():
+        patch_mod.extract(src, got["src_t"] + offset, box, size, dst)
+    return {"patch": {"file": str(dst), "src_t": got["src_t"], "reason": got["reason"]}}
 
 
 def build_redactions(ctx: Ctx, edl: dict, hits: list[dict], blur_hits: bool) -> list[dict]:
     """Boxes for ``work/redact.json``: manual ``redact`` boxes of edits.json plus (when ``blur_hits``) the boxed OCR
     hits, padded by ``scan.redact_pad``; times mapped through the EDL to output seconds, split per kept piece."""
-    pieces = from_dicts(edl["pieces"], float(edl.get("out_fps") or edl.get("fps") or 30.0))
+    fps = float(edl.get("out_fps") or edl.get("fps") or 30.0)
+    pieces = from_dicts(edl["pieces"], fps)
     pad = float(ctx.p("scan.redact_pad", 0.01))
     boxes: list[dict] = []
 
-    def add(span, box, **extra):
-        for a, b in redact_mod.to_output_windows(pieces, float(span[0]), float(span[1])):
-            boxes.append({"rush": "main", "t0": a, "t1": b, **box, **extra})
+    roles = members(ctx, edl)
+
+    def add(span, box, rush="main", **extra):
+        role = "main" if rush in redact_mod.MAIN_NAMES else rush
+        for a, b in redact_mod.to_output_windows(pieces, float(span[0]), float(span[1]), fps, role):
+            boxes.append({"rush": rush, "t0": a, "t1": b, **box, **extra})
 
     for i, r in enumerate(ctx.edits().get("redact") or []):
         bad = _bad_manual_box(r)
@@ -182,62 +367,204 @@ def build_redactions(ctx: Ctx, edl: dict, hits: list[dict], blur_hits: bool) -> 
                 f"edits.json redact[{i}]: {bad}",
                 fix='each redact entry is {"rush": "main", "t0": s, "t1": s, "x": 0..1, "y": 0..1, "w": 0..1, "h": 0..1} '
                 "with t1 after t0 and the box inside the frame",
+                detail="Check the area and time selected for hiding private information.",
             )
-        if not _is_main(str(r["rush"]), edl):
-            log(f"scan: redact box for rush {r['rush']!r} skipped (only the main rush is blurred)")
-            continue
-        add((r["t0"], r["t1"]), {k: float(r[k]) for k in "xywh"}, origin="edits")
+        role = _role(str(r["rush"]), roles)
+        if role is None:
+            raise StageFailed(
+                f"edits.json redact[{i}]: rush {r['rush']!r} is not a picture rush of this take",
+                fix=f"name one of: {', '.join(role for role, _, _ in roles)}",
+                detail="Choose a recording in this project for the area to hide.",
+            )
+        src, off = next((f, o) for name, f, o in roles if name == role)
+        extra = _patch(ctx, r, src, off) if r.get("patch") else {}
+        add((r["t0"], r["t1"]), {k: float(r[k]) for k in "xywh"}, role, origin="edits", **extra)
     if blur_hits:
         for h in hits:
             if h.get("box") and h.get("span"):
-                add(h["span"], redact_mod.pad_box(h["box"], pad), origin="ocr", rule=h["rule"], kind=h["kind"])
-    return boxes
+                add(
+                    h["span"],
+                    redact_mod.pad_box(h["box"], pad),
+                    h.get("rush", "main"),
+                    origin="ocr",
+                    rule=h["rule"],
+                    kind=h["kind"],
+                )
+    return _merge(boxes)
+
+
+def _merge(boxes: list[dict]) -> list[dict]:
+    """One box per run of overlapping windows of the same box: denser OCR samples read the same text many times."""
+    out: list[dict] = []
+    last: dict[str, dict] = {}
+    for b in sorted(boxes, key=lambda b: (b["t0"], b["t1"])):
+        key = json.dumps({k: v for k, v in b.items() if k not in ("t0", "t1")}, sort_keys=True)  # a patch is a dict
+        prev = last.get(key)
+        if prev is not None and b["t0"] <= prev["t1"]:
+            prev["t1"] = max(prev["t1"], b["t1"])
+            continue
+        last[key] = dict(b)
+        out.append(last[key])
+    return out
+
+
+def _rebuild(ctx: Ctx, edl: dict, drop: set[int]) -> bool:
+    """Rewrite the EDL when the scan's drops differ from the ones the cut applied (``edl.json`` scan_dropped)."""
+    if drop == set(edl.get("scan_dropped") or []):
+        return False
+    from .cut import build_edl  # noqa: PLC0415
+
+    log(f"scan: cutting sentences {sorted(drop)} (policy cut)" if drop else "scan: no sentence to cut any more")
+    build_edl(ctx, prohibit=drop)
+    return True
+
+
+def _ocr_detector(ctx: Ctx) -> str:
+    """The OCR engine and its version, and the sampling step: part of every OCR coverage record."""
+    from importlib.metadata import PackageNotFoundError, version  # noqa: PLC0415
+
+    try:
+        step, scene = ocr_settings(ctx)
+        changes = f", scene changes over {scene:g}" if scene > 0 else ""
+        return f"rapidocr {version('rapidocr')}, first and last frame, a frame every {step:g} s{changes}"
+    except PackageNotFoundError:
+        return "rapidocr absent"
+
+
+def _records(ctx: Ctx, edl: dict, ocr_cov: dict[str, str]) -> list[dict]:
+    """Coverage records (INV-54): source digest, member, modality, interval, detector and version, policy revision,
+    state. The transcript's comes from ``rushes.privacy``; each picture rush gets one for OCR (``off`` / ``sampled``
+    / ``failed``) over the kept pieces it was sampled on."""
+    from ..cache import hashes_memo, rush_hash  # noqa: PLC0415
+
+    tr = {k: v for k, v in disclosure.transcript_coverage(ctx).items() if k != "hits"}
+    spans = [[float(p["src0"]), float(p["src1"])] for p in edl["pieces"]]
+    out = [tr]
+    for role, src, _ in members(ctx, edl):
+        state = ocr_cov.get(role, "off")
+        digest = rush_hash(Path(src), hashes_memo(ctx.outdir)) if Path(src).exists() else None
+        out.append(
+            {"source": digest, "member": role, "modality": "ocr", "interval": spans, "detector": _ocr_detector(ctx),
+             "policy": disclosure.policy_revision(ctx), "state": state}
+        )  # fmt: skip
+    return out
+
+
+def _refuse_exports(ctx: Ctx) -> None:
+    """A restricted project keeps no editable-timeline export (it references the original media)."""
+    why = privacy.restricted(ctx)
+    if why and privacy.remove_exports(ctx):
+        log(f"scan: removed the editable-timeline export: the project is restricted ({why}); {privacy.EXPORT_FIX}")
+
+
+def _prohibited(ctx: Ctx, sents: list[dict], drop: set[int], redacted: list[dict]) -> dict:
+    """What ``rushes.privacy`` reads: the dropped sentence ids with their transcript digest, and every prohibited
+    source span ``[t0, t1, why]`` (why: ``scan`` for a dropped sentence, ``redact`` for a redaction)."""
+    spans = [[float(s["t0"]), float(s["t1"]), "scan"] for s in sents if s["id"] in drop]
+    for r in ctx.edits().get("redact") or []:
+        if isinstance(r, dict) and {"t0", "t1"} <= set(r):
+            spans.append([float(r["t0"]), float(r["t1"]), "redact"])
+    spans += [[float(h["span"][0]), float(h["span"][1]), "redact"] for h in redacted]
+    return {"dropped_sentences": sorted(drop), "transcript_digest": transcript_digest(sents), "prohibited": spans}
+
+
+def transcript_hits(ctx: Ctx, sentences: list[dict]) -> dict[int, list[dict]]:
+    """Scan every sentence so a later keep cannot silently restore a hit."""
+    found_in: dict[int, list[dict]] = {}
+    for s in sentences:
+        found = scan_text(s["text"], bool(ctx.p("scan.secrets")), bool(ctx.p("scan.pii")), ctx.p("scan.words"))
+        if ctx.p("scan.secrets"):
+            found += gitleaks(s["text"])
+        if found:
+            found_in[s["id"]] = found
+    return found_in
 
 
 @stage(
     "scan",
+    edits=("cut", "keep", "keep_trims", "cut_words", "cut_spans", "keep_spans", "cold_open", "redact"),
     reads=["scan"],
-    inputs=["work/edl.json", "work/sentences.json", TAKE_EDITS],
+    # ingest.json: OCR samples the main rush at its picture offset, so a changed video delay re-runs the scan
+    inputs=["work/edl.json", "work/sentences.json", "work/ingest.json", TAKE_EDITS],
     outputs=["work/scan.json", "work/redact.json"],
     tool="ffmpeg",
-    writes=["work/edl.json", "work/scan_frames/**"],  # scan drops kept sentences that show a secret: it rewrites the EDL
+    pins=["cut"],
+    writes=[
+        "work/edl.json",
+        "work/followed/cut.json",
+        "work/music.json",  # the beats the rebuilt cut is laid on (cut.on_beat)
+        "work/scan_frames/**",
+        "work/patches/**",  # the clean-frame stills of patch boxes (#483)
+        "out/timeline.otio",
+        "out/timeline.edl",
+    ],  # scan drops kept sentences that show a secret: it rewrites the EDL
 )
 def scan(ctx: Ctx) -> None:
     """Secrets and personal data in the kept transcript (and optionally on screen, via OCR), before any picture work."""
+    try:
+        _scan(ctx)
+    except RushesError:
+        # Even the edits schema can fail before the restrictions have been read.
+        privacy.remove_exports(ctx)
+        raise
+
+
+def _scan(ctx: Ctx) -> None:
+    ctx.w("scan_frames/main.json").unlink(missing_ok=True)
     edl = read_artifact(ctx.w("edl.json"), "edl")
+    all_sents = read_artifact(ctx.w("sentences.json"), "sentences")
     if not ctx.p("scan.enabled", True):
-        write_artifact(ctx.w("scan.json"), "scan", {"enabled": False, "hits": [], "review": [], "redacted": []})
+        off = {role: "off" for role, _, _ in members(ctx, edl)}
+        res = {"enabled": False, "hits": [], "review": [], "redacted": []}
+        res["coverage"] = {"transcript": "off", "ocr": off, "records": _records(ctx, edl, off)}
+        write_artifact(ctx.w("scan.json"), "scan", dict(res, **_prohibited(ctx, all_sents, set(), [])))
+        _refuse_exports(ctx)
+        _rebuild(ctx, edl, set())
+        edl = read_artifact(ctx.w("edl.json"), "edl")
         write_artifact(ctx.w("redact.json"), "redact", {"boxes": build_redactions(ctx, edl, [], False)})
         return
-    sents = {s["id"]: s for s in read_artifact(ctx.w("sentences.json"), "sentences")}
-    hits = []
-    for sid in edl["kept_sentences"]:
-        s = sents[sid]
-        found = scan_text(s["text"], bool(ctx.p("scan.secrets")), bool(ctx.p("scan.pii")), ctx.p("scan.words"))
-        if ctx.p("scan.secrets"):
-            found += gitleaks(s["text"])
-        hits += [dict(h, sentence=sid, src_t=s["t0"]) for h in found]
-    if ctx.p("scan.ocr"):
-        hits += ocr_frames(ctx, edl)
+    sents = {s["id"]: s for s in all_sents}
     policy = ctx.p("scan.on_hit", "fail")
+    found_in = transcript_hits(ctx, all_sents)
+    drop = set(found_in) if policy == "cut" else set()
+    # The EDL is rebuilt FIRST, so the hits are those of the final edit: a sentence an earlier "cut" kept out comes
+    # back when the policy changes (or a drop is lifted), and it must then be flagged like any other.
+    # The drops go to scan.json before the rebuild: the rebuilt cut reads them (its exports check the restriction).
+    pending = {"enabled": True, "policy": policy, "hits": [], "review": [], "redacted": []}
+    write_artifact(ctx.w("scan.json"), "scan", dict(pending, **_prohibited(ctx, all_sents, drop, [])))
+    _refuse_exports(ctx)
+    if _rebuild(ctx, edl, drop):
+        edl = read_artifact(ctx.w("edl.json"), "edl")
+    # Older edits can omit partially kept sentences from kept_sentences. Check the final source intervals.
+    kept = {sid for sid in found_in if any(sents[sid]["t0"] < p["src1"] and sents[sid]["t1"] > p["src0"] for p in edl["pieces"])}
+    hits = [dict(h, sentence=sid, src_t=sents[sid]["t0"]) for sid in sorted(kept) for h in found_in[sid]]
+    ocr_cov = {role: "off" for role, _, _ in members(ctx, edl)}
+    if ctx.p("scan.ocr"):
+        ocr_hits, ocr_cov = ocr_frames(ctx, edl)  # on the final pieces too
+        hits += ocr_hits
     blur = bool(ctx.p("scan.redact", True))
     redacted = [h for h in hits if blur and h.get("source") == "ocr" and h.get("box") and h.get("span")]
     review = [h for h in hits if h not in redacted and ("sentence" not in h or policy != "cut")]
-    if policy == "cut" and any("sentence" in h for h in hits):
-        from .cut import build_edl  # noqa: PLC0415
-
-        drop = {h["sentence"] for h in hits if "sentence" in h}
-        log(f"scan: cutting sentences {sorted(drop)} (policy cut)")
-        build_edl(ctx, extra_cut=drop)
-        edl = read_artifact(ctx.w("edl.json"), "edl")  # the redaction windows map through the EDL as rewritten
-    boxes = build_redactions(ctx, edl, hits, blur)
-    write_artifact(ctx.w("redact.json"), "redact", {"boxes": boxes})
     safe = [  # a blurred hit never keeps its text in the artifacts: the rule and what it was, masked
-        {"kind": h["kind"], "rule": h["rule"], "masked": MASKED, "src_t": h["src_t"], "source": "ocr"} for h in redacted
+        {
+            "kind": h["kind"],
+            "rule": "custom word" if h["kind"] == "word" else h["rule"],
+            "masked": MASKED,
+            "src_t": h["src_t"],
+            "source": "ocr",
+            "rush": h.get("rush", "main"),
+        }
+        for h in redacted
     ]
+    boxes_from = hits
     hits = [h if h not in redacted else dict(safe[redacted.index(h)], blurred=True) for h in hits]
     res = {"enabled": True, "policy": policy, "hits": hits, "review": review if policy != "warn" else [], "redacted": safe}
+    res.update(_prohibited(ctx, all_sents, drop, redacted))
+    res["coverage"] = {"transcript": "complete", "ocr": ocr_cov, "records": _records(ctx, edl, ocr_cov)}
     write_artifact(ctx.w("scan.json"), "scan", res)
+    _refuse_exports(ctx)
+    boxes = build_redactions(ctx, edl, boxes_from, blur)
+    write_artifact(ctx.w("redact.json"), "redact", {"boxes": boxes})
     for h in hits:
         log(
             f"scan: {h['kind']} {h['rule']} at {h.get('src_t', '?')}s"
@@ -247,6 +574,8 @@ def scan(ctx: Ctx) -> None:
         raise StageFailed(
             f"{len(review)} secret/personal-data hit(s) in the kept edit. Add the sentence ids to edits.json "
             f'{{"cut": [...]}} in the take folder (or set [scan] on_hit = "cut"), then re-run. Details: work/scan.json',
+            title="The edit may include private information",
+            detail=f"Check the recording at {mmss(review[0]['src_t'])} before continuing.",
             fix='add the flagged sentence ids to edits.json {"cut": [...]} in the take folder, or set [scan] on_hit = "cut", then re-run',
         )
     log(f"scan: {len(hits)} hit(s), policy {policy}, {len(boxes)} redaction box(es)")

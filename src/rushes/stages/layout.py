@@ -14,6 +14,10 @@ lossless FFV1, registered as a base-layer overlay (z 6: over the screen and B-ro
 graphics and captions). The transition: with ``layout.transition = "morph"`` and camoverlay on, camoverlay renders
 it (the card grows into the frame, or a fade where no card shows); otherwise the face crossfades in and out over
 ``layout.transition_s``. The voice is the take's audio throughout.
+
+Invariants:
+- Offset the camera start by the requested frame's distance into the piece. Test: tests/test_layout_stage.py::test_face_clip_reads_picture_offset_at_the_exact_output_frame
+- Without a camera rush, leave the layout timeline empty and explain why. Test: tests/test_layout_stage.py::test_off_and_without_a_camera
 """
 
 from __future__ import annotations
@@ -22,17 +26,22 @@ import json
 import shutil
 from pathlib import Path
 
+from .. import join_style as J
 from .. import layout as LAY
-from .. import overlays
+from .. import overlays, redact
+from .. import voice_lead as VL
 from ..artifacts import read_artifact, schema_id, write_artifact
+from ..cache import read_text_shared
 from ..engines.face import display_size
+from ..exposure_match import grade, source_filter
 from ..hardware import mezzanine_encoder
+from ..holds import held_sources
 from ..media import count_frames, output_colour, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render import ff
-from ..timeline import from_dicts, load_pieces, output_fps
-from ..util import filter_script_flag, log
+from ..timeline import TAIL_CLONE, from_dicts, load_pieces, output_fps, video_tail_clone_frames
+from ..util import filter_script_flag, log, put_in_place
 from .broll import broll_input, load_spans
 from .matte import _coverage, _has_face, rush_frames
 
@@ -52,7 +61,7 @@ def layout_edits(ctx: Ctx) -> list[Path]:
         return []
     want = {"schema": schema_id("edits_layout"), "layout": items}
     try:
-        same = json.loads(p.read_text()) == want
+        same = json.loads(read_text_shared(p)) == want
     except (OSError, ValueError):
         same = False
     if not same:
@@ -61,12 +70,17 @@ def layout_edits(ctx: Ctx) -> list[Path]:
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "words.json", "sentences.json", "analysis.json")]
+    paths = [
+        ctx.w(n)
+        for n in ("ingest.json", "edl.json", "words.json", "sentences.json", "analysis.json", "picture.json", "redact.json")
+    ]
+    if VL.split(ctx.p):
+        paths.append(ctx.w("voice.wav"))  # where the voice really starts
     if ctx.w("salience.json").exists():
         paths.append(ctx.w("salience.json"))
     paths += broll_input(ctx) + layout_edits(ctx)
     try:
-        ing = json.loads(ctx.w("ingest.json").read_text())
+        ing = json.loads(read_text_shared(ctx.w("ingest.json")))
     except (OSError, ValueError):
         return paths
     return paths + ([Path(ing["cam"])] if ing.get("cam") and Path(ing["cam"]).is_file() else [])
@@ -128,10 +142,11 @@ def blocked_intervals(ctx: Ctx, ing: dict, fps: float, track: dict | None) -> li
         return out
     cam_path, cam_off = placed[0][1], placed[0][2]
     n_rush = rush_frames(cam_path, fps)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
     for p, _, _ in placed:
         if p.frames <= 0:
             continue
-        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps)
+        why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, "cam", fps, tail_clone)
         if why is None and _has_face(track, p.src0, p.src1) is False:
             why = "no face in the camera"
         if why:
@@ -160,11 +175,13 @@ def no_face(track: dict, t0: float, t1: float) -> list[tuple[float, float]]:
     return runs
 
 
-def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: float, colour, dst: Path) -> None:  # noqa: ANN001
+def render_face(
+    sources: list[dict], crop: tuple, size: tuple[int, int], fps: float, colour, dst: Path, exposure: str | dict = ""
+) -> None:  # noqa: ANN001
     """One appearance: the camera ``sources`` (``{path, f0, frames}`` at the output rate, in order) cropped and
     scaled to fill ``size``, lossless FFV1, exactly ``sum(frames)`` frames."""
-    from ..engines.matte import PREROLL_S, TAIL_CLONE  # noqa: PLC0415
-    from ..media import cfr_filter  # noqa: PLC0415
+    from ..engines.matte import PREROLL_S  # noqa: PLC0415
+    from ..media import conformed_read  # noqa: PLC0415
 
     W, H = size
     cx, cy, cw, ch = (int(v) for v in crop)
@@ -176,27 +193,40 @@ def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: fl
     chains = []
     for k, s in enumerate(sources):
         f0 = int(s["f0"])
-        ss = max(0.0, f0 / fps - PREROLL_S)
-        cmd += (["-ss", f"{ss:.6f}"] if ss > 0 else []) + ["-i", str(s["path"])]
-        vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-        vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f0 + int(s['frames'])},"
-        vf += f"setpts=PTS-STARTPTS,crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,setsar=1,{colour.tag()},format=yuv420p"
+        tail_clone = max(0, int(s.get("tail_clone", TAIL_CLONE)))
+        seek, vf = conformed_read(s["path"], f0, fps, PREROLL_S, tail_clone)
+        cmd += [*seek, "-i", str(s["path"])]
+        shown = 1 if s.get("hold") else int(s["frames"])
+        vf += f",tpad=stop_mode=clone:stop={tail_clone},trim=start_pts={f0}:end_pts={f0 + shown},"
+        vf += "setpts=PTS-STARTPTS," + redact.camera_filters(s, f"face{k}")
+        vf += f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,setsar=1,{colour.tag()}"
+        correction = source_filter(exposure, (s.get("grade_offset", 0) + f0) / fps, shown, fps)
+        vf += (f",{correction}" if correction else "") + ",format=yuv420p"
+        if s.get("hold"):
+            vf += f",tpad=stop_mode=clone:stop={int(s['frames']) - 1}"
         chains.append(f"[{k}:v:0]{vf}[s{k}]")
     graph = ";".join(chains)
     graph += ";" + "".join(f"[s{k}]" for k in range(len(sources))) + f"concat=n={len(sources)}:v=1:a=0[v]"
     gf = dst.with_suffix(".filter")
-    gf.write_text(graph)
+    gf.write_text(graph, encoding="utf-8")
     cmd += [filter_script_flag(), str(gf), "-map", "[v]", "-an", *enc.cargs, *colour.args()]
     cmd += ["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-frames:v", str(n), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)
-        raise StageFailed(f"layout: face clip {dst.name} failed:\n{r.stderr[-1500:]}")
+        raise StageFailed(
+            f"layout: face clip {dst.name} failed:\n{r.stderr[-1500:]}", detail="The close-up clip could not be saved."
+        )
     got = count_frames(tmp)
     if got != n:
         tmp.unlink(missing_ok=True)
-        raise StageFailed(f"layout: face clip {dst.name} has {got} frames, the span needs {n}", kind="gate_failed")
-    tmp.replace(dst)
+        raise StageFailed(
+            f"layout: face clip {dst.name} has {got} frames, the span needs {n}",
+            kind="gate_failed",
+            detail="A processed clip no longer matches the length of the original.",
+            reportable=True,
+        )
+    put_in_place(tmp, dst)
     gf.unlink(missing_ok=True)
 
 
@@ -207,26 +237,113 @@ def transition_frames(f0: int, f1: int, total: int, secs: float, fps: float) -> 
     return (0 if f0 <= 0 else n), (0 if f1 >= total else n)
 
 
-def cam_sources(placed: list, f0: int, f1: int, fps: float, cam_path: Path, cam_off: float, col) -> list[dict]:  # noqa: ANN001
+def cam_sources(
+    placed: list,
+    f0: int,
+    f1: int,
+    fps: float,
+    cam_path: Path,
+    cam_off: float,
+    col,
+    ctx: Ctx | None = None,
+    prefer: str | None = None,
+    tail_clone: int = TAIL_CLONE,
+    boxes: list[dict] | None = None,
+) -> list[dict]:  # noqa: ANN001
     """The camera frames of output frames ``[f0, f1)``: one source per piece it crosses."""
     out = []
-    for p, _, _ in placed:
+    cam_size = display_size(cam_path) if boxes else None
+    for k, (p, _, _) in enumerate(placed):
         a, z = max(f0, p.f0), min(f1, p.f1)
         if z <= a:
             continue
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
-        out.append({"path": str(cam_path), "f0": s0 + (a - p.f0), "frames": z - a, "matrix": col.matrix, "range": col.src_range})
+        source, source_f0 = cam_path, s0 + (a - p.f0)
+        processed_source = False
+        if ctx is not None and prefer:
+            processed = None
+            if prefer == "bokeh":
+                from .bokeh import bokeh_piece  # noqa: PLC0415
+
+                processed = bokeh_piece(ctx, "cam", f"{k:04d}")
+            if processed is None:
+                from .skin import skinned_piece  # noqa: PLC0415
+
+                processed = skinned_piece(ctx, "cam", f"{k:04d}")
+            if processed is not None:
+                source, source_f0 = processed, a - p.f0
+                processed_source = True
+        src = {
+            "path": str(source),
+            "f0": source_f0,
+            "grade_offset": s0 if processed_source else 0,
+            "frames": z - a,
+            "matrix": col.matrix,
+            "range": col.src_range,
+            "tail_clone": TAIL_CLONE if processed_source else tail_clone,
+        }
+        runs = held_sources(src, p.hold, a - p.f0, p.frames)
+        if boxes and cam_size:
+            for run in runs:  # a still shows, and hides, what its own frame does
+                redact.camera_source(run, boxes, a + run["f0"] - src["f0"], fps, cam_size)
+        out += runs
     return out
+
+
+def refresh_face_clips(ctx: Ctx, prefer: str) -> None:
+    """Rebuild layout's full-frame camera clips from completed skin/bokeh pieces, preserving its timing and crop."""
+    doc = load(ctx) or {}
+    appearances = list(doc.get("appearances") or [])
+    if not appearances:
+        return
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    if not ing.get("cam"):
+        return
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
+    placed = load_pieces(ctx, "cam")
+    cam_path, cam_off = placed[0][1], placed[0][2]
+    vs = video_stream(probe(cam_path))
+    if vs is None:
+        raise StageFailed(
+            f"layout: {cam_path.name} has no video stream",
+            fix="check the camera file; re-run ingest",
+            detail="Check that the camera recording plays and shows a picture.",
+        )
+    col = output_colour(vs)
+    size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
+    crop = tuple(doc["crop"])
+    plan = read_artifact(ctx.w("picture.json"), "picture") if ctx.w("picture.json").exists() else {}
+    exposure = grade(plan, "cam")
+    boxes = redact.load(ctx)
+    for n, appearance in enumerate(appearances):
+        b0, b1 = (int(v) for v in appearance.get("body") or (appearance["f0"], appearance["f1"]))
+        if b1 <= b0:
+            continue
+        dst = Path(appearance.get("clip") or ctx.w(DIR) / f"face-{n:04d}.mkv")
+        sources = cam_sources(
+            placed, b0, b1, fps, cam_path, cam_off, col, ctx=ctx, prefer=prefer, tail_clone=tail_clone, boxes=boxes
+        )
+        render_face(sources, crop, size, fps, col, dst, exposure)
+    log(f"layout: refreshed {len(appearances)} full-frame camera clip(s) from {prefer}")
 
 
 @stage(
     "layout",
-    reads=["layout", "render.width", "render.height", "camoverlay.enabled", "stages.skip"],
+    edits=("layout",),
+    reads=[
+        *("layout", "render.width", "render.height", "camoverlay.enabled", "stages.skip", *VL.READS),
+        *J.reads("layout"),
+    ],
     inputs=_inputs,
     outputs=["work/layout.json"],
     tool="ffmpeg",
     needs=[
-        *(f"work/{n}.json" for n in ("ingest", "edl", "words", "sentences", "analysis", "salience", "broll")),
+        *(
+            f"work/{n}.json"
+            for n in ("ingest", "edl", "words", "sentences", "analysis", "salience", "broll", "picture", "redact")
+        ),
     ],
     writes=["work/layout/**", "work/overlays/layout.json", "work/edits_layout.json"],  # face clips, overlay, vetoes
 )
@@ -239,7 +356,9 @@ def layout(ctx: Ctx) -> None:
     try:
         cfg = LAY.config(cfg)
     except ValueError as e:
-        raise StageFailed(str(e), fix=f"use one of {', '.join(LAY.MODES)}") from None
+        raise StageFailed(
+            str(e), fix=f"use one of {', '.join(LAY.MODES)}", detail="Choose an available layout for the recordings."
+        ) from None
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     if not ing.get("cam"):
         _empty(
@@ -248,6 +367,7 @@ def layout(ctx: Ctx) -> None:
         return
     edl = read_artifact(ctx.w("edl.json"), "edl")
     fps = output_fps(edl, ing)
+    tail_clone = video_tail_clone_frames(ing, "cam", fps)
     runtime = float(edl["runtime"])
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     sents = read_artifact(ctx.w("sentences.json"), "sentences") if ctx.w("sentences.json").exists() else []
@@ -269,6 +389,11 @@ def layout(ctx: Ctx) -> None:
     res = LAY.solve(
         words, sents, pieces, edl.get("chapters") or [], runtime, fps, cfg,
         salience=salience, activity=activity, blocked=blocked, vetoes=vetoes, pins=pins,
+        voice_lead=VL.overlay_lead(ctx.p, fps),
+        split=VL.split(ctx.p),
+        late=VL.late_voice(ctx.w("voice.wav")) if VL.split(ctx.p) else VL.written,
+        straight=set(ctx.p("cut.straight_joins") or ()),
+        fade_out_f=round(J.join_s(ctx.p, "layout") * fps),
     )  # fmt: skip
     for k, c in enumerate(res.considered):  # agent mind: one considering + decided pair per appearance
         ctx.events.considering(c["subject"], c["candidates"], c["criteria"], c["scores"])
@@ -289,22 +414,30 @@ def layout(ctx: Ctx) -> None:
     cam_path, cam_off = placed[0][1], placed[0][2]
     vs = video_stream(probe(cam_path))
     if vs is None:
-        raise StageFailed(f"layout: {cam_path.name} has no video stream", fix="check the camera file; re-run ingest")
+        raise StageFailed(
+            f"layout: {cam_path.name} has no video stream",
+            fix="check the camera file; re-run ingest",
+            detail="Check that the camera recording plays and shows a picture.",
+        )
     col = output_colour(vs)
     sw, sh = display_size(cam_path)
     crop = LAY.fill_crop(track, sw, sh, W, H, cfg["face_height"])
-    xfade = float(ctx.p("layout.transition_s", 0.25) or 0.0)
+    xfade = J.join_s(ctx.p, "layout")  # transitions.layout, else layout.transition_s (rushes#394)
     morph = morph_by_camoverlay(ctx)
     total = round(runtime * fps)
     out_dir = ctx.w(DIR)
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True)
+    plan = read_artifact(ctx.w("picture.json"), "picture") if ctx.w("picture.json").exists() else {}
+    exposure = grade(plan, "cam")
+    boxes = redact.load(ctx)
     for n, a in enumerate(res.appearances):
         f0, f1 = int(a["f0"]), int(a["f1"])
         n_in, n_out = transition_frames(f0, f1, total, xfade, fps) if morph else (0, 0)
         b0, b1 = f0 + n_in, f1 - n_out  # with the morph, camoverlay draws [f0, b0) and [b1, f1) from the camera itself
         dst = out_dir / f"face-{n:04d}.mkv"
-        render_face(cam_sources(placed, b0, b1, fps, cam_path, cam_off, col), crop, (W, H), fps, col, dst)
+        sources = cam_sources(placed, b0, b1, fps, cam_path, cam_off, col, tail_clone=tail_clone, boxes=boxes)
+        render_face(sources, crop, (W, H), fps, col, dst, exposure)
         d = (f1 - f0) / fps
         fin = 0.0 if (morph or f0 == 0) else min(xfade, d / 3)
         fout = 0.0 if (morph or f1 >= total) else min(xfade, d / 3)
@@ -331,6 +464,7 @@ def layout(ctx: Ctx) -> None:
         "dropped": res.dropped,
         "notes": res.notes,
         "warnings": res.warnings,
+        **({"switches": res.switches} if res.switches else {}),
         "units": [
             {"sid": u.sid, "f0": u.f0, "f1": u.f1, "src0": round(u.src0, 6), "value": u.value, "cues": [c["cue"] for c in u.cues]}
             | ({"forbidden": u.forbidden} if u.forbidden else {})

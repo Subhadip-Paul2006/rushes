@@ -1,0 +1,46 @@
+[package]
+# The program is rushes-desktop, never "rushes": a .deb puts it in /usr/bin, beside the command line's `rushes`.
+name = "rushes-desktop"
+description = "The Rushes desktop app: the studio of `rushes serve` in a window of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] } # MIT / Apache-2.0
+
+# Tauri and its plugins: MIT / Apache-2.0. linux-ksni draws the tray icon over D-Bus (ksni: Unlicense) instead of through
+# libappindicator: a left click arrives, and no system library is needed where the app runs.
+[dependencies]
+rushes-desktop-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13", features = ["linux-ksni", "tray-icon"] }
+tauri-plugin-autostart = "2.7"
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2.8"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = "2.9"
+
+# Asking whether the desktop shows tray icons (src/tray.rs). The version Tauri's own plugins use.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5" # MIT
+
+# Leaving the rules Windows Installer puts on what it starts (src/redirection.rs). The version the installer windows use.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62" # MIT / Apache-2.0
+features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+]

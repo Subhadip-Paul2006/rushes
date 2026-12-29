@@ -7,6 +7,12 @@ The common case, adding an in-process engine, is one decorated function::
 
 A port refuses an in-process engine whose licence is not permissive (ADR 0003): such engines run out of process
 (``subprocess_adapter``) and only when a profile names them in ``plugins.allow``.
+
+Invariants:
+- Never retry bad input on another backend. Test: tests/test_engines.py::test_bad_input_does_not_fall_back
+- Refuse nonpermissive in-process engines before registration. Test: tests/test_engines.py::test_nonpermissive_inproc_engine_refused
+- Record the backend change and reason when an unavailable GPU falls back to CPU. Test: tests/test_engines.py::test_backend_failure_falls_back_to_cpu_and_records
+- Propagate CPU exceptions and classify GPU memory exhaustion as an engine OOM. Test: tests/test_engines.py::test_inproc_exception_on_cpu_propagates_and_gpu_oom_maps
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -108,6 +115,34 @@ class EngineError(RushesError):
         return {**super().as_dict(), "kind": self.envelope_kind}
 
 
+def refuse_lists(*media: Path | None, picture: Path | None = None) -> None:
+    """For files another computer sent: EngineError unless each is a recording, and ``picture`` a picture. ffmpeg goes by
+    content, and would follow a list to the files it names, which are on this computer."""
+    import subprocess  # noqa: PLC0415
+
+    from ..media import probe_media  # noqa: PLC0415
+
+    for f in media:
+        try:
+            if f is not None:
+                probe_media(f)
+        except (RushesError, subprocess.SubprocessError, ValueError):
+            raise EngineError("bad_input", f"{f.name}: not a recording") from None
+    if picture is not None:
+        from PIL import Image  # noqa: PLC0415
+
+        try:
+            Image.open(picture, formats=("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")).close()
+        except (OSError, ValueError):
+            raise EngineError("bad_input", f"{picture.name}: not a picture") from None
+
+
+class ProviderCreationError(EngineError):
+    """A requested model provider disappeared while its runtime was creating a session."""
+
+    provider_creation_failed = True
+
+
 @dataclass(frozen=True)
 class Manifest:
     id: str
@@ -122,6 +157,8 @@ class Manifest:
     overlap_s: float = 0.0
     mem_gb: float = 1.0
     terms: str = ""  # a plugin's licence terms in plain words: logged when it is loaded, copied into qa.json
+    explicit_only: bool = False  # never picked by `engine = "auto"`: used only when a profile names it
+    preferred: bool = False  # `auto` asks this engine first: the best tool for the job, when it can run here
     first_frame_mask: bool = False  # matte: the engine is seeded with a first-frame subject mask (MatteReq.seed_mask)
 
     def check(self) -> None:
@@ -176,8 +213,29 @@ def engine_fingerprint(m: Manifest, backend: str) -> str:
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
 
+# Engine material that changes speed, not the result: recorded with the stage's engines for diagnostics but never part
+# of a fingerprint. The inference batch moves BiRefNet's alpha by at most about one 8-bit code between widths (CUDA
+# kernels differ per batch shape), and a remote worker may lower it at run time for free GPU memory; the cache treats
+# every width as the same result (review 12-10). Precision, model and stride stay in the key.
+PERFORMANCE_MATERIAL = frozenset({"inference_batch", "inference_batch_limit", "frame_budget"})
+DIAGNOSTIC_KEYS = frozenset(
+    {"worker_inference_batches", "worker_gpu_busy", "worker_pieces", "finished", "ran"}
+)  # `run_diagnostics` keys of a stage's engine record
+
+
+def material_fingerprint(m: Manifest, backend: str, material: dict[str, Any]) -> str:
+    """`engine_fingerprint` with the engine's output-affecting choices (`engine_cache_material`) folded in."""
+    base = engine_fingerprint(m, backend)
+    material = {k: v for k, v in material.items() if k not in PERFORMANCE_MATERIAL}
+    if not material:
+        return base
+    blob = {"engine": base, "material": material}
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] | None = None, req: Any = None) -> dict[str, Any]:
-    """Deterministic, backend-specific engine choices outside profile params (for example an inference batch size)."""
+    """Deterministic, backend-specific engine choices outside profile params (precision; an inference batch size is
+    carried too, but `PERFORMANCE_MATERIAL` keeps it out of fingerprints)."""
     get = getattr(engine, "cache_material", None)
     material = get(backend) if callable(get) else {}
     if not isinstance(material, dict):
@@ -189,6 +247,12 @@ def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] |
             raise TypeError("engine request_cache_material must return a dict")
         if specific:
             material = specific
+    request_material = getattr(req, "engine_cache_material", None)
+    if req is not None and callable(request_material):
+        specific = request_material()
+        if not isinstance(specific, dict):
+            raise TypeError("request engine_cache_material must return a dict")
+        material = {**material, **specific}
     json.dumps(material, sort_keys=True)
     return material
 
@@ -214,7 +278,10 @@ class EngineCtx:
     utilization: Callable[[str, dict], None] | None = None  # remote worker samples, when the protocol reports them
     infer_lock: Any = None  # a worker's GPU inference gate; local engines leave it unset
     cancelled: Callable[[], bool] = lambda: False  # a remote job's lease/cancel flag
+    warn: Callable[[str], None] | None = None  # a warning for the run's events (a worker relays it to the client)
+    diagnostics: Callable[[dict], None] | None = None  # what actually ran (a worker relays it for the stage record)
     cache_material: dict[str, Any] = field(default_factory=dict)  # request-specific choices fixed before execution
+    must_fit: bool = False  # the job has somewhere else to go: refuse it when the GPU memory is short (`engines.room`)
 
 
 class Engine(Protocol):
@@ -230,13 +297,14 @@ class FnEngine:
     """An in-process engine built by ``Port.engine``; calling it calls the function.
 
     Errors: raise ``EngineError(kind)``. Anything else raised on a GPU backend (a driver or runtime error) counts as
-    ``unavailable`` (``oom`` if its type name contains ``OutOfMemory``), so the run moves to the next backend; on CPU
+    ``unavailable`` (``oom`` when it says the GPU memory is full), so the run moves to the next backend; on CPU
     it propagates as a bug. ``MemoryError`` is ``oom`` everywhere.
     """
 
     def __init__(self, manifest: Manifest, fn: Callable[[Any, EngineCtx], Any]):
         self.manifest = manifest
         self.fn = fn
+        self.keep_results = False  # a worker keeps the result files as blobs: a later request may send them back as input
         self._probe: Callable[[str], bool] | None = None
         self._resolve: Callable[[dict, str], tuple[dict, str]] | None = None
         self._required_models: Callable[[dict, str], tuple[str, ...]] | None = None
@@ -286,7 +354,9 @@ class FnEngine:
         except Exception as e:
             if ctx.backend == "cpu":
                 raise
-            kind = "oom" if "OutOfMemory" in type(e).__name__ else "unavailable"
+            from .room import memory_full  # noqa: PLC0415
+
+            kind = "oom" if memory_full(e) else "unavailable"
             msg = f"{self.manifest.id} on {ctx.backend}: {type(e).__name__}: {e}"
             raise EngineError(kind, msg, cause=type(e).__name__) from e
 
@@ -357,6 +427,8 @@ class Port(Generic[Req, Res]):
         weights: tuple[str, ...] = (),
         mem_gb: float = 1.0,
         version: str | None = None,
+        explicit_only: bool = False,
+        preferred: bool = False,
     ) -> Callable:
         """Decorator for an in-process engine; ``params`` maps parameter name -> JSON Schema.
 
@@ -379,6 +451,8 @@ class Port(Generic[Req, Res]):
                 unit="range" if unit == "range" else "whole",
                 overlap_s=overlap_s,
                 mem_gb=mem_gb,
+                explicit_only=explicit_only,
+                preferred=preferred,
             )
             eng = FnEngine(m, fn)
             self.register(eng)
@@ -481,19 +555,14 @@ class BoundEngine:
         engine that depends on an external program's version folds it into ``version``.
         """
         b = backend or self.backend
-        base = engine_fingerprint(self.manifest, b)
         params = self.params(ctx, b, record=False) if ctx is not None else None
-        material = engine_cache_material(self.engine, b, params=params, req=req)
-        if not material:
-            return base
-        blob = {"engine": base, "material": material}
-        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+        return material_fingerprint(self.manifest, b, engine_cache_material(self.engine, b, params=params, req=req))
 
     def record(self, ctx: Ctx) -> dict[str, Any]:
         """This stage's in-memory record in ``ctx.state`` (merged into state.json by the runner)."""
         return ctx.state.setdefault("stages", {}).setdefault(ctx.stage or self.manifest.family, {})
 
-    def note_engine(self, ctx: Ctx, backend: str, req: Any = None) -> None:
+    def note_engine(self, ctx: Ctx, backend: str, req: Any = None, ran: dict | None = None) -> None:
         m = self.manifest
         used = self.record(ctx).setdefault("engines", [])
         entry = {
@@ -513,8 +582,17 @@ class BoundEngine:
         material = engine_cache_material(self.engine, backend, params=params, req=req)
         if material:
             entry["cache_material"] = material
-        if entry not in used:
-            used.append(entry)
+        diag = getattr(self.engine, "run_diagnostics", None)
+        found = diag() if callable(diag) else {}  # what actually ran (a worker's batch widths): never in a key
+        found = found if isinstance(found, dict) else {}
+        if ran:  # what the engine says it called (contract "what ran" record, DESIGN 8.3)
+            found = {**found, "ran": dict(ran)}
+        extra = set(found) | DIAGNOSTIC_KEYS
+        same = [e for e in used if {k: v for k, v in e.items() if k not in extra} == entry]
+        if same:
+            same[0].update(found)
+        else:
+            used.append({**entry, **found})
         ctx.events.device(device_label(self.engine, backend), engine=m.id)
 
     def run(self, req: Any, ctx: Ctx) -> Any:
@@ -549,6 +627,8 @@ class BoundEngine:
         elif e.notice is not None:
             self._notice(rec, {**e.notice, "to": to})
         log(f"{m.id}: {e.kind} on {self.backend} ({e.message}); running {to} instead")
+        if self.backend.startswith("remote:"):
+            ctx.events.set_lane(device_label(loc.engine, loc.backend))
         return loc
 
     def attempt(self, req: Any, ctx: Ctx, lookup: Callable[[str], Any | None] | None = None) -> tuple[Any, str, Path | None]:
@@ -562,6 +642,10 @@ class BoundEngine:
         fallbacks = rec.setdefault("fallbacks", [])
         for n in self.notices:
             self._notice(rec, n)
+            if n.get("kind") == "remote_unused":  # a configured worker was passed over: a fallback, never quiet
+                fb = {"from": n.get("from"), "to": self.backend, "kind": n.get("reason_kind"), "error": n.get("reason")}
+                if fb not in fallbacks:
+                    fallbacks.append(fb)
         root = ctx.work / "scratch"
         root.mkdir(parents=True, exist_ok=True)
         i = self.backends.index(self.backend)
@@ -572,7 +656,8 @@ class BoundEngine:
                 if hit is not None:
                     return hit, b, None
             params = self.params(ctx, b)  # resolved for this backend: a fallback to CPU gets the CPU choice
-            scratch = Path(tempfile.mkdtemp(prefix=m.id.replace("/", "-") + "-", dir=root))
+            scratch = Path(tempfile.mkdtemp(prefix=f"{m.id.replace('/', '-')}-pid{os.getpid()}-", dir=root))
+            ran: dict[str, Any] = {}
             ectx = EngineCtx(
                 backend=b,
                 scratch=scratch,
@@ -582,17 +667,30 @@ class BoundEngine:
                 threads=ctx.compute_threads(),
                 utilization=getattr(ctx, "remote_utilization", None),
                 cancelled=lambda: bool(ctx._shared.get("cancelled")),
+                diagnostics=lambda found, _ran=ran: _ran.update(found["ran"]) if isinstance(found.get("ran"), dict) else None,
             )
             hook = getattr(ctx, "on_backend", None)
-            if hook is not None:  # the runner re-admits the stage on this backend's lane (ADR 0020)
-                hook(self, b)
+            ev = getattr(ctx, "events", None)
             try:
+                if hook is not None:  # the runner takes the device's lease and re-admits the stage on its lane (ADR
+                    # 0020); a device another run holds is ``unavailable`` and falls back like any other refusal
+                    hook(self, b)
+                if ev is not None and not b.startswith("remote:"):  # a local engine: said when it starts, not after
+                    # its first piece (a worker's label needs its health answer: note_engine says it once the job ran)
+                    ev.device(device_label(self.engine, b), engine=m.id)
                 res = self.engine.run(req, ectx)
             except EngineError as e:
                 if e.kind in FALLBACK_KINDS and e.fallback and i + 1 < len(self.backends):
                     nxt = self.backends[i + 1]
-                    fallbacks.append({"from": b, "to": nxt, "kind": e.kind} | ({"error": e.cause} if e.cause else {}))
-                    if e.notice is not None:
+                    why = e.cause or (e.message if isinstance(e, ProviderCreationError) else None)
+                    fallbacks.append({"from": b, "to": nxt, "kind": e.kind} | ({"error": why} if why else {}))
+                    if ev is not None and b.startswith("remote:") and not nxt.startswith("remote:"):
+                        ev.set_lane(device_label(self.engine, nxt))  # progress names the device that computes now
+                    if e.notice is not None and e.notice.get("kind") == "device_busy":  # another run holds the GPU
+                        from ..lease import fallback_notice  # noqa: PLC0415
+
+                        self._notice(rec, fallback_notice(ctx, e.notice, m.id, req, b, nxt))
+                    elif e.notice is not None:
                         self._notice(rec, {**e.notice, "to": nxt})
                     log(f"{m.id}: {e.kind} on {b} ({e.message}); retrying on {nxt}")
                     shutil.rmtree(scratch, ignore_errors=True)
@@ -605,7 +703,7 @@ class BoundEngine:
             except BaseException:
                 shutil.rmtree(scratch, ignore_errors=True)
                 raise
-            self.note_engine(ctx, b, req)
+            self.note_engine(ctx, b, req, ran)
             return res, b, scratch
 
     @staticmethod

@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from . import profiles
+from .cache import read_text_shared, rename_shared, replace_shared
+from .profile_edit import toml_value
 
 
 class ProfileBuilderError(profiles.ProfileError):
@@ -73,7 +75,20 @@ _QUESTIONS = (
     Question("accent_colour", "Accent colour", "colour", (), "#ffd400", "Highlight colour as #RRGGBB."),
     Question("caption_position", "Caption position", "choice", ("top", "middle", "bottom"), "bottom", "Where captions sit."),
     Question(
-        "caption_style", "Caption style", "choice", ("clean", "highlight"), "clean", "Clean phrases or active-word highlighting."
+        "caption_style",
+        "Caption style",
+        "choice",
+        ("clean", "highlight"),
+        "clean",
+        "Both styles colour the spoken word by default.",
+    ),
+    Question(
+        "caption_highlight",
+        "Caption highlight",
+        "choice",
+        ("auto", "spoken", "keywords", "both", "none"),
+        "spoken",
+        "Colour the spoken word during speech. Choose keywords, both, none or the legacy auto style.",
     ),
     Question(
         "camoverlay_style",
@@ -102,7 +117,7 @@ _QUESTIONS = (
 )
 
 _BY_ID = {q.id: q for q in _QUESTIONS}
-_POSITION = {"top": 0.16, "middle": 0.7, "bottom": 0.915}
+_POSITION = {"top": 0.16, "middle": 0.7, "bottom": 0.879}
 _PACING = {
     "calm": {"cut.max_pause": 1.1, "cut.pre_roll": 0.35, "cut.post_roll": 0.45, "cut.max_cuts_per_min": 8.0},
     "natural": {"cut.max_pause": 0.75, "cut.pre_roll": 0.25, "cut.post_roll": 0.32, "cut.max_cuts_per_min": 12.0},
@@ -126,7 +141,10 @@ def profile_slug(name: object) -> str:
     clean = name.strip()
     if len(clean) > 80 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]*", clean):
         raise ProfileBuilderError("Profile name may use letters, numbers, spaces, underscores and hyphens only")
-    return re.sub(r"[-_ ]+", "-", clean.lower()).strip("-")
+    slug = re.sub(r"[-_ ]+", "-", clean.lower()).strip("-")
+    if why := profiles.name_problem(slug):
+        raise ProfileBuilderError(f"{clean} cannot be the name of a profile: {why}")
+    return slug
 
 
 def _choice(answer: dict[str, Any], key: str) -> str:
@@ -155,7 +173,15 @@ def _normalise(given: dict[str, Any]) -> dict[str, Any]:
         raise ProfileBuilderError(f"Unknown {word} " + ", ".join(repr(x) for x in unknown))
     answer = defaults() | given
     profile_slug(answer["name"])
-    for key in ("base_profile", "caption_position", "caption_style", "camoverlay_style", "camoverlay_corner", "pacing"):
+    for key in (
+        "base_profile",
+        "caption_position",
+        "caption_style",
+        "caption_highlight",
+        "camoverlay_style",
+        "camoverlay_corner",
+        "pacing",
+    ):
         _choice(answer, key)
     for key in ("name", "description", "brand_font_family", "brand_font_file", "accent_colour", "intro", "outro"):
         answer[key] = _text(answer, key)
@@ -190,8 +216,11 @@ def _normalise(given: dict[str, Any]) -> dict[str, Any]:
 
 def _overrides(answer: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
-        "captions.position": _POSITION[answer["caption_position"]],
+        "captions.position": 0.708
+        if answer["base_profile"] == "short-vertical" and answer["caption_position"] == "bottom"
+        else _POSITION[answer["caption_position"]],
         "captions.style": answer["caption_style"],
+        "captions.highlight": answer["caption_highlight"],
         "camoverlay.style": answer["camoverlay_style"],
         "camoverlay.corner": answer["camoverlay_corner"],
         "ingest.audio_track": answer["audio_track"],
@@ -239,8 +268,33 @@ def _shown(value: Any) -> str:
     return "".join(f"\\u{ord(char):04x}" if ord(char) < 32 or ord(char) == 127 else char for char in str(value))
 
 
-def build_profile(given: dict[str, Any]) -> str:
-    """Build a validated TOML layer, containing only settings that differ from its selected base."""
+def _reviewed(keys: object) -> dict[str, Any]:
+    """Keys set beside the answers (serve's ``set``, the studio's profile editor): only the reviewed keys of
+    ``rushes.setkeys`` and what style notes can write into a profile (``rushes.style_notes``: without them, saving a
+    profile again from the studio would quietly undo approved notes), each a plain value. The profile validator then
+    checks each against the schema. ``review.level`` is the person's own, as in ``style_notes.approved``: the studio may
+    keep it in their profile, an agent session may not, and a shared style never holds it (``rushes.share``)."""
+    from .profile_proposal import not_an_agent  # noqa: PLC0415
+    from .setkeys import is_safe_set_key  # noqa: PLC0415
+    from .style_notes import proposable  # noqa: PLC0415
+
+    if keys is None:
+        return {}
+    if not isinstance(keys, dict):
+        raise ProfileBuilderError("set must be an object of profile keys")
+    for key, value in keys.items():
+        if key == "review.level":
+            not_an_agent()
+        elif not isinstance(key, str) or not (is_safe_set_key(key) or key in proposable() or key == "style.notes"):
+            raise ProfileBuilderError(f"'{key}' is not a key the studio may set")
+        if not isinstance(value, (str, int, float)):  # bool is an int
+            raise ProfileBuilderError(f"{key} must be text, a number, or true or false")
+    return dict(keys)
+
+
+def draft_profile(given: dict[str, Any], keys: dict[str, Any] | None = None) -> tuple[profiles.Profile, dict, dict]:
+    """The validated profile, normalized answers and differences from the base, without saving."""
+    extra = _reviewed(keys)
     answer = _normalise(given)
     try:
         base = profiles.load(
@@ -249,7 +303,7 @@ def build_profile(given: dict[str, Any]) -> str:
         )
     except profiles.ProfileError as e:
         raise ProfileBuilderError(f"Base profile: {e}") from e
-    changed = {key: value for key, value in _overrides(answer).items() if base.values.get(key) != value}
+    changed = {key: value for key, value in {**_overrides(answer), **extra}.items() if base.values.get(key) != value}
     description = answer["description"] or f"Profile for {answer['name']}"
     flat = {**base.values, **changed, "name": answer["name"], "description": description}
     source = {
@@ -263,6 +317,14 @@ def build_profile(given: dict[str, Any]) -> str:
     if errors:
         raise ProfileBuilderError("The answers do not make a valid profile: " + "; ".join(errors))
 
+    return candidate, answer, changed
+
+
+def build_profile(given: dict[str, Any], keys: dict[str, Any] | None = None) -> str:
+    """Build a validated TOML layer, containing only settings that differ from its selected base. ``keys`` are
+    reviewed keys (``_reviewed``) written after the answers' own, so a key both set wins."""
+    candidate, answer, changed = draft_profile(given, keys)
+    description = candidate.get("description")
     lines = ["# Built by `rushes profile new --ask`. Only settings that differ from the selected base are written."]
     lines.extend(f"# Answer: {q.label} = {_shown(answer[q.id])}" for q in _QUESTIONS)
     builtin_base = f"builtin:{answer['base_profile']}"
@@ -272,7 +334,8 @@ def build_profile(given: dict[str, Any]) -> str:
         f"description = {_toml_value(description)}",
         f"extends = {_toml_value(builtin_base)}",
     ]
-    for section in _SECTIONS:
+    others = sorted({key.split(".", 1)[0] for key in changed} - set(_SECTIONS))
+    for section in (*_SECTIONS, *others):
         values = [(key.split(".", 1)[1], value) for key, value in changed.items() if key.startswith(section + ".")]
         if not values:
             continue
@@ -394,7 +457,7 @@ def _publish_no_replace_by_path(temporary: Path, candidate: Path, slug: str) -> 
         pass
     try:
         if _is_windows():
-            os.rename(temporary, candidate)
+            rename_shared(temporary, candidate)
             return
         if _rename_noreplace(temporary, candidate):
             return
@@ -410,7 +473,7 @@ def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overw
     try:
         _write_profile_file(temporary, text)
         if overwrite:
-            os.replace(temporary, candidate)
+            replace_shared(temporary, candidate)
             return
         _publish_no_replace_by_path(temporary, candidate, slug)
     except ProfileExistsError:
@@ -455,15 +518,70 @@ def _publish_no_replace_by_dir_fd(temporary: str, filename: str, slug: str, dire
         raise ProfileExistsError(f"Profile '{slug}' already exists") from e
 
 
-def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: Path | None = None) -> Path:
-    """Atomically publish a validated draft with mode 0644 in the profiles directory."""
-    text = build_profile(given)
-    slug = profile_slug(given.get("name"))
+def save_profile(
+    given: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    directory: Path | None = None,
+    keys: dict[str, Any] | None = None,
+    search: list[str] | None = None,
+    copy_of: str | None = None,
+) -> Path:
+    """Atomically publish a validated draft (``build_profile``) with mode 0644 in the profiles directory. An agent session,
+    and a studio started in one, changes nothing the person is asked (``search``: more folders with profiles).
+
+    The questions do not ask about the AI service, so saving keeps what the replaced file says about it. Saved under another
+    name (``copy_of``: the profile the draft was made from) only No AI comes along: a service gets nobody's words unasked."""
+    text, slug = build_profile(given, keys), profile_slug(given.get("name"))
+    folder = (directory or user_profiles_dir()).expanduser()
+    path = folder / f"{slug}.toml"
+    dirs = [*(search or []), str(folder)]
+    old = {}
+    if overwrite and path.is_file() and not path.is_symlink():
+        try:
+            old = profiles._read(path)
+        except profiles.ProfileError as exc:
+            if "llm" in read_text_shared(path):
+                raise ProfileBuilderError(f"Cannot read the AI settings in '{slug}'. Please save under another name.") from exc
+    # The builder replaces the extends chain. Keep an inherited No AI, including for styles built on this one.
+    llm = dict(old.get("llm") or {})
+    notes = {k: v for k, v in old.get("provenance", {}).items() if k.startswith("llm.")}
+    if old.get("extends"):
+        for parent in list(profiles.links(path, dirs))[1:]:
+            inherited = profiles._for_what_builds_on_it(profiles._read(parent)).get("llm", {})
+            if "provider" in inherited:
+                if inherited["provider"] == "none":
+                    llm.setdefault("provider", "none")
+                    if profiles.one_profile_only(old):
+                        notes["llm.provider"] = profiles.ONE_PROFILE_ELSE_OFF
+                break
+    if copy_of and copy_of != slug and profiles.load(copy_of, dirs).get("llm.provider") == "none":
+        llm = {k: v for k, v in llm.items() if k not in profiles.SERVICE_KEYS}
+        llm["provider"] = "none"
+        notes = {k: v for k, v in notes.items() if k.removeprefix("llm.") not in profiles.SERVICE_KEYS}
+    if llm:
+        text += "\n[llm]\n" + "".join(f"{k} = {toml_value(v)}\n" for k, v in llm.items())
+    if notes:
+        text += "\n[provenance]\n" + "".join(f"{toml_value(k)} = {toml_value(v)}\n" for k, v in notes.items())
+    return publish_text(text, slug, overwrite=overwrite, directory=directory, search=search)
+
+
+def publish_text(
+    text: str, slug: str, *, overwrite: bool = False, directory: Path | None = None, search: list[str] | None = None
+) -> Path:
+    """Atomically write the text of a checked profile as ``<slug>.toml`` in the profiles directory, with the same guard."""
+    from .profile_proposal import keep_what_is_asked  # noqa: PLC0415
+
     root = (directory or user_profiles_dir()).expanduser()
+    filename = f"{slug}.toml"
+    keep_what_is_asked({root / filename: text}, search)
     root.mkdir(parents=True, exist_ok=True)
     root = root.resolve()
-    filename = f"{slug}.toml"
     candidate = root / filename
+    if overwrite and candidate.is_file() and not candidate.is_symlink():
+        from .profile_history import snapshot  # noqa: PLC0415
+
+        snapshot(candidate, "the profile builder replaced it")
     if not _supports_profile_dir_fd():
         _save_profile_by_path(root, filename, slug, text, overwrite)
         return candidate
@@ -531,7 +649,7 @@ def _face_corner(video: Path, analysis_path: Path | None) -> dict[str, Any]:
     if analysis_path is None:
         return _proposal("auto", 0.2, "no analyze artifact was found, so automatic corner avoidance is safest")
     try:
-        doc = json.loads(analysis_path.read_text())
+        doc = json.loads(read_text_shared(analysis_path))
         rushes = doc.get("rushes") or {}
         rush = next((r for r in rushes.values() if Path(str(r.get("rush", ""))).name == video.name), None)
         rush = rush or rushes.get("main") or next(iter(rushes.values()), {})

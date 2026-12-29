@@ -100,7 +100,8 @@ def test_fast_graph_move_runs_on_output_frames():
     """The move after the concat counts output frames: a segment on frames 60-119 is active exactly there."""
     pieces = frame_pieces([(0.0, 2.0), (3.0, 5.0)], 30.0)
     g = fastpath.video_graph(pieces, 30.0, PLAN, None, None, False, moves=[Seg(60, 120, 1.1, 1.1, ease="hold")])
-    assert "between(in-1,60,119)" in g
+    assert "enable='between(n,60,119)'" in g  # the frames that are resampled
+    assert "lt(in-1,60)" in g and "lt(in-1,120)" in g  # and the frames the move's own values apply to
 
 
 def test_shorts_ignore_the_moves():
@@ -136,6 +137,48 @@ def test_a_dissolve_mixes_the_two_frames_around_the_cut_and_loses_no_frame():
     # a join that is not a cut cover is left alone
     h = ["[x]", "[y]"]
     assert apply_dissolves([], h, [10, 8], 0, frozenset({7}), "t") == h
+
+
+@ffmpeg_only
+def test_a_screen_crossfade_uses_the_recorded_frames_on_each_side():
+    """The layout-transition fallback is a real multi-frame crossfade, still with no duration change."""
+    import subprocess
+
+    from rushes.render.compose import apply_dissolves
+
+    g = [
+        "color=c=red:s=32x32:r=30:d=1[ra]",
+        "color=c=blue:s=32x32:r=30:d=1[rb]",
+        "[ra]setpts=PTS-STARTPTS,trim=end_frame=10[A]",
+        "[rb]trim=end_frame=8[B]",
+    ]
+    labels = apply_dissolves(g, ["[A]", "[B]"], [10, 8], 0, {10: 3}, "t")
+    g.append("".join(labels) + "concat=n=2:v=1:a=0,setpts=N/30/TB,format=rgb24[o]")
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-filter_complex",
+            ";".join(g),
+            "-map",
+            "[o]",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    px = 32 * 32 * 3
+    first = [tuple(r.stdout[f * px : f * px + 3]) for f in range(18)]
+    assert len(r.stdout) == 18 * px
+    assert first[6][0] > 240 and first[13][2] > 240
+    assert first[7][0] > first[9][0] > first[10][0] > first[12][0]
+    assert first[7][2] < first[9][2] < first[10][2] < first[12][2]
 
 
 @ffmpeg_only

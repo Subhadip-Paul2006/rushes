@@ -16,6 +16,10 @@ Engines (``depth.engine``; the profile's default is ``depth/flat``):
   by 10 frames and each one's scale and shift is fitted to the previous one on the overlap (`stitch_windows`), so a
   range comes back on one relative scale. ONNX Runtime on CUDA, ROCm, CoreML, DirectML or CPU; a remote worker runs it
   on its GPU like any other engine. ``unit = "range"``: cached per source range.
+
+Invariants:
+- Match overlapping windows to a common disparity scale and return exactly the requested frames. Test: tests/test_bokeh.py::test_vda_windows_stitch_to_one_scale
+- Flat depth reports the requested frame count without a depth map. Test: tests/test_bokeh.py::test_flat_depth_engine_contract
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..timeline import TAIL_CLONE
 from .face import display_size
 from .matte import _rate, decode_range, read_alpha, write_alpha
 from .ports import EngineCtx, EngineError, Port
@@ -45,6 +50,7 @@ class DepthReq:
     f0: int
     f1: int
     fps: float
+    tail_clone: int = TAIL_CLONE
 
 
 @dataclass(frozen=True)
@@ -57,16 +63,16 @@ class DepthRes:
         """Frames ``[lead, lead + keep)`` copied losslessly to ``dst`` (FFV1 is intra-only)."""
         if self.depth is None:
             return replace(self, frames=keep)
-        from ..media import fps_rational, probe, video_stream  # noqa: PLC0415
+        from ..media import fps_rational, probe_media, video_stream  # noqa: PLC0415
 
-        vs = video_stream(probe(self.depth)) or {}
+        vs = video_stream(probe_media(self.depth)) or {}
         size = (int(vs.get("width") or 0), int(vs.get("height") or 0))
         fps = float(fps_rational(_rate(vs)))
         n = write_alpha(dst, itertools.islice(read_alpha(self.depth, raw=True), lead, lead + keep), size, fps, raw=True)
         return replace(self, depth=dst, frames=n)
 
 
-DEPTH: Port[DepthReq, DepthRes] = Port("depth")
+DEPTH: Port[DepthReq, DepthRes] = Port("depth", result=DepthRes)
 
 _RELEASE: list[Callable[[], None]] = []
 
@@ -197,9 +203,15 @@ def unavailable_reason() -> str:
 def _session(model: str, backend: str, threads: int = 1):  # noqa: ANN202
     """The VDA session on ``backend`` (kept between pieces; `release_models` drops it). A remote worker runs this same
     function with its local GPU backend."""
-    from ..hardware import ort_session  # noqa: PLC0415
+    from ..hardware import cuda_arena_limit_mib, gpu_memory_mib, model_backend, ort_session  # noqa: PLC0415
 
-    return ort_session(Path(model), [backend], threads=threads)
+    options = None
+    if model_backend(backend) == "cuda":
+        cuda: dict[str, object] = {"arena_extend_strategy": "kSameAsRequested"}
+        if (limit := cuda_arena_limit_mib(gpu_memory_mib(backend))) is not None:
+            cuda["gpu_mem_limit"] = str(limit * (1 << 20))
+        options = {"CUDAExecutionProvider": cuda}
+    return ort_session(Path(model), [backend], threads=threads, provider_options=options)
 
 
 _RELEASE.append(_session.cache_clear)
@@ -223,12 +235,18 @@ def vda_small(req: DepthReq, ctx: EngineCtx) -> DepthRes:
 
     sess = _session(str(_model()), ctx.backend, thread_count(ctx.threads))
     size = model_size(display_size(req.rush), int(ctx.params.get("vda_short_side") or PARAMS["vda_short_side"]["default"]))
+    # scaled inside the decode: a 4K frame never becomes a full-size RGB array here
+    decoded = decode_range(req.rush, req.f0, req.f1, req.fps, ctx.threads, tail_clone=req.tail_clone, size=size)
     small: list[np.ndarray] = [
-        np.asarray(Image.fromarray(rgb).resize(size, Image.BILINEAR)) for rgb in decode_range(req.rush, req.f0, req.f1, req.fps)
+        rgb if rgb.shape[1::-1] == size else np.asarray(Image.fromarray(rgb).resize(size, Image.BILINEAR)) for rgb in decoded
     ]
     if not small:
         raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
     name = sess.get_inputs()[0].name
+    if ctx.diagnostics is not None:  # what ran (DESIGN 8.3)
+        get = getattr(sess, "get_providers", None)
+        ctx.diagnostics({"ran": {"component": "video-depth-anything", "size": list(size), "window": WINDOW, "step": STEP,
+                                 "providers": list(get()) if callable(get) else []}})  # fmt: skip
 
     def window(idx: Sequence[int]) -> np.ndarray:
         x = (np.stack([small[i] for i in idx]).astype(np.float32) / np.float32(255) - _MEAN) / _STD

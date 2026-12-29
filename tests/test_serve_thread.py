@@ -1,0 +1,141 @@
+"""rushes serve: the take's steering thread (#40). A message is applied, the run it needs starts with the person's own
+sign-off choice, and the thread survives a restarted serve."""
+
+import json
+
+import pytest
+
+pytest.importorskip("starlette")
+
+from .test_feedback import _fixed_edit  # noqa: E402
+from .test_review_pack import _write_run  # noqa: E402
+from .test_serve_api import AUTH, make_client  # noqa: E402
+from .test_serve_runs import _wait, fake  # noqa: E402, F401
+
+
+@pytest.fixture
+def root(tmp_path):
+    from rushes.review_pack import build
+
+    r = tmp_path / "root"
+    take = r / "take1"
+    take.mkdir(parents=True)
+    (take / "take.mp4").write_bytes(b"\x00")
+    run = take / "_rushes" / "talking-head"
+    _write_run(run, _fixed_edit(), [(0, 1, 30, "link-card", "docs", False)], [0])
+    build(run, take=take)
+    return r
+
+
+def _graphic(c):
+    return c.get("/api/takes/take1/review-pack", headers=AUTH).json()["data"]["graphics"][0]["id"]
+
+
+@pytest.mark.parametrize(
+    ("choice", "has", "lacks"),
+    [
+        ({"signoff": True}, "--set=review.signoff=true", "--no-signoff"),  # hands-on: the render waits for the person
+        ({}, None, "--no-signoff"),  # guided: the profile decides
+        ({"no_signoff": True}, "--no-signoff", "--set=review.signoff=true"),  # hands-off, chosen by the person
+    ],
+)
+def test_a_message_applies_and_starts_the_run_with_the_persons_signoff_choice(root, fake, monkeypatch, choice, has, lacks):  # noqa: F811
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    argv_file = fake(c)
+    body = {"profile": "talking-head", "text": "remove this", "id": _graphic(c), **choice}
+    r = c.post("/api/takes/take1/thread", json=body, headers=AUTH)
+    assert r.status_code == 200, r.text
+    d = r.json()["data"]
+    assert r.json()["command"] == "thread say" and d["reply"]["status"] == "applied" and d["rerun_from"] == "graphics"
+    _wait(c, d["run"]["run_id"], lambda v: v["state"] == "done")
+    argv = json.loads(argv_file.read_text())
+    assert argv[0] == "run" and "--from" not in argv and "--only" not in argv  # the cache keeps the stages before
+    assert (has is None or has in argv) and lacks not in argv
+
+
+def test_the_thread_survives_a_restarted_serve_and_a_repeat_starts_no_run(root, fake, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    fake(c)
+    body = {"profile": "talking-head", "text": "remove this", "id": _graphic(c), "run": False}
+    d = c.post("/api/takes/take1/thread", json=body, headers=AUTH).json()["data"]
+    assert d["run"] is None and d["reply"]["status"] == "applied"
+    again = make_client(root)  # a new app: what a `rushes serve` restart (or a page reload) reads
+    msgs = again.get("/api/takes/take1/thread", headers=AUTH).json()["data"]["messages"]
+    assert [m["from"] for m in msgs] == ["you", "rushes"] and msgs[0]["text"] == "remove this"
+    d = again.post("/api/takes/take1/thread", json={**body, "run": True}, headers=AUTH).json()["data"]
+    assert d["reply"]["status"] == "unchanged" and d["run"] is None
+
+
+def test_thread_body_rules(root):
+    c = make_client(root)
+    for body in (
+        {"text": ""},
+        {"text": "remove this", "at": -1},
+        {"text": "remove this", "signoff": False},
+        {"text": "remove this", "signoff": True, "no_signoff": True},
+        {"text": "remove this", "sign": True},
+    ):
+        r = c.post("/api/takes/take1/thread", json=body, headers=AUTH)
+        assert r.status_code == 400, body
+    assert not (root / "take1" / "thread.json").exists()
+
+
+def test_conversation_undo_after_restart(root, monkeypatch):
+    monkeypatch.setenv("RUSHES_SETTINGS", str(root.parent / "settings.toml"))
+    c = make_client(root)
+    endpoint = "/api/takes/take1/thread"
+    body = {"text": "remove this", "id": _graphic(c), "mode": "change", "run": False}
+    first = c.post(endpoint, json=body, headers=AUTH)
+    assert first.status_code == 200, first.text
+    c = make_client(root)
+    reply = c.get(endpoint, headers=AUTH).json()["data"]["messages"][-1]
+    assert reply["undoable"]
+    undone = c.post(endpoint, json={"mode": "undo", "undo": reply["id"], "text": "Undo"}, headers=AUTH)
+    assert undone.status_code == 200, undone.text
+    assert not undone.json()["data"]["run"]
+    assert not json.loads((root / "take1" / "edits.json").read_text()).get("graphics")
+
+
+def test_live_run_allows_questions_only(root, fake, monkeypatch):  # noqa: F811
+    from rushes import conversation
+
+    class Service:
+        enabled = True
+
+        def complete(self, system, user, schema):
+            assert '"edit": [[' in user
+            return '{"answer":"You kept the opening."}'
+
+    monkeypatch.setattr(conversation, "Provider", lambda cfg: Service())
+    c = make_client(root)
+    fake(c)
+    run = c.post("/api/takes/take1/run", json={}, headers=AUTH).json()["data"]
+    try:
+        endpoint = "/api/takes/take1/thread"
+        ask = c.post(endpoint, json={"mode": "ask", "text": "Why?"}, headers=AUTH)
+        assert ask.json()["data"]["reply"]["text"] == "You kept the opening."
+        for mode in ("change", "undo"):
+            assert c.post(endpoint, json={"mode": mode, "text": "No music"}, headers=AUTH).status_code == 409
+    finally:
+        c.post(f"/api/runs/{run['run_id']}/cancel", json={}, headers=AUTH)
+
+
+def test_answer_is_a_change_and_only_the_words_go_in_the_bubble(root, monkeypatch):
+    monkeypatch.setenv("RUSHES_SETTINGS", str(root.parent / "settings.toml"))
+    c = make_client(root)
+    endpoint = "/api/takes/take1/thread"
+    body = {
+        "mode": "change",
+        "text": "Captions: key lines only, instead of every sentence",
+        "words": "KEY lines only!",
+        "run": False,
+    }
+    response = c.post(endpoint, json=body, headers=AUTH)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["reply"]["status"] == "applied" and data["next"]
+    assert json.loads((root / "take1/edits.json").read_text())["profile"]["captions.mode"] == "emphasis"
+    mine, reply = c.get(endpoint, headers=AUTH).json()["data"]["messages"]
+    assert mine["text"] == body["words"] and reply["undoable"]

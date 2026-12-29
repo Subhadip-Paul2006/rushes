@@ -77,6 +77,77 @@
               "additionalProperties": false
             }
           },
+          "by": {"enum": ["person", "agent", "model"], "description": "who made it (rushes.origin); absent: not known"},
+          "previous": {
+            "type": "object",
+            "description": "Only for scoped feedback. Prior values at the affected anchors for individual undo."
+          },
+          "edit": {
+            "type": "string",
+            "description": "the operation of edit-log.ndjson that holds what it changed; once that is undone the entry can be applied again"
+          },
+          "at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "settings": {
+      "type": "array",
+      "description": "Each per-take profile value that was set, oldest first, with who set it. edits.json profile holds the value in use.",
+      "items": {
+        "type": "object",
+        "required": ["key", "value", "source", "at"],
+        "properties": {
+          "key": {"type": "string"},
+          "value": {},
+          "source": {"type": "string"},
+          "by": {"enum": ["person", "agent", "model"], "description": "who made it (rushes.origin); absent: not known"},
+          "at": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "undone": {
+      "type": "array",
+      "description": "Scoped entries taken back in the studio, kept so that the same entry can be applied again after a new cut dropped its decision from the review.",
+      "items": {
+        "$ref": "#/properties/applied/items"
+      }
+    },
+    "unresolved": {
+      "type": "array",
+      "description": "Notes about one moment whose time found no single target. The time belongs to the edit the note was first applied to, so the answer is kept and not looked up again on a later edit.",
+      "items": {
+        "type": "object",
+        "required": [
+          "entry",
+          "result",
+          "at"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "hash of the canonical note"
+          },
+          "result": {
+            "type": "object",
+            "description": "the note's report entry",
+            "required": [
+              "t",
+              "text",
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "enum": [
+                  "needs_pick",
+                  "no_target"
+                ]
+              }
+            }
+          },
           "at": {
             "type": "string"
           }

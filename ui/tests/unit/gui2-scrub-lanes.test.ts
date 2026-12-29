@@ -48,7 +48,7 @@ describe('SCHED lanes in the run model', () => {
     expect(rows[0].done).toBe(1);
     expect(rows[2].running.map((s) => s.name)).toEqual(['matte']);
     expect(rows[2].queued.map((s) => s.name)).toEqual(['bokeh']);
-    expect(waitText('bokeh', r)).toBe('for bokeh');
+    expect(waitText('bokeh', r)).toBe('for the blur');
     expect(waitText('worker-5080 busy', r)).toBe('worker-5080 busy');
     expect(lanes(reduceAll([runStart(['matte'])]))).toEqual([]);
   });
@@ -56,7 +56,7 @@ describe('SCHED lanes in the run model', () => {
   it('labels lanes for people', () => {
     expect(laneLabel('local-cpu')).toBe('local CPU');
     expect(laneLabel('local-vaapi')).toBe('local VAAPI');
-    expect(laneLabel('worker-5080')).toBe('5080 worker');
+    expect(laneLabel('worker-5080')).toBe('remote 5080');
     expect(laneKind('worker-5080')).toBe('remote');
     expect(laneKind('local-vaapi')).toBe('gpu');
     expect(laneKind('local-cpu')).toBe('cpu');

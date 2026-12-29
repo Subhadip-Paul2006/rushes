@@ -1,33 +1,73 @@
 # Rushes brand assets
 
-The Rushes mark is a forward-leaning lowercase `r` with a rising cut at the foot and a rounded shoulder. The wordmark
-is custom lowercase lettering with the same lean. Use these files as they are.
+The Rushes mark is the `r` of the wordmark, the same letter with the same lean, only scaled. The wordmark is custom
+lowercase lettering. Use these files as they are. After a change to `rushes-wordmark.svg`, run
+`uv run python scripts/build_brand.py` to redraw every mark, icon and the studio's wordmark from it.
+`tests/test_brand.py` fails when one no longer matches.
 
 ## Files
 
 | File | Use |
 | --- | --- |
 | `rushes-mark.svg`, `rushes-mark-white.svg` | The mark, black and white, on a 512 × 512 canvas that includes its clear space |
-| `rushes-mark-16.svg` | The mark hand-fitted to a 16 px grid, for 16 px only |
-| `rushes-wordmark.svg` | The wordmark on its own |
-| `rushes-lockup-horizontal.svg`, `rushes-lockup-horizontal-white.svg` | Mark and wordmark side by side (README header, docs) |
-| `rushes-lockup-stacked.svg` | Mark above the wordmark |
-| `favicon.svg` | Browser-tab icon: the 16 px mark, black on light tab strips and white on dark ones |
+| `rushes-mark-16.svg` | The mark on a 16 px canvas with less clear space, for 16 px only |
+| `rushes-wordmark.svg`, `rushes-wordmark-white.svg` | The wordmark, black and white (README header, docs, site, studio) |
+| `favicon.svg` | Browser-tab icon: the 16 px mark, optically centred, black on light tab strips and white on dark ones |
 | `favicon.ico`, `favicon-16.png`, `favicon-32.png` | Favicon fallbacks (the ICO holds 16, 32 and 48 px) |
 | `apple-touch-icon-180.png`, `icon-512.png`, `icon-512-dark.png` | App and home-screen icons |
+| `icon-mac.svg` | The app icon for a Mac: a rounded tile with room around it, because macOS draws the file as it is |
 | `github-avatar-500.png` | Square avatar for the project's accounts |
-| `og-image-1200x630.png` | Link preview image |
+| `og-image-1200x630.png` | Link preview image: a rocket on its way up (NASA), what Rushes is, and the name. The same picture as on rushes.cloud |
+| `social-preview.png` | 1280x640 GitHub social preview (same picture as the og image, cropped to GitHub's size). GitHub's API cannot set it: upload it by hand under Settings, General, Social preview. |
 
 ## Usage rules
 
+- **The mark or the name, never both.** The mark is the `r` of the name, so side by side they read as "r rushes". Use the
+  wordmark where there is room for it, and the mark alone in small square places (tab, app icon, avatar, a narrow sidebar).
+- **Optical centre.** The `r` carries its weight up and to the left, so centred by its box it looks high and to the
+  left in a tile. Where it sits alone in a tile, circle or square (app icons, favicons, the avatar, the apple-touch
+  icon), centre the point 60 % of the way from the middle of its box to its centre of weight. On the 512 mark the box
+  centre is (256, 256), the centre of weight (238.4, 217.2), and the point to centre is (245.4, 232.7).
+  `scripts/build_brand.py` (`OPTICAL`) applies it to every icon. On the `rushes-mark` canvases the box centre stays.
 - **Clear space.** Keep empty space around the mark of at least a quarter of its height on every side. The SVG
   canvases already include it, so do not crop them tighter or place other elements inside them.
 - **Minimum size.** The full mark at 24 px or larger. At 16 px use `rushes-mark-16.svg`, never the full mark scaled
-  down; do not use the mark below 16 px. The horizontal lockup at 120 px wide or larger.
-- **Colour.** Black (`#000000`) or white (`#ffffff`) only, whichever contrasts with the background. In a UI that has
-  its own text colour, the mark may take that colour (`currentColor`) as long as it stays a single solid colour.
+  down. Do not use the mark below 16 px. The wordmark at 64 px wide or larger.
+- **Colour.** Keep the logo white on dark backgrounds and dark ink on light backgrounds. Use one solid colour.
 - **Do not** rotate, skew, stretch, recolour with other colours or gradients, outline, or add shadows, glows or other
-  effects. Do not rearrange the mark and wordmark or set the name in another typeface next to the mark.
+  effects. Do not set the name as a logo in another typeface.
+
+## Identity tokens
+
+Official Rushes material (docs, site, studio UI, graphics defaults, promo videos, thumbnails) uses only these. It
+never carries a maintainer's or contributor's personal brand (their logo, intro sting, colours or fonts);
+`scripts/scrub_check.sh` fails CI on known maintainer personal-brand assets.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| Ground | `#0b0b0c` | Backgrounds, video plates |
+| Surface | `#141416` | Panels, cards |
+| Paper | `#f4f4f2` | Light ground for config and code panels |
+| Line | `#2e2e33` | Borders, rules |
+| Ink | `#ededef` | Text, the main button (emphasis by weight or underline, not hue) |
+| Muted | `#8b8b95` | Secondary text |
+| Graphics palette | `#ededef`, `#a9a9b2`, `#6b6b75` | Default stroke colours for motion graphics (`graphics/cinetic`) |
+| Type | Inter; JetBrains Mono for code and figures | Both under the SIL Open Font License |
+
+### Gold and soft blue
+
+Gold leads. It draws the eye to the playhead or shows where to go. Soft blue comes second.
+It marks the person's own choices, edits and keyboard focus. Keep both small. Never tint a surface.
+Backgrounds, panels, text and primary buttons stay black, white or grey.
+
+| Accent | On dark | On light | Use |
+|---|---|---|---|
+| Gold | `#ffc300` | `#a07a00` | Playhead, last arrow on the Mac disk image |
+| Soft blue | `#6cc5ff` | `#0066a8` | Focus ring, selected clip, dragged cut and its time label |
+
+Done is a tick in the text colour. Red marks failure or deletion. See `docs/design/DESIGN.md` 8.10
+for contrast measurements. A video's colours come from its profile, including `[brand]` and
+`[graphics.params] palette`.
 
 ## Licence
 

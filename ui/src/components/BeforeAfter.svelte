@@ -1,6 +1,11 @@
 <script lang="ts">
+  import { ApiError } from '../lib/api';
+  import { sentence } from '../lib/conversation';
+  import { plainError } from '../lib/plainError';
+  import type { Envelope } from '../lib/types';
   import { app } from '../lib/app.svelte';
   import { fmtTime } from '../lib/runModel';
+  import { stepInSentence, stepName } from '../lib/stepNames';
 
   let {
     take, profile, stage, at, compact = false, onstage,
@@ -27,13 +32,14 @@
   async function pic(url: string): Promise<string> {
     const r = await fetch(url, { credentials: 'same-origin' });
     if (r.ok) return URL.createObjectURL(await r.blob());
-    let env: { error?: { message?: string; fix?: string } } | null = null;
+    let env: Envelope | null = null;
     try {
       env = await r.json();
     } catch {
       /* not an envelope */
     }
-    throw { message: env?.error?.message ?? `No before / after for ${stage} at ${fmtTime(t, true)}.`, fix: env?.error?.fix ?? '' } satisfies Why;
+    const { text, fix } = plainError(new ApiError(r.status, env));
+    throw { message: env?.error ? sentence(text) : `No before / after for ${stepInSentence(stage)} at ${fmtTime(t, true)}.`, fix: env?.error ? sentence(fix) : '' } satisfies Why;
   }
   $effect(() => {
     const b = before;
@@ -55,7 +61,7 @@
     };
   });
   function onerr() {
-    failed = { message: `The ${stage} picture at ${fmtTime(t, true)} could not be shown.`, fix: '' };
+    failed = { message: `The picture of ${stepInSentence(stage)} at ${fmtTime(t, true)} could not be shown.`, fix: '' };
   }
   function key(e: KeyboardEvent) {
     if (e.key === 'ArrowLeft') wipe = Math.max(0, wipe - 5);
@@ -76,7 +82,7 @@
     <div class="stack empty" role="status">
       <div class="why">
         <p class="m">{failed.message}</p>
-        {#if failed.fix}<p class="fix">Fix: <code class="mono">{failed.fix}</code></p>{/if}
+        {#if failed.fix}<p class="fix">{failed.fix}</p>{/if}
         {#if onstage && stage !== 'render'}
           <button class="btn sm" onclick={() => onstage('render')}>Compare with the master instead</button>
         {/if}
@@ -85,10 +91,10 @@
   {:else}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="stack" class:ready={loaded >= 2} onpointerdown={drag} onpointermove={drag}>
-      {#if pics}<img src={pics.after} alt="{stage}: after" onload={() => loaded++} onerror={onerr} />
-      <img class="top" src={pics.before} alt="{stage}: before" style="clip-path: inset(0 {100 - wipe}% 0 0)" onload={() => loaded++} onerror={onerr} />{/if}
+      {#if pics}<img src={pics.after} alt="{stepName(stage)}: after" onload={() => loaded++} onerror={onerr} />
+      <img class="top" src={pics.before} alt="{stepName(stage)}: before" style="clip-path: inset(0 {100 - wipe}% 0 0)" onload={() => loaded++} onerror={onerr} />{/if}
       <div class="bar" style="left:{wipe}%" role="slider" tabindex="0" aria-label="Before / after wipe" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(wipe)} onkeydown={key}><span></span></div>
-      <span class="tag l">Before</span><span class="tag r">After · {stage}</span>
+      <span class="tag l">Before</span><span class="tag r">After · {stepName(stage)}</span>
       {#if loaded < 2}<div class="skeleton cover"></div>{/if}
     </div>
   {/if}
@@ -96,25 +102,24 @@
 
 <style>
   .ba { margin-bottom: 12px; }
-  .stack { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-md); overflow: hidden; background: #05060c; cursor: ew-resize; touch-action: none; user-select: none; }
-  img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; outline: none; opacity: 0; transition: opacity var(--m-base) var(--m-ease); }
+  .stack { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-sm); overflow: hidden; background: var(--c-bg); cursor: ew-resize; touch-action: none; user-select: none; }
+  img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; outline: none; opacity: 0; transition: opacity var(--m-base) var(--ease); }
   .ready img { opacity: 1; }
-  .bar { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
-  .bar span { position: absolute; top: 50%; left: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; background: #fff; box-shadow: var(--e-2); }
+  .bar { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--c-accent); box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
+  .bar span { position: absolute; top: 50%; left: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; background: var(--c-accent); box-shadow: var(--e-pop); }
   .bar::after { content: ''; position: absolute; inset: 0 -14px; }
   /* Touch: a 44 px grip around the line and a 44 px knob. */
   @media (pointer: coarse) {
     .bar { width: 44px; margin-left: -22px; background: transparent; box-shadow: none; }
-    .bar::before { content: ''; position: absolute; top: 0; bottom: 0; left: 21px; width: 2px; background: #fff; box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
+    .bar::before { content: ''; position: absolute; top: 0; bottom: 0; left: 21px; width: 2px; background: var(--c-accent); box-shadow: 0 0 8px rgba(0, 0, 0, 0.6); }
     .bar span { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
   }
-  .tag { position: absolute; top: 8px; font-size: var(--fs-xs); font-weight: 600; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(8, 9, 18, 0.72); color: #fff; }
+  .tag { position: absolute; top: 8px; font-size: var(--fs-sm); font-weight: 600; padding: 2px 8px; border-radius: var(--r-xs); background: rgba(0, 0, 0, 0.72); color: #fff; }
   .tag.l { left: 8px; }
   .tag.r { right: 8px; }
   .cover { position: absolute; inset: 0; border-radius: 0; }
   .empty { display: grid; place-items: center; cursor: default; background: var(--c-raised); }
   .why { max-width: 70%; text-align: center; display: grid; gap: 10px; justify-items: center; }
   .why .m { color: var(--c-text); font-size: var(--fs-sm); margin: 0; }
-  .why .fix { color: var(--c-muted); font-size: var(--fs-xs); margin: 0; }
-  .why code { overflow-wrap: anywhere; }
+  .why .fix { color: var(--c-muted); font-size: var(--fs-sm); margin: 0; }
 </style>

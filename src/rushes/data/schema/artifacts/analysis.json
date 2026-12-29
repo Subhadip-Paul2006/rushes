@@ -99,6 +99,46 @@
           "$ref": "#/$defs/pose",
           "description": "Nose position between eye line and mouth against the frontal midpoint, 0 = level, positive = head down."
         },
+        "eyes_open": {
+          "oneOf": [
+            {"type": "boolean"},
+            {"$ref": "#/$defs/unit"}
+          ],
+          "description": "Optional eye-openness signal from the face engine; true or values at least 0.45 are open."
+        },
+        "mouth_open": {
+          "$ref": "#/$defs/unit",
+          "description": "Optional: how far the mouth is open, 0 closed to 1 (cut.split_edits)."
+        },
+        "eye_open": {
+          "oneOf": [
+            {"type": "boolean"},
+            {"$ref": "#/$defs/unit"}
+          ],
+          "description": "Compatibility spelling for an optional eye-openness signal."
+        },
+        "eye_openness": {
+          "$ref": "#/$defs/unit",
+          "description": "Optional normalised eye-openness signal."
+        },
+        "ear": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional eye-aspect ratio; values at least 0.18 are treated as open."
+        },
+        "blink": {
+          "type": "boolean",
+          "description": "Optional blink classification from the face engine."
+        },
+        "motion": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional normalised motion magnitude; values at most 0.04 are considered settled."
+        },
+        "settled": {
+          "type": "boolean",
+          "description": "Optional face-engine classification that this sample is not mid-motion."
+        },
         "frontal": {
           "type": "boolean"
         },
@@ -231,6 +271,11 @@
           },
           "additionalProperties": false
         },
+        "light": {
+          "type": "array",
+          "description": "Whole-recording camera proxy samples in take seconds, subject Y, background Y, U and V offsets, clipped fraction, face Y, surrounding Y, the lift in stops before highlights clip, eight percentiles (5, 20, 35, 50, 65, 80, 90, 98) of the brightest channel, and setup number (zero when uncertain).",
+          "items": {"type": "array", "items": {"type": "number"}, "minItems": 10, "maxItems": 18}
+        },
         "activity": {
           "type": "array",
           "description": "Screen activity per whole second of the rush: mean absolute luma difference between consecutive samples (each difference belongs to the later sample's second), 0..1.",
@@ -274,6 +319,23 @@
               "score": {
                 "$ref": "#/$defs/unit"
               }
+            },
+            "additionalProperties": false
+          }
+        },
+        "damaged": {
+          "type": "array",
+          "description": "Damaged source frames (black or banded pictures inside a continuous shot): no edit shows them and no picture statistic uses them.",
+          "items": {
+            "type": "object",
+            "required": ["t0", "t1", "frame", "frames", "fps", "kinds"],
+            "properties": {
+              "t0": {"type": "number", "description": "Take time of the first damaged frame, s."},
+              "t1": {"type": "number", "description": "Take time of the first good frame after them, s."},
+              "frame": {"type": "integer", "minimum": 0, "description": "First damaged frame of the rush at fps."},
+              "frames": {"type": "integer", "minimum": 1},
+              "fps": {"type": "number", "exclusiveMinimum": 0, "description": "The rush's own frame rate."},
+              "kinds": {"type": "array", "items": {"enum": ["banded", "black"]}, "minItems": 1}
             },
             "additionalProperties": false
           }

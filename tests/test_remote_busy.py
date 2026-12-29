@@ -241,6 +241,7 @@ def test_503_without_busy_signal_is_plain_unavailable(tmp_path):
             pass
 
         def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))  # drain the body, so the close sends no reset
             out = b'{"error": "disabled"}'
             self.send_response(503)
             self.send_header("Content-Length", str(len(out)))
@@ -257,6 +258,23 @@ def test_503_without_busy_signal_is_plain_unavailable(tmp_path):
     finally:
         s.shutdown()
         s.server_close()
+
+
+def test_error_body_cut_by_a_connection_reset_is_still_classified():
+    """A worker that sends its status and then resets the connection (seen in CI as ConnectionResetError while reading the
+    503 body) must give an EngineError by status code, never a raw socket error that crashes the run."""
+
+    class Reset(io.RawIOBase):
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b) -> int:  # noqa: ANN001
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+    c = rm.Client(rm.RemoteConfig(url="http://127.0.0.1:9", token=TOKEN))
+    e = urllib.error.HTTPError("http://127.0.0.1:9/run", 503, "Service Unavailable", {}, io.BufferedReader(Reset()))
+    err = c._http_error(e, "POST", "/run")
+    assert isinstance(err, EngineError) and err.kind == "unavailable" and not isinstance(err, rm.WorkerBusy)
 
 
 def test_inband_worker_busy_is_worker_busy(setup, ft, tmp_path):
@@ -531,11 +549,13 @@ def _keep_one(setup, ft) -> tuple[Gate, Path]:
 
 
 def test_kept_health_file_is_private_and_stamped(setup, ft):
+    import os
     import stat
 
     _, f = _keep_one(setup, ft)
     doc = json.loads(f.read_text())
-    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows: the user profile folder keeps others out
+        assert stat.S_IMODE(f.stat().st_mode) == 0o600
     assert isinstance(doc["saved_at"], float) and doc["engines"]["busytest/auto"]["version"] == "1"
     assert TOKEN not in f.read_text()
     assert [p.name for p in f.parent.iterdir()] == [f.name]  # no temp file left behind
@@ -822,3 +842,42 @@ def test_busy_mark_lasts_retry_after_with_a_default_and_a_cap(setup, ft, monkeyp
     assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).busy_reason() == "the owner is gaming"
     ft.t += 2
     assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).busy_reason() == ""
+
+
+def test_the_waiting_message_is_gone_once_the_wait_ends(setup, ft, ctx_factory, monkeypatch):
+    """Issue 836: the heartbeat repeated "waiting ...; retry in 300 s" for an hour although nothing was waiting."""
+    from rushes import events
+
+    monkeypatch.setattr(events, "_clock", ft.clock)
+    setup(busy_until=300, retry_after=300)
+    ctx, sink = run_ctx(ctx_factory)
+    select("busytest", ctx).run(REQ, ctx)
+    ft.t += 60
+    ctx.events.heartbeat("busy", 15.0)
+    last = events_of(sink)[-1]
+    assert last["heartbeat"] is True and "waiting" not in last["message"]
+
+
+def test_progress_after_a_wait_takes_the_waiting_message_off_the_screen(setup, ft, ctx_factory):
+    """A view keeps the last message it got: the first progress after the wait sends an empty one."""
+    setup(busy_until=300, retry_after=300)
+    ctx, sink = run_ctx(ctx_factory)
+    select("busytest", ctx).run(REQ, ctx)
+    ctx.events.progress(fraction=0.5, force=True)
+    ctx.events.progress(fraction=0.6, force=True)
+    after = [e for e in events_of(sink) if e["type"] == "progress"][-2:]
+    assert after[0]["message"] == "" and "message" not in after[1]
+
+
+@pytest.mark.parametrize("worker_only", [False, True])
+def test_progress_names_this_machine_after_a_fallback_from_the_worker(setup, ft, ctx_factory, monkeypatch, worker_only):
+    """Issue 836: after the fallback the progress events still carried the worker's lane."""
+    if worker_only:
+        _worker_only_engines(monkeypatch)
+    setup(busy_until=10_000, paths=("/v1/run",))
+    ctx, sink = run_ctx(ctx_factory, **{"busytest.engine": "auto" if worker_only else "busytest/frames",
+                                        "hardware.remote_busy": "fallback"})  # fmt: skip
+    ctx.events.set_lane("remote:fake card")
+    select("busytest", ctx).run(REQ, ctx)
+    ctx.events.progress(fraction=0.5, force=True)
+    assert events_of(sink)[-1]["lane"] == "cpu"

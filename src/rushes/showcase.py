@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import tempfile
@@ -10,10 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import made_facts
 from .contract import RushesError
+from .fonts import INTER_DIR
+from .footage import owed
 from .range_cache import DEFAULT_MAX_GB, RangeCache, default_root
 from .timeline import intro_frame_range, output_fps
-from .util import fhash, jsave
+from .util import fhash, jload, put_in_place, restore_replaced
+from .util import link_into_place as _copy_file
 
 LABEL_HOLD = 0.8
 TRANSITION = 0.25
@@ -40,6 +43,8 @@ _STAGES = (
     "broll",
     "graphics",
     "chapterstrip",
+    "scenes",
+    "spokentype",
     "sfx",
 )
 
@@ -64,7 +69,19 @@ LAYERS: tuple[Layer, ...] = (
         "graphics",
         "Graphics + B-roll",
         _switches(
-            "cut", "audio", "captions", "moves", "matte", "skin", "bokeh", "camoverlay", "broll", "graphics", "chapterstrip"
+            "cut",
+            "audio",
+            "captions",
+            "moves",
+            "matte",
+            "skin",
+            "bokeh",
+            "camoverlay",
+            "broll",
+            "graphics",
+            "chapterstrip",
+            "scenes",
+            "spokentype",
         ),
     ),
     Layer("soundscape", "Soundscape (SFX + music + ambience)", _switches(*_STAGES)),
@@ -137,7 +154,7 @@ def layers_for(profile_dict: dict[str, Any], requested: list[str] | tuple[str, .
 
 def _json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text())
+        return jload(path)
     except (OSError, ValueError):
         return {}
 
@@ -156,7 +173,7 @@ def _ass_seconds(value: str) -> float:
 def _ass_events(path: Path) -> list[float]:
     out: list[float] = []
     try:
-        lines = path.read_text(errors="replace").splitlines()
+        lines = path.read_text(errors="replace", encoding="utf-8").splitlines()
     except OSError:
         return out
     for line in lines:
@@ -317,7 +334,9 @@ def _check_qa(run: Path) -> None:
 def _profile(run: Path) -> dict[str, Any]:
     state = _json(run / "state.json")
     if isinstance(state.get("profile_values"), dict):
-        return state["profile_values"]
+        from .profiles import recorded  # noqa: PLC0415
+
+        return recorded(state["profile_values"])
     name = state.get("profile")
     if not isinstance(name, str) or not name:
         raise RushesError("usage", "state.json does not name the run profile", fix="pass a finished Rushes run folder")
@@ -338,17 +357,6 @@ def _run_digest(run: Path) -> str:
     files += [p for p in sorted((run / "work").rglob("*")) if p.is_file() and p.suffix in (".json", ".ass")]
     files += [run / "out" / "master.json", run / "out" / "qa.json"]
     return fhash(files)
-
-
-def _copy_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-    tmp.unlink(missing_ok=True)
-    try:
-        os.link(src, tmp)
-    except OSError:
-        shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
 
 
 def _copy_run(src: Path, dst: Path) -> None:
@@ -413,6 +421,7 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
     from .pipeline import Ctx, mezzanine_writer  # noqa: PLC0415
     from .profiles import Profile  # noqa: PLC0415
     from .render.compose import trim_audio  # noqa: PLC0415
+    from .stages.picture import load_plan  # noqa: PLC0415
     from .stages.render import window_path  # noqa: PLC0415
 
     run, out = Path(run_dir), Path(out)
@@ -430,7 +439,7 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
         ctx = Ctx(take=take, outdir=copy, profile=profile, apply_take_profile=False)
         ing = read_artifact(ctx.w("ingest.json"), "ingest")
         edl = read_artifact(ctx.w("edl.json"), "edl")
-        plan = read_artifact(ctx.w("picture.json"), "picture")
+        plan = load_plan(ctx.w("picture.json"), ctx.profile)
         fps = output_fps(edl, ing)
         content_range = (round(window.start * fps), round(window.end * fps))
         frame_range: tuple[int, int] | None = (
@@ -480,7 +489,7 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
                     }
                 ],
             }
-            plan = {**plan, "pre": []}
+            plan = {**plan, "pre": [], "exposure": {}}
             ctx.w("moves.json").unlink(missing_ok=True)
             ctx.w("redact.json").unlink(missing_ok=True)
             raw_audio = ctx.w("voice.wav")
@@ -504,9 +513,10 @@ def _ass_label(path: Path, label: str, width: int, height: int, duration: float)
         f"PlayResX: {width}\nPlayResY: {height}\n"
         "[V4+ Styles]\n"
         "Format: Name,Fontname,Fontsize,PrimaryColour,BackColour,Bold,Alignment,MarginL,MarginR,MarginV,BorderStyle,Outline,Shadow\n"
-        f"Style: Label,Arial,{max(20, height // 28)},&H00FFFFFF,&H80000000,-1,7,28,28,28,3,1,0\n"
+        f"Style: Label,Inter,{max(20, height // 28)},&H00FFFFFF,&H80000000,-1,7,28,28,28,3,1,0\n"
         "[Events]\nFormat: Layer, Start, End, Style, Text\n"
-        f"Dialogue: 0,0:00:00.00,{stamp},Label,{safe}\n"
+        f"Dialogue: 0,0:00:00.00,{stamp},Label,{safe}\n",
+        encoding="utf-8",
     )
 
 
@@ -517,10 +527,11 @@ def assemble(clips: list[Path], labels: list[str], out: Path) -> Path:
     from .hardware import ENCODERS, EncoderChoice  # noqa: PLC0415
     from .media import probe, video_stream  # noqa: PLC0415
     from .render import ff  # noqa: PLC0415
-    from .render.compose import _esc  # noqa: PLC0415
+    from .render.compose import ass_filter  # noqa: PLC0415
 
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    restore_replaced(out.parent, below=False)
     durations: list[float] = []
     filters: list[str] = []
     cmd = ["ffmpeg", "-v", "error", "-y"]
@@ -532,7 +543,7 @@ def assemble(clips: list[Path], labels: list[str], out: Path) -> Path:
         ass = out.parent / f".{out.stem}-label-{i}.ass"
         _ass_label(ass, label, int(stream.get("width") or 1920), int(stream.get("height") or 1080), duration)
         cmd += ["-i", str(clip)]
-        filters.append(f"[{i}:v]tpad=start_mode=clone:start_duration={LABEL_HOLD},ass='{_esc(ass)}'[lv{i}]")
+        filters.append(f"[{i}:v]tpad=start_mode=clone:start_duration={LABEL_HOLD},{ass_filter(ass, str(INTER_DIR))}[lv{i}]")
         filters.append(f"[{i}:a]aresample=48000,adelay={round(LABEL_HOLD * 1000)}:all=1[la{i}]")
     video, audio = "lv0", "la0"
     elapsed = durations[0]
@@ -552,8 +563,7 @@ def assemble(clips: list[Path], labels: list[str], out: Path) -> Path:
         "-map",
         f"[{audio}]",
         *choice.cargs,
-        "-c:a",
-        "aac",
+        *ff.AAC,
         "-movflags",
         "+faststart",
         str(tmp),
@@ -564,7 +574,7 @@ def assemble(clips: list[Path], labels: list[str], out: Path) -> Path:
     if result.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise RushesError("stage_failed", f"showcase assembly failed: {result.stderr[-1000:]}", stage="render")
-    os.replace(tmp, out)
+    put_in_place(tmp, out)
     return out
 
 
@@ -594,6 +604,7 @@ def build_showcase(
                     f"refusing showcase --out inside a run's out/ folder: {target}",
                     fix="write the showcase outside every run folder, or omit --out for the safe showcase.mp4 default",
                 )
+    new = owed.new_name(target)
     windows = pick_windows(run, layers, length)
     clips_dir = run / "work" / "showcase"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -624,12 +635,24 @@ def build_showcase(
                 "cache_hit": hit,
             }
         )
-    assemble(clips, [layer.label for layer in layers], target)
+    shown = owed.of_run(run, owed.recorded(run))
+    owed.refuse_unknown(shown)
+    said = bool(owed.lines(shown))
     manifest = {
         "schema": "rushes.showcase/1",
         "file": str(target),
         "requested_length": int(length),
         "layers": records,
+        **({"credits_file": str(owed.beside(target))} if said else {}),
+        **({"sources_shown": shown} if shown else {}),
     }
-    jsave(target.with_suffix(".json"), manifest)
+    made = made_facts.finished(run / "out" / "master.mp4") or made_facts.Facts(unsure=["nobody noted what went into it"])
+    try:
+        assemble(clips, [layer.label for layer in layers], new)
+        if made.generated is not False:  # a reel without a list counts as the person's own
+            manifest |= {"sources_shown": shown, "generated": made.record(new)}
+        with owed.goes_along(target, shown, manifest):
+            put_in_place(new, target)
+    finally:
+        new.unlink(missing_ok=True)
     return manifest

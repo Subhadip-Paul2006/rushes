@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from scipy import signal
 
-from .dsp import STEP_S, ballistics, ctrl, integrated_loudness, momentary, rms_env_db, step_of, to_samples, undb
+from ..cache import read_text_shared
+from .dsp import STEP_S, ballistics, close_out, ctrl, integrated_loudness, momentary, rms_env_db, step_of, to_samples, undb
 
 SPEECH_PAD = 0.1  # s: chain.SPEECH_PAD, how far speech activity widens each word (chain imports this module's users)
 
@@ -31,6 +33,8 @@ MOODS = ("calm", "warm", "upbeat", "focus")
 _NEAR = {"calm": {"warm", "focus"}, "warm": {"calm", "upbeat"}, "upbeat": {"warm"}, "focus": {"calm"}}
 # section -> (preferred mood when sound.music_mood = "auto", tempo range in bpm)
 SECTION_WANT = {"intro": ("upbeat", (95.0, 125.0)), "body": ("calm", (60.0, 95.0)), "outro": ("warm", (70.0, 100.0))}
+# what a person reads for a section (#460): "body" is the main section of the video, not the speaker's body
+SECTION_SAY = {"intro": "the intro", "body": "the main section", "outro": "the outro"}
 CONTINUITY = 1.0  # score bonus for keeping the body's track in the intro / outro
 NONE_SCORE = 0.25  # "none" is always a candidate; it wins only when no track fits at all
 MIN_GAP = 0.5  # s: a section change needs a word gap at least this long
@@ -41,26 +45,65 @@ ROOMTONE_MAX_GAIN = 12.0  # dB: the most the take's own room tone may be raised 
 ROOMTONE_MIN_POOL = 1.0  # s: less unique room tone than this loops with an audible cycle: the pack's air instead
 AMBIENCE_DUCK_DB = 24.0  # fully under speech; the top of the documented normal voice-to-bed margin
 
+MOMENT_SOUNDS = {
+    "impact": "click-soft",
+    "hit": "click-soft",
+    "fail": "whoosh-low",
+    "win": "pop-soft",
+    "reveal": "whoosh-soft",
+    "scene-change": "swish-soft",
+    "laughter": "pop-soft",
+}
 SFX_STYLES = {
     "subtle": {
         "cap": 4,
         "under_db": 16.0,
-        "kinds": {"graphic": "whoosh-soft", "transition": "swish-soft", "punch-in": "click-soft"},
+        "kinds": {
+            **MOMENT_SOUNDS,
+            "graphic": "whoosh-soft",
+            "transition": "swish-soft",
+            "punch-in": "click-soft",
+            "punchline": "pop-soft",
+        },
     },
     "energetic": {
         "cap": 8,
         "under_db": 11.0,
         "kinds": {
+            **MOMENT_SOUNDS,
             "graphic": "whoosh-soft",
             "transition": "swish-soft",
             "punch-in": "click-soft",
             "push-in": "whoosh-low",
             "ken-burns": "whoosh-low",
+            "punchline": "pop-soft",
         },
     },
 }
-PRIORITY = {"graphic": 0, "transition": 1, "punch-in": 2, "push-in": 3, "ken-burns": 3}
+PRIORITY = {
+    **dict.fromkeys(MOMENT_SOUNDS, 1),
+    "graphic": 0,
+    "transition": 1,
+    "punchline": 1,
+    "punch-in": 2,
+    "push-in": 3,
+    "ken-burns": 3,
+}
 SFX_SPACING = 1.5  # s: two SFX never closer than this
+# sound.sfx_density: (SFX per minute, minimum gap in s). sparse is None: sound.sfx_max_per_min (or the style's cap)
+# and SFX_SPACING, the limits from before the presets.
+SFX_DENSITY: dict[str, tuple[int, float] | None] = {"sparse": None, "lively": (6, 1.0), "energetic": (12, 0.6)}
+# What a sound-effect generator is asked for in place of each pack sound (sound.sfx_source, rushes.generate.sound).
+SFX_PROMPTS = {
+    "whoosh-soft": "a soft whoosh",
+    "swish-soft": "a soft swish",
+    "click-soft": "a soft click",
+    "pop-soft": "a soft pop",
+    "whoosh-low": "a low, deep whoosh",
+}
+SFX_SLIDE_S = 0.3  # s: a sound may move this far from its picture event to stay clear of speech
+SFX_SPEECH_GUARD_S = 0.05  # s: and keeps this far from a word on either side (also the room a generated sound leaves)
+SFX_FIT_MIN_S = 0.08  # s: no shorter sound is generated to fit a pause (a pause shorter than this keeps the pack length)
 WINDOW_S = 60.0
 
 
@@ -145,21 +188,41 @@ def licence_problem(meta: dict | None, allowed_plugins: set[str] | frozenset[str
     return None
 
 
+FOLDER_KEYS = ("licence", "source", "author", "terms")  # what a folder's licence.json gives each file under it
+
+
 def read_asset(
-    path: Path, origin: str, allowed_plugins: set[str] | frozenset[str] = frozenset(), kind: str | None = None
+    path: Path,
+    origin: str,
+    allowed_plugins: set[str] | frozenset[str] = frozenset(),
+    kind: str | None = None,
+    root: Path | None = None,
+    table: dict[str, dict] | None = None,
 ) -> Asset:
+    """``root``: the library folder, whose ``licence.json`` files cover the audio under them (``audio.library``);
+    ``table``: its tag table (relative file -> row), when it has one: then an untagged file is refused."""
+    from . import library  # noqa: PLC0415 - library imports this module
+
     path = Path(path)
     lf = licence_file(path)
     meta: dict | None = None
     problem = None
     if lf.exists():
         try:
-            meta = json.loads(lf.read_text())
+            meta = json.loads(read_text_shared(lf))
             if not isinstance(meta, dict):
                 meta, problem = None, f"{lf.name} is not a JSON object"
         except ValueError as e:
             problem = f"{lf.name} is not valid JSON ({e})"
+    elif root is not None and (doc := library.folder_licence(path, root)) is not None:
+        problem = doc.get("problem")
+        meta = None if problem else {k: doc[k] for k in FOLDER_KEYS if k in doc}
     problem = problem or licence_problem(meta, allowed_plugins)
+    if table is not None and root is not None:
+        row = table.get(path.resolve().relative_to(Path(root).resolve()).as_posix())
+        problem = problem or library.untagged(row)
+        if row and not problem:
+            meta = (meta or {}) | library.table_meta(row)  # the table is the creator's: its tags win
     want = str((meta or {}).get("sha256") or "")
     if not problem and want and Asset("", path, "music", origin).sha256() != want.lower():
         problem = (
@@ -179,8 +242,17 @@ def slug(s: str) -> str:
 def scan(folder: Path | None, origin: str, allowed_plugins: set[str] | frozenset[str] = frozenset()) -> list[Asset]:
     if folder is None or not Path(folder).is_dir():
         return []
+    from .library import read_table  # noqa: PLC0415 - library imports this module
+
     files = sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in AUDIO_EXT and p.is_file())
-    return [read_asset(p, origin, allowed_plugins) for p in files]
+    table = read_table(Path(folder))
+    assets = [read_asset(p, origin, allowed_plugins, root=Path(folder), table=table) for p in files]
+    # Keep existing profile selectors for unique names. Include the extension for alternate formats.
+    counts = Counter(a.id for a in assets)
+    for asset in assets:
+        if counts[asset.id] > 1:
+            asset.id = asset.path.relative_to(folder).as_posix()
+    return assets
 
 
 def catalogue(pack: Path, library: Path | None, allowed_plugins: set[str] | frozenset[str] = frozenset()) -> list[Asset]:
@@ -260,6 +332,45 @@ def sections(
 
 
 # ------------------------------------------------------------------------------------------------ choosing tracks
+def say_section(name: str) -> str:
+    """A section as a person reads it: "the main section", not "the body"."""
+    return SECTION_SAY.get(name, f"the {name}")
+
+
+def _pace(words: Words | None, t0: float, t1: float) -> int | None:
+    """Words a minute spoken in ``[t0, t1)`` (output time), None without words there."""
+    n = sum(1 for w in words or [] if t0 <= float(w[0]) < t1)
+    return round(n / ((t1 - t0) / 60.0)) if n and t1 > t0 else None
+
+
+def mood_tempo(mood: str) -> tuple[float, float]:
+    """The tempo range of a mood (``library.MOOD_BANDS``)."""
+    from .library import MOOD_BANDS  # noqa: PLC0415 - library imports this module
+
+    return next(((lo, hi) for name, lo, hi in MOOD_BANDS if name == mood), (0.0, 999.0))
+
+
+def _range(lo: float, hi: float) -> str:
+    return f"range from {lo:g} up" if hi >= 999 else f"range up to {hi:g}" if lo <= 0 else f"{lo:g}-{hi:g} range"
+
+
+def _why(a: Asset, want: str, tempo: tuple[float, float], mood: str, pace: int | None) -> list[str]:
+    """Why a track fits a section, from what the choice weighed: its mood against the one wanted (and where that came
+    from), its tempo against the section's range, and the take's speech pace under it. No word said twice."""
+    lo, hi = tempo
+    track = f"{a.mood} track" if a.mood == want else f"{a.mood} track, the nearest to {want}" if a.mood else "a track"
+    if a.bpm is None:
+        bits = [f"{track}, tempo unknown"]
+    else:
+        fit = "inside" if lo <= a.bpm <= hi else "outside"
+        bits = [f"{track} at {a.bpm:g} bpm, {fit} the {_range(lo, hi)}"]
+    if pace:
+        bits.append(f"under speech at {pace} words a minute")
+    if mood != "auto":
+        bits.append("as sound.music_mood asks")
+    return bits
+
+
 def score(a: Asset, mood: str | None, tempo: tuple[float, float]) -> float:
     s = 0.0
     if mood and a.mood:
@@ -275,9 +386,15 @@ def score(a: Asset, mood: str | None, tempo: tuple[float, float]) -> float:
 
 
 def choose(
-    tracks: list[Asset], secs: list[dict], mood: str = "auto", forced: str | None = None, where: str = "all"
+    tracks: list[Asset],
+    secs: list[dict],
+    mood: str = "auto",
+    forced: str | None = None,
+    where: str = "all",
+    words: Words | None = None,
 ) -> list[dict]:
-    """One decision per section: candidates (every licensed music track and "none") with scores, the choice, why.
+    """One decision per section: candidates (every licensed music track and "none") with scores, the choice, why
+    (``words``, output time: the speech pace under the section is part of the why).
     The body is chosen first; the intro and outro get a continuity bonus toward the body's track. ``forced``: a track
     id for every section (``sound.music``), used even when unlicensed (the qa gate then refuses the master).
     ``where = "bookends"``: the body gets none (music under the intro and outro only; an edit with no intro or outro
@@ -290,7 +407,9 @@ def choose(
     for i in order:
         s = secs[i]
         want, tempo = SECTION_WANT[s["name"]]
-        m = want if mood == "auto" else mood
+        m = want
+        if mood != "auto":  # what a person asks for: the tempo range is that mood's too, not the section's
+            m, tempo = mood, mood_tempo(mood)
         if mood == "auto" and s["name"] == "body":
             m = "calm"
         cands = []
@@ -303,7 +422,7 @@ def choose(
         cands.append({"id": "none", "score": NONE_SCORE, "mood": None, "bpm": None})
         if where == "bookends" and s["name"] == "body":
             chosen = None
-            why = "sound.music_where = bookends: no music under the body" + (
+            why = "sound.music_where = bookends: no music under the main section" + (
                 "" if len(secs) > 1 else " (no intro or outro: under 60 s or no word gap to end them in)"
             )
             conf = 1.0
@@ -320,10 +439,9 @@ def choose(
             if chosen is None:
                 why = "no licensed track fits (none is always allowed)"
             else:
-                a = by_id[chosen]
-                bits = [f"mood {a.mood or '?'} for a {m} {s['name']}", f"{a.bpm:g} bpm" if a.bpm else "tempo unknown"]
+                bits = _why(by_id[chosen], m, tempo, mood, _pace(words, float(s["t0"]), float(s["t1"])))
                 if body_id == chosen and s["name"] != "body":
-                    bits.append("same track as the body")
+                    bits.append(f"kept from {say_section('body')}")
                 why = ", ".join(bits)
         picks[i] = {
             "section": s["name"],
@@ -343,18 +461,23 @@ def choose(
 
 
 # ------------------------------------------------------------------------------------------------ beats
-def beat_grid(y: np.ndarray, sr: int, lo_bpm: float = 60.0, hi_bpm: float = 180.0) -> tuple[float, float] | None:
-    """(bpm, first beat in s) by a small onset tracker: spectral-flux onset envelope, autocorrelation tempo (parabolic
-    peak), comb phase. None when nothing periodic is found."""
+def onset_envelope(y: np.ndarray, sr: int, hop: int = 512) -> np.ndarray:
+    """Spectral-flux onset strength per hop (frame k: around sample ``(k + 1) * hop + 1024 - hop``), local mean removed."""
     x = y.mean(1) if y.ndim > 1 else y
-    hop = 512
-    if len(x) < sr * 4:
-        return None
     _, _, z = signal.stft(x, sr, nperseg=2048, noverlap=2048 - hop, boundary=None, padded=False)
     mag = np.log1p(100 * np.abs(z))
     flux = np.maximum(0.0, np.diff(mag, axis=1)).sum(0)
     flux = flux - np.convolve(flux, np.ones(16) / 16, mode="same")
-    flux = np.maximum(flux, 0)
+    return np.maximum(flux, 0)
+
+
+def beat_grid(y: np.ndarray, sr: int, lo_bpm: float = 60.0, hi_bpm: float = 180.0) -> tuple[float, float] | None:
+    """(bpm, first beat in s) by a small onset tracker: spectral-flux onset envelope, autocorrelation tempo (parabolic
+    peak), comb phase. None when nothing periodic is found."""
+    hop = 512
+    if len(y) < sr * 4:
+        return None
+    flux = onset_envelope(y, sr, hop)
     if not flux.any():
         return None
     fr = sr / hop
@@ -460,16 +583,20 @@ def music_bed(
     hold: float,
     beat_align: bool = False,
     pad: float = SPEECH_PAD,
+    start_s: float = 0.0,
+    head_s: float | None = None,
+    ref: float | None = None,
 ) -> tuple[np.ndarray, dict]:
     """The stereo bed ``(n, 2)``: each section's track looped, levelled to ``gap_db`` under the voice's integrated
     loudness, equal-power crossfades inside the word gaps at section changes (consecutive sections with one track
     play on), head fade ending at the first word, tail fade after the last; ducked ``under_db - gap_db`` while the
     voice speaks (``duck_env``; ``hold`` is the real pause between words: ``act`` was widened by ``pad`` each side). With ``beat_align`` the incoming track starts on the phase that puts one of its beats
-    on the crossfade centre."""
+    on the crossfade centre. ``start_s``: where in its track the first music starts; ``head_s``: the length of the head
+    fade (None: up to the first word). ``ref``: the loudness to sit under instead of the voice's (an edit without speech)."""
     n = len(voice)
     runtime = n / sr
     bed = np.zeros((n, 2), np.float32)
-    iv = integrated_loudness(voice, sr)
+    iv = integrated_loudness(voice, sr) if ref is None else ref
     want = iv - gap_db
     # runs of sections that share a track
     runs: list[dict] = []
@@ -499,7 +626,9 @@ def music_bed(
         if r["chosen"] not in gains:
             gains[r["chosen"]] = want - integrated_loudness(_loop_to(y, max(len(y), round(0.5 * sr))), sr)
         s0, s1 = round(a * sr), min(n, round(b * sr))
-        off = 0
+        off = round(start_s * sr) % max(1, len(y)) if i == 0 else 0
+        if off:
+            rec["start_s"] = round(off / sr, 4)
         if beat_align and fin:
             bt = beats_of(assets[r["chosen"]], y, sr)
             if bt:
@@ -521,13 +650,10 @@ def music_bed(
     # the head fade ends at the first word, the tail fade starts after the last (from the words themselves: an edit
     # that opens or closes on a word has no gap there)
     first = min((float(a) for a, _ in words), default=1.5)
-    last = max((float(b) for _, b in words), default=runtime - 1.5)
-    head = (0.0, max(0.2, min(XFADE_MAX, first)))
-    tail0 = max(last, runtime - 3.0)
-    tail = (min(tail0, runtime - 0.2), runtime)
-    kh, kt = round(head[1] * sr), round((tail[1] - tail[0]) * sr)
+    head = (0.0, max(0.2, min(XFADE_MAX, first)) if head_s is None else head_s)
+    kh = min(n, round(head[1] * sr))  # an edit can be shorter than the fade
     bed[:kh] *= _ramp(kh, True)[:, None] ** 2
-    bed[n - kt :] *= _ramp(kt, False)[:, None] ** 2
+    tail = close_out(bed, sr, words)
     info["fades"] = [  # the head and tail fades only where music plays
         *([{"kind": "in", "t0": head[0], "t1": round(head[1], 4)}] if runs and runs[0]["chosen"] else []),
         *info["fades"],
@@ -540,6 +666,72 @@ def music_bed(
     return bed, info
 
 
+# ------------------------------------------------------------------------------------------------ the dip before the peak
+DIP_S = 1.5  # s: the bed is down over this long before the top-salience moment (the rule: 1-2 s)
+DIP_FADE = 0.25  # s: it goes down over this, ending DIP_S before the moment
+DIP_RELEASE = 0.5  # s: and comes back over this once the moment lands (recovered well within 1 s)
+DIP_REF_S = 3.0  # s: the measurement compares the dip with this long before it
+DIP_MIN_SALIENCE = 0.5  # the top sentence needs at least this salience to be a moment worth a dip
+
+
+def peak_moment(sentences: list[dict], salience: list[dict] | None, pieces: list[dict]) -> dict | None:
+    """The top-salience kept sentence (``work/salience.json``; ties: the earlier) with its start in output time:
+    ``{sid, t, score, reason}``; None without salience, without a kept sentence or under ``DIP_MIN_SALIENCE``."""
+    from ..timeline import from_dicts, to_output  # noqa: PLC0415
+
+    ps = from_dicts(pieces)
+    sal = {int(r["id"]): r for r in salience or []}
+    best: dict | None = None
+    for s in sorted(sentences or [], key=lambda s: float(s["t0"])):
+        r = sal.get(int(s["id"]))
+        if r is None or float(r.get("score") or 0.0) < DIP_MIN_SALIENCE:
+            continue
+        t = to_output(ps, float(s["t0"]))
+        if t is None:  # cut from the edit
+            continue
+        if best is None or float(r["score"]) > best["score"]:
+            best = {"sid": int(s["id"]), "t": round(t, 4), "score": float(r["score"]), "reason": str(r.get("reason") or "")}
+    return best
+
+
+def _median_db(x: np.ndarray, sr: int, a: float, b: float) -> float | None:
+    """The median 50 ms RMS level of ``x`` (mono) over [a, b]; None when the span holds no whole block."""
+    w = round(0.05 * sr)
+    seg = x[max(0, round(a * sr)) : max(0, round(b * sr))]
+    k = len(seg) // w
+    if k == 0:
+        return None
+    return float(np.median(10 * np.log10(np.mean(seg[: k * w].astype(np.float64).reshape(k, w) ** 2, 1) + 1e-20)))
+
+
+def dip_measure(bed: np.ndarray, sr: int, t: float) -> dict:
+    """What the bed did around the moment at ``t`` (median 50 ms levels): ``measured_db``, how much lower it sat in the
+    ``DIP_S`` before ``t`` than in the ``DIP_REF_S`` before that; ``recovered_db``, its level 1-2 s after ``t`` against
+    that reference (0: fully back; speech under the moment ducks it, so it is a fact, not a target)."""
+    x = bed.mean(1) if bed.ndim > 1 else bed
+    ref = _median_db(x, sr, t - DIP_S - DIP_REF_S, t - DIP_S)
+    dip = _median_db(x, sr, t - DIP_S, t)
+    after = _median_db(x, sr, t + 1.0, t + 2.0)
+    return {
+        "measured_db": None if ref is None or dip is None else round(ref - dip, 2),
+        "recovered_db": None if ref is None or after is None else round(after - ref, 2),
+    }
+
+
+def peak_dip(bed: np.ndarray, sr: int, t: float, db: float) -> tuple[np.ndarray, dict]:
+    """The bed ``db`` lower over the ``DIP_S`` before the moment at ``t`` (going down over ``DIP_FADE`` before that,
+    back over ``DIP_RELEASE`` after ``t``), then measured (``dip_measure``). ``db`` 0 leaves the bed as it is."""
+    out = bed
+    if db > 0:
+        n = len(bed)
+        s = np.arange(n) / sr
+        down = np.clip((s - (t - DIP_S - DIP_FADE)) / DIP_FADE, 0.0, 1.0)
+        up = np.clip((t + DIP_RELEASE - s) / DIP_RELEASE, 0.0, 1.0)
+        g = undb(-db * np.minimum(down, up)).astype(np.float32)
+        out = (bed * (g[:, None] if bed.ndim > 1 else g)).astype(np.float32)
+    return out, {"t": round(float(t), 4), "db": float(db), "s": DIP_S, **dip_measure(out, sr, t)}
+
+
 def rms_db(y: np.ndarray) -> float:
     p = float(np.mean(np.asarray(y, np.float64) ** 2))
     return 10 * np.log10(p + 1e-20)
@@ -549,10 +741,11 @@ def ambience_bed(
     mode: str,
     voice: np.ndarray,
     sr: int,
-    words: Words,
+    words: Words | None,
     level_db: float,
     pack_ambience: np.ndarray | None,
     *,
+    exclude: Words | None = None,
     attack: float = 0.05,
     release: float = 0.05,
     hold: float = 0.0,
@@ -569,7 +762,7 @@ def ambience_bed(
     if mode in ("auto", "roomtone"):
         pool: dict = {}
         seed = int(hashlib.sha256(np.ascontiguousarray(voice[::997]).tobytes()).hexdigest()[:8], 16)  # the take's own
-        rt = room_tone(voice, sr, words or None, seconds=n / sr, seed=seed, info=pool)
+        rt = room_tone(voice, sr, words or None, seconds=n / sr, seed=seed, info=pool, exclude=exclude)
         lv = rms_db(rt) if rt.any() else -120.0
         gain = level_db - lv
         info |= {"roomtone_dbfs": round(lv, 1), "roomtone_gain_db": round(gain, 1), "roomtone_pool_s": pool.get("unique_s", 0.0)}
@@ -613,15 +806,24 @@ def ambience_bed(
 
 
 # ------------------------------------------------------------------------------------------------ sfx
+def sfx_limits(density: str, cap: int) -> tuple[int, float]:
+    """``(per minute, minimum gap s)`` for ``sound.sfx_density``; ``cap`` is sparse's (``sound.sfx_max_per_min`` or
+    the style's)."""
+    preset = SFX_DENSITY.get(density)
+    return (cap, SFX_SPACING) if preset is None else preset
+
+
 def sfx_candidates(
     graphics: list[dict],
     transitions: list[dict],
     moves: list[dict],
     style: str,
     on: set[str] | None = None,
+    jokes: list[dict] | None = None,
 ) -> list[dict]:
-    """Picture events that may carry a sound: graphic entrances, screen transitions (camera overlay entrances) and
-    moves, each ``{kind, t, ref}`` in output time. Plain cuts are never events."""
+    """Events that may carry a sound: graphic entrances, screen transitions (camera overlay entrances) and moves on the
+    picture, and punchlines in what is said (``jokes``: ``{t, ref, reason}``, ``t`` the end of the line), each
+    ``{kind, t, ref}`` in output time (a punchline with its ``reason``). Plain cuts are never events."""
     kinds = SFX_STYLES.get(style, {}).get("kinds", {})
     on = {"graphics", "transitions", "moves"} if on is None else on
     ev = []
@@ -636,8 +838,11 @@ def sfx_candidates(
     if "moves" in on:
         for m in moves:
             k = str(m.get("kind", ""))
-            if k in PRIORITY:
+            if k in PRIORITY and not m.get("flow"):  # the flow's slow continuous motion never carries a sound
                 ev.append({"kind": k, "t": float(m["out0"]), "ref": str(m.get("id", ""))})
+    if "jokes" in on:
+        for j in jokes or []:
+            ev.append({"kind": "punchline", "t": float(j["t"]), "ref": str(j["ref"]), "reason": str(j["reason"])})
     return sorted((e for e in ev if e["kind"] in kinds), key=lambda e: (e["t"], PRIORITY[e["kind"]], e["ref"]))
 
 
@@ -663,23 +868,130 @@ def cap_events(
     return sorted(kept, key=lambda e: e["t"]), dropped
 
 
+def accent_peak(y: np.ndarray, sr: int) -> int:
+    """Centre of the loudest 10 ms, ignoring isolated sample spikes in a sweep."""
+    return int(np.argmax(rms_env_db(y, max(1, round(sr * 0.01)))))
+
+
+def pause_at(
+    t: float, words: list[tuple[float, float]], end: float, guard: float = SFX_SPEECH_GUARD_S
+) -> tuple[float, float] | None:
+    """The pause around output time ``t`` between the words (``(t0, t1)``, output time), less ``guard`` on each side
+    that borders a word; ``(0, end)`` without words; None when ``t`` is inside a word or the pause is used up."""
+    if any(a <= t < b for a, b in words):
+        return None
+    lo = max((b + guard for _a, b in words if b <= t), default=0.0)
+    hi = min((a - guard for a, _b in words if a > t), default=end)
+    return (lo, hi) if hi > lo else None
+
+
+def sound_on_speech(
+    t: float, y: np.ndarray, sr: int, words: list[tuple[float, float]], guard: float = SFX_SPEECH_GUARD_S
+) -> bool:
+    """Whether ``y`` placed peaking on ``t`` (``mix_sfx``) plays under a word or within ``guard`` of one
+    (the same test ``clear_of_speech`` applies)."""
+    a, b = sfx_span(t, y, sr)
+    return any(w0 - guard < b and a < w1 + guard for w0, w1 in words)
+
+
+def fit_length(
+    t: float, native_s: float, words: list[tuple[float, float]], end: float
+) -> tuple[float, tuple[float, float] | None]:
+    """The length to generate for a sound on ``t`` whose pack sound is ``native_s`` long: the pack length, or the room
+    in the pause around ``t`` (``pause_at``) when that is shorter and at least ``SFX_FIT_MIN_S``; with the pause to fit
+    (None: no pause to fit)."""
+    gap = pause_at(t, words, end)
+    if gap is None or not words:
+        return native_s, None
+    room = gap[1] - gap[0]
+    if room >= native_s:
+        return native_s, gap
+    return (room, gap) if room >= SFX_FIT_MIN_S else (native_s, None)
+
+
+def place_in(t: float, y: np.ndarray, sr: int, gap: tuple[float, float]) -> float:
+    """The event time for ``y`` (peaking on it, ``mix_sfx``) nearest ``t`` that keeps the whole sound inside ``gap``."""
+    y = y.mean(1) if y.ndim > 1 else y
+    lead = accent_peak(y, sr) / sr
+    start = min(max(t - lead, gap[0]), gap[1] - len(y) / sr)
+    return start + lead
+
+
+def sfx_span(t: float, y: np.ndarray, sr: int) -> tuple[float, float]:
+    """Output time the sound ``y`` (peaking on its event at ``t``, ``mix_sfx``) occupies."""
+    y = y.mean(1) if y.ndim > 1 else y
+    a = t - accent_peak(y, sr) / sr
+    return a, a + len(y) / sr
+
+
+def clear_of_speech(
+    placed: list[dict],
+    sounds: dict[str, np.ndarray],
+    sr: int,
+    words: list[tuple[float, float]],
+    end: float,
+    slide: float = SFX_SLIDE_S,
+    guard: float = SFX_SPEECH_GUARD_S,
+) -> tuple[list[dict], list[dict]]:
+    """Keep every sound off the dialogue: a sound whose span (``sfx_span``) touches a word (``words``, output-time
+    ``(t0, t1)``, padded by ``guard``) moves to the nearest time within ``slide`` of its event where it lands in a pause,
+    else it is dropped with the reason, as is one that would run past the edit's audio (``end``) or start before it.
+    Returns (kept, each with ``t`` moved and ``moved_s`` when it moved; dropped)."""
+    busy = sorted((a - guard, b + guard) for a, b in words)
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for e in placed:
+        y = np.asarray(sounds[e["asset"]], np.float32)
+        a0, b0 = sfx_span(float(e["t"]), y, sr)
+        length, lead = b0 - a0, float(e["t"]) - a0
+
+        def clear(a: float, length: float = length) -> bool:
+            # 1 us slack: a sound fitted flush to a pause (``fit_length``, ``place_in``) is whole samples long
+            return a >= -1e-6 and a + length <= end + 1e-6 and not any(x < a + length - 1e-6 and a + 1e-6 < y_ for x, y_ in busy)
+
+        limit = 0.0 if e["kind"] in MOMENT_SOUNDS else slide
+        starts = [a0] + [y_ for _, y_ in busy] + [x - length for x, _ in busy]  # flush against a word, either side
+        ok = sorted((abs(a - a0), a) for a in starts if abs(a - a0) <= limit + 1e-9 and clear(a))
+        if not ok:
+            why = "would land on speech" if a0 >= 0.0 and b0 <= end + 1e-9 else "would run outside the edit's audio"
+            dropped.append({**e, "reason": f"{why} (no pause within {limit:g} s of the event)"})
+            continue
+        a = ok[0][1]
+        moved = round(a - a0, 4)
+        kept.append(
+            {**e, "t": a + lead} | ({"moved_s": round(float(e.get("moved_s", 0.0)) + moved, 4)} if abs(moved) > 1e-6 else {})
+        )
+    return kept, dropped
+
+
 def mix_sfx(
-    mix: np.ndarray, sr: int, placed: list[dict], sounds: dict[str, np.ndarray], ref_m: float, under_db: float
+    mix: np.ndarray,
+    sr: int,
+    placed: list[dict],
+    sounds: dict[str, np.ndarray],
+    ref_m: float,
+    under_db: float,
+    words: list[tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, list[dict]]:
     """Each SFX measured alone (max momentary loudness) and placed ``under_db`` under ``ref_m`` (the voice's
-    95th-percentile momentary loudness), centred (-3 dB per channel), starting on its event."""
+    95th-percentile momentary loudness), centred (-3 dB per channel), peaking on its event."""
     out = np.asarray(mix, np.float32).copy()
     n = len(out)
     recs = []
+    counts: dict[str, int] = {}
     for e in placed:
         y = np.asarray(sounds[e["asset"]], np.float32)
         y = y.mean(1) if y.ndim > 1 else y
         mm = momentary(np.pad(y, (0, max(0, round(0.4 * sr) - len(y)))), sr)
         mx = float(mm.max()) if mm.size else -70.0
-        g = ref_m - under_db - mx
-        i = round(e["t"] * sr)
-        k = min(len(y), n - i)
-        if k > 0 and i >= 0:
-            out[i : i + k] += (y[:k] * np.float32(undb(g) * np.sqrt(0.5)))[:, None]
+        i = round(e["t"] * sr) - accent_peak(y, sr)
+        # Duck the entire effect on any overlap so gain modulation cannot move its peak.
+        overlap = any(a * sr < i + len(y) and b * sr > i for a, b in words or [])
+        count = counts.get(e["asset"], 0)
+        counts[e["asset"]] = count + 1
+        g = ref_m - under_db - mx - (6 if overlap else 0) - (0, 2, 1, 3)[count % 4]
+        lo, hi = max(0, i), min(n, i + len(y))
+        if hi > lo:  # at the opening, discard the pre-roll without delaying the peak
+            out[lo:hi] += (y[lo - i : hi - i] * np.float32(undb(g) * np.sqrt(0.5)))[:, None]
         recs.append({**e, "gain_db": round(g, 2), "M_max": round(mx + g, 1)})
     return out, recs

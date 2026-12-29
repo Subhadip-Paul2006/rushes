@@ -15,9 +15,8 @@ or rewrite one.
 | [0005](0005-cache-keys-and-range-cache.md) | Cache keys include engine fingerprints; heavy picture work cached per piece | Proposed |
 | [0006](0006-words-before-pixels-mezzanine-captions-last.md) | Edit on words first; picture work only on kept pieces; mezzanine; captions last | Proposed |
 | [0007](0007-gate-the-master-before-derivatives.md) | Gate the master before any derivative; gates are code | Accepted |
-| [0008](0008-hyperframes-for-graphics-and-thumbnails.md) | HyperFrames renders graphics and thumbnails, pinned, local, telemetry off | Proposed |
+| [0008](0008-hyperframes-for-graphics-and-thumbnails.md) | HyperFrames renders graphics, pinned, local, telemetry off | Proposed |
 | [0009](0009-person-matting-and-layered-bokeh.md) | Permissive matte by default, SAM 3 + MatAnyone 2 as plugin, clean-plate bokeh | Proposed |
-| [0010](0010-thumbnails-real-frames-templates-scorecard.md) | Thumbnails from real frames, HTML templates and a feed-size scorecard | Proposed |
 | [0011](0011-hardware-auto-per-stage-cpu-baseline.md) | Hardware picked per stage with a live probe; CPU is the tested baseline | Accepted |
 | [0012](0012-versioned-cli-json-contract.md) | A versioned CLI JSON contract with stability tiers and fixed exit codes | Proposed |
 | [0013](0013-publishing-private-readback-idempotent.md) | Publishing: separate command, private by default, read-back, idempotent ledger | Accepted |
@@ -29,6 +28,11 @@ or rewrite one.
 | [0019](0019-web-ui-svelte-web-first.md) | The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later | Proposed |
 | [0020](0020-stage-graph-and-placement.md) | Stage graph from declared data dependencies; a DAG scheduler places stages on lanes | Proposed |
 | [0021](0021-presenter-appearances-layout-stage.md) | Presenter appearances: a `layout` stage solves face spans on whole sentences | Proposed |
+| [0022](0022-desktop-app-tauri-engine-from-one-commit.md) | The desktop app is a Tauri shell around the engine's own studio, with the engine of the same commit | Proposed |
+| [0023](0023-agent-programs-and-vendor-terms.md) | Signed-in agent programs are the user's own choice; a key or a local model is the documented route | Accepted |
+| [0025](0025-windows-msi-with-its-own-windows.md) | On Windows one MSI, for one person, with windows of our own | Proposed |
+| [0026](0026-one-history-kept-results.md) | Every edit is a row of one log; stages key on the sections they read and keep their earlier results | Proposed |
+| [0028](0028-the-planned-edit-plays-from-the-plan.md) | The planned edit plays in the browser from the render's own plan; a run picks up changes made while it works | Proposed |
 
 "Accepted" records what v0.1 already does. "Proposed" becomes "Accepted" when the maintainer approves
 [DESIGN.md](../DESIGN.md).

@@ -3,13 +3,16 @@
 import hashlib
 import http.server
 import json
+import socket
 import threading
+import urllib.error
 import urllib.parse
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from rushes import models
+from rushes import models, util
 from rushes.cli import main
 from rushes.contract import EXIT, RushesError
 from rushes.engines.ports import is_permissive
@@ -17,11 +20,15 @@ from rushes.engines.ports import is_permissive
 BLOB = b"rushes test weights " * 1000
 
 
+fails: list[int] = []  # HTTP errors the server answers before it serves the file
+
+
 @pytest.fixture
 def server(tmp_path):
     root = tmp_path / "www"
     root.mkdir()
     (root / "w.bin").write_bytes(BLOB)
+    fails.clear()
 
     class H(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **k):
@@ -33,6 +40,8 @@ def server(tmp_path):
                 self.send_header("Location", urllib.parse.unquote(self.path[len("/redir/") :]))
                 self.end_headers()
                 return
+            if fails:
+                return self.send_error(fails.pop(0))
             super().do_GET()
 
         def log_message(self, *a):
@@ -67,6 +76,44 @@ def test_fetch_verifies_hash(server, store):
     with pytest.raises(RushesError):
         models.fetch("toy", registry=_reg(server, size=len(BLOB) + 1))
     assert not [p for p in store.rglob("*") if p.is_file()]
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    """The waits asked for on this thread, skipped. Any other thread still sleeps for real: a poller left by an earlier
+    test must neither count here nor spin."""
+    asked, sleep, me = [], util.time.sleep, threading.get_ident()
+    monkeypatch.setattr(util.time, "sleep", lambda s: asked.append(s) if threading.get_ident() == me else sleep(s))
+    return asked
+
+
+def test_a_wait_on_another_thread_is_not_counted(waits):
+    t = threading.Thread(target=util.time.sleep, args=(0.01,))
+    t.start()
+    t.join()
+    util.time.sleep(5)
+    assert waits == [5]
+
+
+def test_fetch_tries_again_after_a_passing_error(server, waits):
+    fails.extend([504, 429])
+    assert models.fetch("toy", registry=_reg(server)).read_bytes() == BLOB
+    assert waits == [2.0, 8.0]
+
+
+@pytest.mark.parametrize(("codes", "waited"), [([503] * 9, 3), ([403], 0), ([404], 0)])
+def test_fetch_gives_up_with_the_plain_error(server, store, waits, codes, waited):
+    fails.extend(codes)
+    with pytest.raises(RushesError) as e:
+        models.fetch("toy", registry=_reg(server))
+    assert f"HTTP {codes[0]}" in e.value.message and len(waits) == waited
+    assert not [p for p in store.rglob("*") if p.is_file()], "nothing stored"
+
+
+def test_only_passing_network_errors_are_tried_again():
+    passing = [TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError())]
+    lasting = [None, ConnectionRefusedError(), OSError(28, "disk full"), urllib.error.URLError(socket.gaierror(-2, "no name"))]
+    assert all(map(util.passing_network_error, passing)) and not any(map(util.passing_network_error, lasting))
 
 
 def test_fetch_stores_verified_file_and_is_idempotent(server, store):
@@ -131,6 +178,28 @@ def test_model_path_requires_the_verified_stamp(server):
     assert models.model_path("toy", registry=reg) == p
 
 
+@pytest.mark.parametrize("name", ["w.bin.part", "w.bin"])
+def test_a_whole_file_is_checked_before_downloading_again(store, monkeypatch, name):
+    reg = _reg("https://example.com")
+    path = store / "toy" / name
+    path.parent.mkdir(parents=True)
+    path.write_bytes(BLOB)
+    monkeypatch.setattr(models.urllib.request, "build_opener", lambda *_: pytest.fail("already downloaded"))
+    assert models.fetch("toy", registry=reg).read_bytes() == BLOB
+    assert models.model_path("toy", registry=reg) == store / "toy" / "w.bin"
+    assert not list(store.rglob("*.part"))
+
+
+def test_a_complete_partial_file_still_has_to_match_the_pin(store, monkeypatch):
+    path = store / "toy" / "w.bin.part"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"x" * len(BLOB))
+    monkeypatch.setattr(models.urllib.request, "build_opener", Mock(side_effect=OSError("offline")))
+    with pytest.raises(RushesError):
+        models.fetch("toy", registry=_reg("https://example.com"))
+    assert not list(store.rglob("*.sha256")) and not list(store.rglob("*.bin"))
+
+
 def test_unavailable_entry_and_vanished_upstream(server):
     with pytest.raises(RushesError) as e:
         models.fetch("toy", registry=_reg(server, unavailable=True))
@@ -184,6 +253,30 @@ def test_run_never_downloads(sample_run):
     """
     assert sample_run.rc == 0
     assert sample_run.network == []
+
+
+def test_the_connection_record_ignores_only_a_left_over_thread_calling_this_computer():
+    from .conftest import _blocked
+
+    go, calls = threading.Event(), []
+
+    slot: list = []
+
+    def call(host):
+        go.wait(5)
+        with pytest.raises(OSError):
+            slot[0]("create_connection")((host, 80))
+
+    old = [threading.Thread(target=call, args=(h,)) for h in ("127.0.0.1", "example.com")]
+    for t in old:
+        t.start()
+    slot.append(_blocked(calls))
+    new = threading.Thread(target=call, args=("127.0.0.1",))
+    new.start()
+    go.set()
+    for t in (*old, new):
+        t.join(5)
+    assert sorted(calls) == ["create_connection(('127.0.0.1', 80),)", "create_connection(('example.com', 80),)"]
 
 
 # ---------------------------------------------------------------------------------------------- the core set (CI2)
@@ -254,17 +347,17 @@ def test_doctor_names_the_core_fetch_command(server, monkeypatch, capsys):
     caps = {"os": "Linux", "machine": "x86_64", "cpu_count": 4, "gpus": {}, "vulkan": False, "vaapi_device": None}
     caps |= {"ffmpeg": {"present": True, "working_encoders": {}}, "onnxruntime_providers": [], "tools": {"ffmpeg": "/x"}}
     caps |= {"python": {}, "node": ""}
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     monkeypatch.setattr(models, "load", lambda path=None: _core_reg(server))
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["core_models"] == {"missing": ["toy"], "fix": "rushes models fetch --core"}
     assert any("rushes models fetch --core" in w for w in env["warnings"])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: dict(caps, ffmpeg={"present": False}))
     main(["doctor"])
     assert "core models missing (toy): rushes models fetch --core" in capsys.readouterr().out
     models.fetch("toy", registry=_core_reg(server))
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     main(["doctor", "--json"])
     assert json.loads(capsys.readouterr().out)["data"]["core_models"]["missing"] == []
 
@@ -275,7 +368,7 @@ def test_doctor_reports_filler_alignment_readiness(server, monkeypatch, capsys):
     caps = {"os": "Linux", "machine": "x86_64", "cpu_count": 4, "gpus": {}, "vulkan": False, "vaapi_device": None}
     caps |= {"ffmpeg": {"present": True, "working_encoders": {}}, "onnxruntime_providers": [], "tools": {"ffmpeg": "/x"}}
     caps |= {"python": {}, "node": ""}
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     monkeypatch.setattr(align, "have_onnxruntime", lambda: False)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
@@ -283,16 +376,16 @@ def test_doctor_reports_filler_alignment_readiness(server, monkeypatch, capsys):
     assert fa["ready"] is False and fa["model"] == align.MODEL_ID and "onnxruntime" in fa["problem"]
     assert fa["fix"] == 'pip install "rushes[align]" && rushes models fetch --core'
     assert any("filler cuts" in w and fa["fix"] in w for w in env["warnings"])  # talking-head removes fillers
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: dict(caps, ffmpeg={"present": False}))
     main(["doctor"])
     assert "filler cuts (word alignment): not ready" in capsys.readouterr().out
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     monkeypatch.setattr(align, "readiness", lambda registry=None: None)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["filler_alignment"] == {"ready": True, "model": align.MODEL_ID, "problem": None, "fix": None}
     assert not any("filler cuts" in w for w in env["warnings"])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: dict(caps, ffmpeg={"present": False}))
     main(["doctor"])
     assert "filler cuts (word alignment): ready" in capsys.readouterr().out
 

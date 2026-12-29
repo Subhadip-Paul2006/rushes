@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -16,6 +17,11 @@ from .conftest import has_ffmpeg
 
 ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 FIELDS = ("engine", "backend", "status", "frames", "fps", "peak_rss_gb", "stability", "halo", "wall_s")
+
+
+def _measured(peak_gb) -> bool:  # noqa: ANN001
+    """The memory figure of a finished row: None on Windows, which has no ``ru_maxrss`` (the table shows "-")."""
+    return peak_gb is None if sys.platform == "win32" else 0 < peak_gb < 4
 
 
 @pytest.fixture
@@ -66,11 +72,13 @@ def test_bench_with_fake_engines_reports_all_fields(clip, fakes, tmp_path):
         r = rows[key]
         assert all(f in r for f in FIELDS), r
         assert r["status"] == "ok" and r["frames"] == 30
-        assert r["fps"] > 0 and r["wall_s"] > 0 and r["peak_rss_gb"] > 0
+        assert r["fps"] > 0 and r["wall_s"] > 0 and _measured(r["peak_rss_gb"])
         assert r["rtf"] == pytest.approx(r["wall_s"] / res["clip"]["seconds"], rel=1e-3)
         assert 0.0 <= r["halo"] <= 1.0
     assert rows[("matte/fake-steady", "cpu")]["stability"] == 0.0
-    assert rows[("matte/fake-flicker", "cpu")]["stability"] > 0.0005  # the flicker pattern flips pixels
+    # The flicker pattern flips 5 % of pixels on odd frames; the temporal filter damps it (about 0.0005 with the
+    # bounded static hold), but the bench must still report it clearly above a steady engine's 0.
+    assert rows[("matte/fake-flicker", "cpu")]["stability"] >= 0.0003
     g = rows[("matte/fake-gpu", "gpu")]  # a row that cannot run is reported "not run", never dropped
     assert g["status"] == "not_run" and "no GPU execution provider" in g["reason"] and g["fps"] is None
     # the placeholder does not know which GPU class it stands for: no iGPU or dGPU budget is pinned on it
@@ -129,7 +137,7 @@ def test_bench_never_forks_a_multi_threaded_parent(clip, fakes, tmp_path):
         stop.set()
     assert not [w for w in caught if "fork" in str(w.message)], [str(w.message) for w in caught]
     (row,) = res["rows"]
-    assert row["status"] == "ok" and 0 < row["peak_rss_gb"] < 4
+    assert row["status"] == "ok" and _measured(row["peak_rss_gb"])
 
 
 @ffmpeg_only
@@ -180,10 +188,12 @@ class FakeClient(Client):
     def has_blob(self, sha):
         return True
 
-    def put_blob(self, sha, path):  # pragma: no cover - has_blob is always True
+    def put_blob(self, sha, path, **kw):  # pragma: no cover - has_blob is always True
         raise AssertionError
 
-    def run(self, msg, on_log, *, wait_s=0, cancelled=None):
+    # on_warning / on_diagnostics: the worker stream's warning and diagnostics lines (added with the VRAM lease
+    # work); this in-memory worker sends neither, but RemoteEngine always passes the callbacks
+    def run(self, msg, on_log, *, wait_s=0, cancelled=None, on_warning=None, on_diagnostics=None):
         from rushes.engines import EngineCtx
         from rushes.engines.matte import MATTE
         from rushes.engines.remote import decode_value, encode_value
@@ -200,7 +210,7 @@ class FakeClient(Client):
         self.jobs[job] = root
         return {"ok": True, "job": job, "res": encode_value(res, {}, files_root=root)}
 
-    def get_file(self, job, rel, dst):
+    def get_file(self, job, rel, dst, **kw):
         import shutil
 
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -237,7 +247,7 @@ def test_bench_adds_a_row_per_remote_backend_through_remote_engine(clip, fakes, 
     assert set(rows) == {"remote:cuda", "remote:rocm", "cpu"}  # one per remote backend; no "gpu not run" row
     assert c.runs_log.read_text().split() == ["cuda", "rocm"]  # the request really went through RemoteEngine -> client
     r = rows["remote:cuda"]
-    assert r["status"] == "ok" and r["frames"] == 30 and r["fps"] > 0 and r["peak_rss_gb"] > 0
+    assert r["status"] == "ok" and r["frames"] == 30 and r["fps"] > 0 and _measured(r["peak_rss_gb"])
     assert r["rtf"] == pytest.approx(r["wall_s"] / res["clip"]["seconds"], rel=1e-3)
     assert r["stability"] == 0.0 and 0.0 <= r["halo"] <= 1.0 and r["machine"] == "Test GPU 9000"
     assert "Test GPU 9000" in table(res)

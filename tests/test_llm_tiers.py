@@ -1,7 +1,11 @@
 """The text model tier (rushes.llm): loopback detection, tier order, validated proposals, fast fallback, no keys."""
 
 import json
+import socket
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -60,8 +64,10 @@ def test_detection_is_cheap_when_nothing_listens(detect_on):
     t0 = time.perf_counter()
     cfg = {"provider": "auto", "base_url": closed_port_url(), "local_urls": [closed_port_url(), closed_port_url()]}
     assert llm.detect_local(cfg)[0] is None
+    first = time.perf_counter() - t0
     assert llm.detect_local(cfg)[0] is None  # cached: no second round of probes
-    assert time.perf_counter() - t0 < 1.0
+    # Windows tries a refused address again until the timeout (0.5 s each): three of them, then
+    assert first < (2.5 if sys.platform == "win32" else 1.0) and time.perf_counter() - t0 - first < 0.2
 
 
 def test_local_proposal_accepted_without_any_key(detect_on, fake, monkeypatch):
@@ -78,10 +84,12 @@ def test_local_proposal_accepted_without_any_key(detect_on, fake, monkeypatch):
     assert "planted-secret-value" not in json.dumps(ans.record())
 
 
-def test_bad_local_proposal_is_rejected_then_next_tier(detect_on, fake, monkeypatch):
+def test_bad_local_proposal_is_rejected_then_next_tier(detect_on, fake, monkeypatch, cleared):
     fake.replies = [json.dumps({"topic": "have what"})]
     hosted = []
-    monkeypatch.setattr(llm.Provider, "_anthropic", lambda self, s, u: hosted.append(u) or '{"topic": "A real topic line"}')
+    monkeypatch.setattr(
+        llm.Provider, "_anthropic", lambda self, s, u, schema=None: hosted.append(u) or '{"topic": "A real topic line"}'
+    )
     cfg = {"provider": "anthropic", "model": "claude-x", "base_url": fake.url, "local_urls": []}
     ans = llm.ask_tiers(cfg, "sys", "user", SCHEMA, _check)
     assert len(fake.completions) == 2  # one repair round with the validator's reasons
@@ -105,6 +113,93 @@ def test_endpoint_down_falls_back_without_delay(detect_on):
     ans = llm.ask_tiers(cfg, "s", "u", SCHEMA, _check)
     assert time.perf_counter() - t0 < 1.0
     assert ans.data is None and "endpoint down" in ans.attempts[0]["error"]
+
+
+class _Waking:
+    """A model server that takes connections but answers ``GET /models`` only ``delay`` seconds after the first one."""
+
+    def __init__(self, target: str, delay: float):
+        host, port = target.removeprefix("http://").removesuffix("/v1").split(":")
+        self.up = (host, int(port))
+        self.delay, self.t0 = delay, None
+        self.gone = threading.Event()
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/v1"
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            self.t0 = self.t0 or time.monotonic()
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        if self.gone.wait(max(0.0, self.t0 + self.delay - time.monotonic())):
+            c.close()  # the test is over: nothing may reach the next one
+            return
+        with c, socket.create_connection(self.up) as s:
+            back = threading.Thread(target=self._pipe, args=(s, c), daemon=True)
+            back.start()
+            self._pipe(c, s)
+            back.join(5)
+
+    @staticmethod
+    def _pipe(a, b):
+        try:
+            while data := a.recv(1 << 16):
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+@pytest.fixture
+def waking(fake):
+    w = _Waking(fake.url, 0.6)
+    yield w
+    w.gone.set()
+    w.sock.close()
+
+
+def test_a_waking_model_is_waited_for(detect_on, fake, waking):
+    """A server that sleeps when idle takes the connection and loads its model first: it is not down."""
+    fake.replies = [json.dumps({"topic": "three good words"})]
+    cfg = {"provider": "openai-compatible", "base_url": waking.url, "detect_timeout": 0.1, "timeout": 10}
+    assert llm.probe(waking.url, 0.1, strict=False) == (False, None)  # a quick look elsewhere must not settle it
+    ans = llm.ask_tiers(cfg, "s", "u", SCHEMA, _check)
+    assert ans.tier == "local" and ans.data == {"topic": "three good words"}
+
+
+def test_requests_made_together_all_wait_for_the_model(detect_on, fake, waking):
+    fake.replies = [json.dumps({"topic": "three good words"})] * 3
+    cfg = {"provider": "openai-compatible", "base_url": waking.url, "detect_timeout": 0.05, "timeout": 10}
+    with ThreadPoolExecutor(3) as pool:
+        got = list(pool.map(lambda _: llm.ask_tiers(cfg, "s", "u", SCHEMA, _check).tier, range(3)))
+    assert got == ["local"] * 3
+
+
+def test_waking_wait_happens_once_and_a_late_model_is_used(detect_on, fake, waking, monkeypatch):
+    """A model that loads for longer than the full wait: later requests look again briefly and find it."""
+    fake.replies = [json.dumps({"topic": "three good words"})]
+    waking.delay = 60.0  # it does not get there until the test says so
+    cfg = {"provider": "openai-compatible", "base_url": waking.url, "detect_timeout": 0.05, "timeout": 0.5}
+    waits: list[float] = []  # how long each look was willing to wait: the same on a slow computer
+    real = llm._DIRECT.open
+    monkeypatch.setattr(
+        llm._DIRECT, "open", lambda r, *a, timeout, **k: waits.append(timeout) or real(r, *a, timeout=timeout, **k)
+    )
+    for _ in range(3):
+        ans = llm.ask_tiers(cfg, "s", "u", SCHEMA, _check)
+        assert ans.data is None and "endpoint down" in ans.attempts[0]["error"]
+    assert waits.count(0.5) == 1 and set(waits) == {0.05, 0.5}, "one long wait, then only brief looks"
+    waking.delay = 0.0
+    end = time.perf_counter() + 20
+    while (tier := llm.ask_tiers(cfg, "s", "u", SCHEMA, _check).tier) is None and time.perf_counter() < end:
+        time.sleep(0.1)
+    assert tier == "local"
 
 
 def test_hosted_only_when_configured(detect_on):

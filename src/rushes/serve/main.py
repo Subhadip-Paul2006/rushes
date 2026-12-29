@@ -10,14 +10,22 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
+import shutil
 import socket
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
-from ..contract import RushesError
+from .. import __version__
+from ..contract import RushesError, emit, envelope
 from ..util import user_data_dir
+from . import spec
 from .guard import TOKEN_BYTES, allowed_hosts, check_bind, is_lan
 from .tokens import load_or_create
+
+SUPERVISED_GRACE_S = 2  # how long a supervised server waits for open connections (event sockets) when it stops
 
 
 def token_path(root: Path) -> Path:
@@ -63,20 +71,94 @@ def _qr(url: str) -> None:
     segno.make(url, error="l").terminal(out=sys.stderr, compact=True)
 
 
+def refuse_supervisor(api: int) -> dict | None:
+    """The error envelope for a supervising program that speaks serve API ``api``; None when this server takes it.
+    ``data.update`` names the old side: ``engine`` (this program) or ``app`` (the caller)."""
+    if spec.API_MIN <= api <= spec.API:
+        return None
+    old = "engine" if api > spec.API else "app"
+    takes = str(spec.API) if spec.API_MIN == spec.API else f"{spec.API_MIN} to {spec.API}"
+    err = RushesError(
+        "usage",
+        f"the app speaks serve API {api}, and rushes {__version__} takes {takes}",
+        fix="update Rushes (the engine)" if old == "engine" else "update the Rushes app",
+    )
+    return envelope("serve", False, {"update": old, "api": spec.API, "api_min": spec.API_MIN, "version": __version__}, err)
+
+
+def take_stdin() -> int:
+    """The supervisor's pipe on a descriptor of our own, with nothing left on standard input.
+
+    ``stop_at_eof`` reads the pipe for the whole life of the server. Windows makes every other call on a pipe wait for
+    such a read, and a library asks for the type of standard input when it is loaded: importing scipy then never
+    returned, with the loader lock held, so no thread could start and the whole server stood still. Child processes that
+    inherit standard input would wait in the same way."""
+    fd = os.dup(sys.stdin.fileno())  # not inherited by child processes
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415
+        import msvcrt  # noqa: PLC0415
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetStdHandle.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+        std_input_handle = 0xFFFFFFF6  # (DWORD)-10
+        if not kernel32.SetStdHandle(std_input_handle, msvcrt.get_osfhandle(0)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return fd
+
+
+def stop_at_eof(fd: int, stop: Callable[[], None]) -> threading.Thread:
+    """Call ``stop`` once ``fd`` (a pipe) ends. The supervisor holds the other end: it closes it to stop the server, and
+    the system closes it when the supervisor dies, so no server outlives its app on any platform."""
+
+    def watch() -> None:
+        try:
+            while os.read(fd, 4096):
+                pass
+        except OSError:
+            pass  # a broken pipe has ended too
+        stop()
+
+    t = threading.Thread(target=watch, name="supervisor", daemon=True)
+    t.start()
+    return t
+
+
+def runner(command: str | None) -> list[str] | None:
+    """``--runner`` as an argument list (never a shell), its program found now rather than at the first edit."""
+    if command is None:
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError as e:
+        raise RushesError("usage", f"--runner {command!r}: {e}", fix="quote it as on a command line") from None
+    if not words or shutil.which(words[0]) is None:
+        raise RushesError("usage", f"--runner: there is no program {words[0] if words else ''!r}", fix="give its full path")
+    return words
+
+
 def serve(args) -> int:  # noqa: ANN001
     host = check_bind(args.host)  # standard library only: a refused address is refused even without the extra
+    supervised = args.supervised is not None
+    if supervised and (refused := refuse_supervisor(args.supervised)):
+        return emit(refused, compact=True)
     _need_extra()
     import uvicorn  # noqa: PLC0415
 
     from .app import Config, build_app  # noqa: PLC0415
+    from .runs import Runs  # noqa: PLC0415
 
+    run_with = runner(args.runner)
     root = Path(args.root).resolve()
     if not root.is_dir():
         raise RushesError("usage", f"--root {root} is not a folder", fix="pass the folder that holds your take folders")
     if not 0 <= args.port <= 65535:
         raise RushesError("usage", f"--port {args.port}", fix="0 (a free port) or 1-65535")
     fam = socket.AF_INET6 if ":" in host else socket.AF_INET
-    sock = socket.socket(fam, socket.SOCK_STREAM)
+    # named TCP: asyncio sends small answers at once (TCP_NODELAY) only then, else each one waits about 40 ms
+    sock = socket.socket(fam, socket.SOCK_STREAM, socket.IPPROTO_TCP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind((host, args.port))
@@ -84,24 +166,38 @@ def serve(args) -> int:  # noqa: ANN001
         raise RushesError("usage", f"cannot bind {host}:{args.port} ({e.strerror})", fix="pick another --port, or 0") from None
     sock.listen(64)
     port = sock.getsockname()[1]
-    token = server_token(root, new=args.new_token)
+    # Supervised: a token for this launch only. It is never written down, and the root's saved token is left alone, so a
+    # browser that is open on the same root keeps working.
+    token = secrets.token_urlsafe(TOKEN_BYTES) if supervised else server_token(root, new=args.new_token)
     hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     url = f"http://{hp}/?t={token}"
     cfg = Config(
         root=root,
         token=token,
-        token_file=token_path(root),
+        token_file=None if supervised else token_path(root),
         hosts=allowed_hosts(host, port),
         port=port,
         ui_dir=ui_dir(args.ui),
         profile_paths=tuple(str(Path(p).resolve()) for p in args.profile_path),
+        share_again=True,
+        account=not args.no_account,
     )
+    if run_with:
+        cfg.runs = Runs(Path(os.path.realpath(root)))
+        cfg.runs.prefix = run_with
     app = build_app(cfg)
+    if supervised:
+        from . import warm  # noqa: PLC0415
+
+        app_pipe = take_stdin()  # before the first start's programs run: they inherit standard input
+        warm.first_start()
     lan = is_lan(host)
     ready = {"url": url, "token": token, "port": port, "host": host, "root": str(root), "pid": os.getpid(), "lan": lan}
+    ready |= {"api": spec.API, "api_min": spec.API_MIN, "version": __version__}
     sys.stdout.write(json.dumps(ready) + "\n")
     sys.stdout.flush()
-    print(f"rushes serve: {url}", file=sys.stderr)
+    # A supervisor keeps stderr in a log file, so the token stays out of it.
+    print(f"rushes serve: {url.partition('?')[0] if supervised else url}", file=sys.stderr)
     if lan:
         print(
             "WARNING: rushes serve is listening on your local network. It is for a trusted LAN only: never forward this\n"
@@ -112,7 +208,21 @@ def serve(args) -> int:  # noqa: ANN001
     if args.open:
         import webbrowser  # noqa: PLC0415
 
-        webbrowser.open(url)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="websockets-sansio", lifespan="on", proxy_headers=False))
+        # other people on this computer can read a program's arguments, so the browser gets a code that works once
+        cfg.once.append(secrets.token_urlsafe(TOKEN_BYTES))
+        webbrowser.open(f"http://{hp}/?once={cfg.once[0]}")
+    grace = SUPERVISED_GRACE_S if supervised else None  # an open event socket must not hold up an app that is closing
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            log_level="warning",
+            ws="websockets-sansio",
+            lifespan="on",
+            proxy_headers=False,
+            timeout_graceful_shutdown=grace,
+        )
+    )
+    if supervised:
+        stop_at_eof(app_pipe, lambda: setattr(server, "should_exit", True))
     server.run(sockets=[sock])
     return 0

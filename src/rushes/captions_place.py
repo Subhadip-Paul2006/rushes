@@ -1,6 +1,12 @@
-"""Caption placement (DESIGN 10.14): per cue, the first baseline whose box is clear of faces, overlays and busy UI.
+"""Caption placement (DESIGN 10.14).
 
-All times are output time and all boxes are normalised ``(x, y, w, h)`` of the frame. Candidates are the default
+``captions.place = "band"`` (the default): every cue stays on the one fixed baseline (``captions.position``). Other
+elements keep out of the reserved band except a bottom-anchored camera cut-out: each actual caption box is checked
+against it, and only a colliding continuous cut-out span gets one stable sideways or narrower caption layout. The
+baseline never changes and captions do not jump from word to word. Only the style follows the picture (the halo below).
+
+``captions.place = "auto"`` (the older rule): per cue, the first baseline whose box is clear of faces, overlays and
+busy UI. All times are output time and all boxes are normalised ``(x, y, w, h)`` of the frame. Candidates are the default
 baseline (``captions.position``) then ``captions.candidates``. A candidate is *clear* when its box misses every face
 sample and every registered overlay (``rushes.overlays``) active during the cue. Among clear candidates the first one
 not sitting on busy UI wins (the busy rule is for screen content: it is skipped while a face is on screen); if every
@@ -14,16 +20,21 @@ the base picture; ``None`` means no picture information (no busy or halo decisio
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from collections.abc import Callable
+from functools import lru_cache
+from itertools import groupby
+from pathlib import Path
 
-import numpy as np
+from . import coretext
+from .fonts import BOLD, BUNDLED, REGULAR, cell, covering_font, supports
 
 CHAR_W = 0.58  # average glyph advance as a share of the font size (a wide sans)
 WIDTH_MARGIN = 1.08  # safety margin on the estimated text width (real glyph advances vary by font)
-BOLD_W = 1.14  # a bold weight's advance over the regular one (DejaVu Sans Bold / Book, measured on running text)
+BOLD_W = 1.03  # Inter Bold / Regular advance on running text
 LINE_H = 1.2  # line pitch as a share of the font size
-DESCENT = 0.22  # below the baseline, as a share of the font size
-SOFT_BLUR = 0.04  # plain outline/shadow blur, as a share of the font size (captions.build_subs)
+DESCENT = 0.22  # below the baseline, as a share of the font size (Inter: 0.20)
 HALO_OUTLINE = 0.2  # bright-background glow outline, as a share of the font size
 HALO_BLUR = 0.15  # bright-background glow blur, as a share of the font size
 BOX_PAD = 0.22  # libass BorderStyle 3 padding, as a share of the font size
@@ -33,6 +44,9 @@ EPS = 1e-9
 SIDE = 0.05  # a cue shifted sideways keeps this much of the frame width clear at the edge
 GAP = 0.01  # and this much between it and the overlay it steps around
 NARROW = (0.8, 0.65, 0.5)  # a pinned cue that cannot step aside rewraps at these shares of its longest row
+CUTOUT_NARROW = (*NARROW, 0.4, 0.3, 0.25)  # vertical cut-outs can require narrower, taller caption rows
+CUTOUT_SCALE = (0.95, 0.9, 0.85, 0.8, 0.75, 0.7)  # a one-line cue that cannot rewrap (emphasis) is set this much smaller
+TEXT_SIDE = 0.55  # a measured box's clearance left and right of the ink, as a share of the font size (about the top and bottom)
 EDGE_STRONG = 32  # gradient magnitude (0..255) that counts as an edge pixel in the busy-UI measure
 
 Box = tuple[float, float, float, float]
@@ -44,22 +58,113 @@ def _lines(cue: dict) -> list[str]:
     return str(cue.get("text", "")).split("\n")
 
 
+@lru_cache(maxsize=64)
+def font_file(family: str, bold: bool, fontsdir: str = "") -> str | None:
+    """The font file libass draws ``family`` with: a file of the brand's ``fontsdir`` whose family and weight match,
+    else the one fontconfig picks (the system lookup libass itself falls back on). None when neither is found."""
+    from PIL import ImageFont  # noqa: PLC0415
+
+    if fontsdir and Path(fontsdir).is_dir():
+        for f in sorted(Path(fontsdir).iterdir()):
+            if f.suffix.lower() not in {".ttf", ".otf", ".ttc"}:
+                continue
+            try:
+                fam, style = ImageFont.truetype(str(f), 20).getname()
+            except OSError:
+                continue
+            if fam.casefold() == family.casefold() and ("bold" in style.casefold()) == bold:
+                return str(f)
+    if family.casefold() == "inter":
+        return str(BOLD if bold else REGULAR)
+    if family.casefold() in BUNDLED:
+        return str(BUNDLED[family.casefold()])
+    if shutil.which("fc-match"):
+        try:
+            out = subprocess.run(
+                ["fc-match", "-f", "%{file}", f"{family}:{'bold' if bold else 'regular'}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out and Path(out).is_file():
+            return out
+    return None
+
+
+def text_measurer(family: str, bold: bool, fontsdir: str = "") -> Callable[[str, float], float] | None:
+    """``measure(text, size_px) -> width in px`` of ``text`` as libass draws it at ASS ``Fontsize`` ``size_px`` in the
+    font that renders it (`font_file`), or None when that font cannot be found (the estimate in `cue_box` stays).
+
+    An ASS font size is the height of the font's cell (ascent plus descent), not its em, so a glyph is drawn
+    ``size_px * em / (ascent + descent)`` large."""
+    path = font_file(family, bold, fontsdir)
+    if path is None:
+        return None
+    from PIL import ImageFont  # noqa: PLC0415
+
+    primary = Path(path)
+
+    try:
+        cell(primary)
+    except OSError:
+        return None
+
+    @lru_cache(maxsize=64)
+    def font(face: Path, eighths: int) -> ImageFont.FreeTypeFont:
+        return ImageFont.truetype(str(face), eighths / 8)
+
+    def advance(face: Path, text: str, size: float) -> float:
+        return float(font(face, max(8, round(8 * size / cell(face)))).getlength(text))
+
+    def measure(text: str, size_px: float) -> float:
+        if primary not in (REGULAR, BOLD) or text.isascii():
+            return advance(primary, text, size_px)
+        # libass keeps Inter on covered characters and switches faces for missing glyphs.
+        width = 0.0
+        for covered, chars in groupby(text, lambda c: supports(primary, c)):
+            run = "".join(chars)
+            if not covered and (drawn := coretext.width(run, primary == BOLD)) is not None:
+                width += drawn * size_px
+            else:
+                try:
+                    width += advance(primary if covered else covering_font(primary, run), run, size_px)
+                except OSError:  # that font is broken or of fixed sizes: one character never ends the captions
+                    width += advance(primary, run, size_px)
+        return width
+
+    return measure
+
+
 def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int, cx: float = 0.5) -> Box:
     """Rendered box of ``cue`` with its last baseline at ``baseline`` (share of frame height), centred on ``cx`` (share
     of the frame width; the middle by default). It includes the largest outline, shadow, blur, halo or box padding that
-    the configured ASS styles can draw."""
+    the configured ASS styles can draw.
+
+    The width is the text's measured width when ``cfg["_measure"]`` is set (`text_measurer`: the font that renders it),
+    with ``TEXT_SIDE`` clearance each side; otherwise an estimate from the character count, wide enough for any text."""
     fs = float(cfg["size"])  # share of H
     lines = _lines(cue)
-    cw = CHAR_W * (BOLD_W if cfg.get("bold") else 1.0)
-    w = min(0.98, max(len(x) for x in lines) * fs * cw * WIDTH_MARGIN * H / W) if lines else 0.0
+    measure = cfg.get("_measure")
+    side = 0.0
+    if measure is not None and lines:
+        w = min(0.98, max(measure(x, round(fs * H)) for x in lines) / W)
+        side = TEXT_SIDE
+    else:
+        cw = CHAR_W * (BOLD_W if cfg.get("bold") else 1.0)
+        w = min(0.98, max(len(x) for x in lines) * fs * cw * WIDTH_MARGIN * H / W) if lines else 0.0
     top = baseline - (len(lines) - 1) * fs * LINE_H - fs
     bottom = baseline + fs * DESCENT
     if float(cfg.get("box", 0.0) or 0.0) > 0:
         effect = BOX_PAD
     else:
-        plain = max(float(cfg.get("outline", 0.0)), float(cfg.get("shadow", 0.0))) + SOFT_BLUR
-        effect = max(plain, HALO_OUTLINE + HALO_BLUR)
-    py, px = fs * effect, fs * effect * H / W
+        plain = max(float(cfg.get("outline", 0.0)), float(cfg.get("shadow", 0.0)))
+        effect = max(plain, HALO_OUTLINE + HALO_BLUR) if float(cfg.get("halo_above", 255)) < 255 else plain
+    py, px = fs * effect, fs * max(effect, side) * H / W
     x0, x1 = max(0.0, cx - w / 2 - px), min(1.0, cx + w / 2 + px)
     y0, y1 = max(0.0, top - py), min(1.0, bottom + py)
     return (round(x0, 6), round(y0, 6), round(x1 - x0, 6), round(y1 - y0, 6))
@@ -144,6 +249,136 @@ def _pinned(c: dict, ci: int, base: float, ov_boxes: list[Box], face_boxes: list
     }
 
 
+def _banded(c: dict, overlays: list[dict], activity: Callable | None, cfg: dict, W: int, H: int) -> dict:
+    """``place = "band"``: the cue on the fixed baseline, centred, whatever is behind it. Only its style follows the
+    picture (the halo on a bright background). An overlay inside its box is reported (``warning``; qa gate
+    ``caption_band`` fails it), never avoided: the overlay's owner keeps clear of the band (``rushes.caption_band``)."""
+    t0, t1 = float(c["t0"]), float(c["t1"])
+    base = float(cfg["position"])
+    box = cue_box(c, base, cfg, W, H)
+    info = activity(t0, t1, box) if activity is not None else {}
+    luma = info.get("luma")
+    d = dict(c) | {
+        "baseline": base,
+        "cx": 0.5,
+        "box": box,
+        "luma": luma,
+        "busy": info.get("busy"),
+        "style": "halo" if luma is not None and luma > float(cfg.get("halo_above", 255)) else "plain",
+    }
+    if any(intersection(box, b) > EPS for b in _overlay_boxes(overlays, t0, t1)):
+        d["warning"] = f"an overlay enters the caption band at {t0:.2f}-{t1:.2f} s: the caption stays, the overlay must move"
+    return d
+
+
+def _is_cutout(o: dict) -> bool:
+    return o.get("kind") == "camera" and o.get("style") == "cutout" and o.get("box")
+
+
+def _banded_cutouts(
+    cues: list[dict], overlays: list[dict], activity: Callable | None, cfg: dict, W: int, H: int, rewrap
+) -> list[dict]:  # noqa: ANN001
+    """Band placement with one horizontal layout per continuous cut-out span.
+
+    Centred cues that miss the corner silhouette's registered box are untouched. If any cue in a span hits it, all
+    cues in that span use the nearest common centre; only when no centre works are they rewrapped to a common width, or, without ``rewrap`` (a one-line emphasis card),
+    set smaller by one common ``scale``.
+    """
+    out = [_banded(c, overlays, activity, cfg, W, H) for c in cues]
+    cutouts = sorted((o for o in overlays if _is_cutout(o)), key=lambda o: (float(o["out0"]), float(o["out1"])))
+    segments: list[list[dict]] = []
+    for o in cutouts:
+        if segments and float(o["out0"]) <= max(float(x["out1"]) for x in segments[-1]) + EPS:
+            segments[-1].append(o)
+        else:
+            segments.append([o])
+    configured_lines = max(1, int(cfg.get("lines", 1)))
+    max_lines = configured_lines * 2 + 1
+    for segment in segments:
+        t0, t1 = min(float(o["out0"]) for o in segment), max(float(o["out1"]) for o in segment)
+        indices = [i for i, c in enumerate(cues) if float(c["t0"]) < t1 and t0 < float(c["t1"])]
+        if not indices:
+            continue
+
+        def blockers(i: int, active: list[dict] = segment) -> list[Box]:
+            c = cues[i]
+            return [
+                (
+                    (o.get("content") or o["box"])["x"],
+                    (o.get("content") or o["box"])["y"],
+                    (o.get("content") or o["box"])["w"],
+                    (o.get("content") or o["box"])["h"],
+                )
+                for o in active
+                if float(o["out0"]) < float(c["t1"]) and float(c["t0"]) < float(o["out1"])
+            ]
+
+        if all(not any(intersection(out[i]["box"], b) > EPS for b in blockers(i)) for i in indices):
+            continue
+        longest = max((max((len(x) for x in _lines(cues[i])), default=1) for i in indices), default=1)
+        tries: list[tuple[int | None, float]] = [(None, 1.0)]
+        if rewrap is not None:
+            tries += [(m, 1.0) for m in dict.fromkeys(max(1, int(longest * f)) for f in CUTOUT_NARROW)]
+        else:
+            tries += [(None, f) for f in CUTOUT_SCALE]
+        chosen = None
+        for wrap, scale in tries:
+            sized = cfg if scale == 1.0 else {**cfg, "size": float(cfg["size"]) * scale}
+            layouts = {}
+            valid = True
+            for i in indices:
+                lines = list(_lines(cues[i])) if wrap is None else list(rewrap(i, wrap))
+                if len(lines) > max_lines:
+                    valid = False
+                    break
+                cc = {**cues[i], "lines": lines}
+                layouts[i] = (cc, cue_box(cc, float(cfg["position"]), sized, W, H))
+            if not valid:
+                continue
+            centres = {0.5}
+            for i, (_cc, box) in layouts.items():
+                centres.update(_shifts(box, [b for b in blockers(i) if intersection(box, b) > EPS]))
+            for cx in sorted(centres, key=lambda x: abs(x - 0.5)):
+                boxes = {i: cue_box(cc, float(cfg["position"]), sized, W, H, cx) for i, (cc, _box) in layouts.items()}
+                if all(not any(intersection(boxes[i], b) > EPS for b in blockers(i)) for i in indices):
+                    chosen = wrap, scale, cx, layouts, boxes
+                    break
+            if chosen:
+                break
+        if chosen is None:
+            for i in indices:
+                out[i]["warning"] = (
+                    f"no horizontal caption lane beside the bottom-anchored cut-out at {t0:.2f}-{t1:.2f} s; "
+                    "reduce camoverlay.size"
+                )
+            continue
+        wrap, scale, cx, layouts, boxes = chosen
+        for i in indices:
+            out[i]["cx"], out[i]["box"] = cx, boxes[i]
+            out[i].pop("warning", None)
+            if wrap is not None:
+                out[i]["wrap"], out[i]["lines"] = wrap, layouts[i][0]["lines"]
+            if scale != 1.0:
+                out[i]["scale"] = scale
+            info = activity(float(cues[i]["t0"]), float(cues[i]["t1"]), boxes[i]) if activity is not None else {}
+            luma = info.get("luma")
+            out[i].update(
+                {
+                    "luma": luma,
+                    "busy": info.get("busy"),
+                    "style": "halo" if luma is not None and luma > float(cfg.get("halo_above", 255)) else "plain",
+                }
+            )
+            remaining = [o for o in overlays if not _is_cutout(o)]
+            if any(
+                intersection(boxes[i], b) > EPS for b in _overlay_boxes(remaining, float(cues[i]["t0"]), float(cues[i]["t1"]))
+            ):
+                out[i]["warning"] = (
+                    f"an overlay enters the caption band at {float(cues[i]['t0']):.2f}-{float(cues[i]['t1']):.2f} s"
+                )
+    return out
+
+
 def place_cues(
     cues: list[dict],
     faces: dict | None,
@@ -154,18 +389,22 @@ def place_cues(
     H: int,
     pinned: list[tuple[float, float]] | None = None,
     rewrap: Callable[[int, int], list[str]] | None = None,
+    screens: list[tuple[float, float]] | None = None,
 ) -> list[dict]:
     """Copies of ``cues`` (``t0``, ``t1``, ``text`` or ``lines``) with ``baseline`` (share of H), ``cx`` (centre, share
-    of W), ``style`` (``plain`` or ``halo``), ``box`` and, when nothing was clear, ``warning``. ``place = "off"`` keeps
-    the fixed position.
+    of W), ``style`` (``plain`` or ``halo``), ``box`` and, when nothing was clear, ``warning``. ``place = "band"`` (the
+    default) keeps every cue on ``position`` and only picks its style (`_banded`); ``place = "off"`` keeps the fixed
+    position too; ``place = "auto"`` moves each cue as described in the module docstring.
 
     ``pinned``: output intervals (B-roll spans) where the picture is the content: a cue touching one keeps the
     default (bottom) baseline and steps sideways around overlays, or rewraps narrower via ``rewrap(cue index,
     max_chars) -> lines`` (then ``wrap`` and ``lines`` are set), never moving up over the visual."""
     default = float(cfg["position"])
     cands = [default] + [float(c) for c in cfg.get("candidates") or [] if float(c) != default]
-    auto = str(cfg.get("place", "auto")) == "auto"
-    busy_max, halo_above = float(cfg.get("busy", 0.06)), float(cfg.get("halo_above", 150))
+    if str(cfg.get("place", "band")) == "band":
+        return _banded_cutouts(cues, overlays, activity, cfg, W, H, rewrap)
+    auto = str(cfg.get("place", "band")) == "auto"
+    busy_max, halo_above = float(cfg.get("busy", 0.06)), float(cfg.get("halo_above", 255))
     out = []
     for ci, c in enumerate(cues):
         t0, t1 = float(c["t0"]), float(c["t1"])
@@ -175,10 +414,11 @@ def place_cues(
             info = activity(t0, t1, p["box"]) if activity is not None else {}
             luma = info.get("luma")
             d = dict(c) | p
-            d |= {"luma": luma, "style": "halo" if luma is not None and luma > halo_above else "plain", "pinned": True}
+            style = "halo" if luma is not None and luma > halo_above else "plain"
+            d |= {"luma": luma, "busy": info.get("busy"), "style": style, "pinned": True}
             out.append(d)
             continue
-        has_face = bool(face_boxes)
+        check_ui = not face_boxes and (screens is None or any(a < t1 and t0 < b for a, b in screens))
         rows = []
         for base in cands if auto else cands[:1]:
             box = cue_box(c, base, cfg, W, H)
@@ -193,7 +433,7 @@ def place_cues(
             pick = rows[0]
         else:
             clear = [r for r in rows if r[2] <= EPS]
-            calm = [r for r in clear if has_face or r[3] <= busy_max]
+            calm = [r for r in clear if not check_ui or r[3] <= busy_max]
             if calm:
                 pick = calm[0]
             elif clear:
@@ -214,6 +454,7 @@ def place_cues(
                 "cx": 0.5,
                 "box": box,
                 "luma": luma,
+                "busy": busy if activity is not None else None,
                 "style": "halo" if luma is not None and luma > halo_above else "plain",
             }
         )
@@ -221,35 +462,3 @@ def place_cues(
             d["warning"] = warning
         out.append(d)
     return out
-
-
-# ------------------------------------------------------------------------------------------------ picture probe
-def region_stats(gray: np.ndarray, box: Box) -> dict:
-    """``busy`` (share of strong-edge pixels, the busy-UI measure) and ``luma`` (mean, 0..255) of a box in a gray frame."""
-    h, w = gray.shape
-    x0, x1 = int(box[0] * w), max(int(box[0] * w) + 1, int(np.ceil((box[0] + box[2]) * w)))
-    y0, y1 = int(box[1] * h), max(int(box[1] * h) + 1, int(np.ceil((box[1] + box[3]) * h)))
-    reg = gray[y0:y1, x0:x1].astype(np.int16)
-    if reg.size == 0:
-        return {"busy": 0.0, "luma": None}
-    gx = np.abs(np.diff(reg, axis=1))[:-1] if reg.shape[0] > 1 and reg.shape[1] > 1 else np.zeros((1, 1))
-    gy = np.abs(np.diff(reg, axis=0))[:, :-1] if reg.shape[0] > 1 and reg.shape[1] > 1 else np.zeros((1, 1))
-    busy = float(((gx + gy) > EDGE_STRONG).mean())
-    return {"busy": busy, "luma": float(reg.mean())}
-
-
-def frame_activity(frames: dict[int, np.ndarray], fps: float, to_frame: Callable[[float], float | None]) -> Callable:
-    """An ``activity`` callable over pre-decoded gray frames ``{sample index: frame}`` sampled at ``fps`` from the rush;
-    ``to_frame(t_out)`` gives the rush time of an output instant (None when cut). The frame at the cue's middle is used."""
-
-    def activity(t0: float, t1: float, box: Box) -> dict:
-        t = to_frame((t0 + t1) / 2)
-        if t is None:
-            return {}
-        i = int(round(t * fps))
-        g = frames.get(i)
-        if g is None and frames:
-            g = frames[min(frames, key=lambda k: abs(k - i))]
-        return region_stats(g, box) if g is not None else {}
-
-    return activity

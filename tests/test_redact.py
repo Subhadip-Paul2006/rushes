@@ -17,14 +17,14 @@ from rushes.pipeline import StageFailed
 from rushes.stages import scan as scan_mod
 from rushes.timeline import frame_pieces
 
-from .conftest import has_ffmpeg
+from .conftest import atomic_ffmpeg, has_ffmpeg
 
 FAKE_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # split so secret scanners do not flag the fixture
 W, H = 320, 180
 
 
 def ff(*a):
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, a)], check=True, capture_output=True)
+    atomic_ffmpeg(Path(a[-1]), *a[:-1])  # the last argument is the output; written atomically
 
 
 def lap_var(gray: np.ndarray) -> float:
@@ -39,7 +39,7 @@ def textured_clip(dst: Path, seconds: int = 3, fps: int = 30) -> None:
     frame = np.full((H, W, 3), 90, np.uint8)
     frame[60:100, 100:220] = rng.integers(0, 256, (40, 120, 3), dtype=np.uint8)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
-    subprocess.run([*cmd, "-c:v", "ffv1", "-pix_fmt", "yuv420p", str(dst)], input=frame.tobytes() * (seconds * fps), check=True)
+    atomic_ffmpeg(dst, *cmd[4:], "-c:v", "ffv1", "-pix_fmt", "yuv420p", input=frame.tobytes() * (seconds * fps))
 
 
 def make_scan_inputs(ctx, *, src: str = "main.mkv", pieces=((0.0, 3.0),)) -> None:
@@ -170,6 +170,30 @@ def test_box_at_the_frame_edge_stays_inside():
 
 
 @pytest.mark.parametrize(
+    ("box", "pad", "expected"),
+    [
+        ({"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}, 0.05, {"x": 0.35, "y": 0.35, "w": 0.3, "h": 0.2}),
+        ({"x": 0.02, "y": 0.0, "w": 0.2, "h": 0.1}, 0.05, {"x": 0.0, "y": 0.0, "w": 0.27, "h": 0.15}),
+        ({"x": 0.8, "y": 0.85, "w": 0.2, "h": 0.12}, 0.05, {"x": 0.75, "y": 0.8, "w": 0.25, "h": 0.2}),
+        ({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, 0.1, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}),
+        ({"x": 0.3, "y": 0.2, "w": 0.1, "h": 0.4}, 0.0, {"x": 0.3, "y": 0.2, "w": 0.1, "h": 0.4}),
+    ],
+    ids=["middle", "left-top-edge", "right-bottom-edge", "whole-frame", "no-pad"],
+)
+def test_pad_box_grows_each_side_and_stays_in_frame(box, pad, expected):
+    out = R.pad_box(box, pad)
+    assert out == pytest.approx(expected)
+    assert 0.0 <= out["x"] and 0.0 <= out["y"]
+    assert out["x"] + out["w"] <= 1.0 + 1e-9 and out["y"] + out["h"] <= 1.0 + 1e-9
+
+
+def test_pad_box_leaves_the_input_box_alone():
+    box = {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}
+    R.pad_box(box, 0.05)
+    assert box == {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}
+
+
+@pytest.mark.parametrize(
     "entry",
     [
         {"rush": "main", "t0": 1, "t1": 2, "x": 0.1, "y": 0.1, "w": 0.2},
@@ -200,7 +224,7 @@ def test_cut_policy_maps_redactions_through_the_rewritten_edl(ocr_ctx, monkeypat
     ocr_ctx.profile.values["scan.on_hit"] = "cut"
     write_artifact(ocr_ctx.w("sentences.json"), "sentences", [{"id": 1, "t0": 1.0, "t1": 2.0, "text": f"the key is {FAKE_KEY}"}])
 
-    def fake_build_edl(ctx, extra_cut=None):  # the first piece (source 1-4) goes: only 6-8 remains, at output 0-2
+    def fake_build_edl(ctx, extra_cut=None, prohibit=None):  # the first piece (source 1-4) goes: only 6-8 remains, at output 0-2
         edl = read_artifact(ctx.w("edl.json"), "edl")
         ps = frame_pieces([(6.0, 8.0)], 30.0)
         edl["pieces"] = [
@@ -452,16 +476,30 @@ def test_shorts_are_blurred_too(sample_run):
     short = out / "out" / "short_1.mp4"
 
     def top(path: Path) -> float:
-        """The most detailed of a few frames (the reframe follows the subject; the moving square comes and goes)."""
+        """The most detailed of a few frames (the reframe follows the subject; the moving square comes and goes), at half
+        size: a single pixel of the encoder's noise is averaged away, an edge stays."""
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(path), "-vf", "fps=1/2", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-vf",
+                "fps=1/2,scale=540:960:flags=area",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
             capture_output=True,
             check=True,
         ).stdout
-        frs = np.frombuffer(raw, np.uint8).reshape(-1, 1920, 1080).astype(np.float64)
+        frs = np.frombuffer(raw, np.uint8).reshape(-1, 960, 540).astype(np.float64)
         edge = 0.0
         for f in frs:  # the sharpest edge above the vertical caption band
-            g = f[: int(1920 * 0.62)]
+            g = f[: int(960 * 0.62)]
             lap = -4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
             edge = max(edge, float(np.abs(lap).max()))
         return edge
@@ -483,4 +521,36 @@ def test_shorts_are_blurred_too(sample_run):
         "render.height=360",
     ]
     assert main([*args, "--out", str(out), "--json"]) == 0
-    assert before >= 20 and top(short) <= 0.3 * before  # a sharp edge before; after, only the blur's soft blob
+    assert before >= 40 and top(short) <= 0.2 * before  # a sharp edge before; after, only the blur's soft blob
+
+
+@pytest.mark.parametrize(("hold", "span", "expected"), [([10, 20], (0.9, 1.0), (0.9, 2.0)), ([0, 10], (1.0, 1.1), (0.0, 1.1))])
+def test_held_donor_blurred_through_hold(ctx_factory, hold, span, expected):
+    ctx = ctx_factory()
+    edl = {"source": "take.mkv", "out_fps": 10, "pieces": [dict(src0=0, src1=3, out0=0, out1=3, hold=[hold])]}
+    hit = dict(source="ocr", rush="main", span=span, box=dict(x=0, y=0, w=0.2, h=0.2), rule="test", kind="test")
+    boxes = scan_mod.build_redactions(ctx, edl, [hit], True)
+    assert [(b["t0"], b["t1"]) for b in boxes] == [expected]
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_camera_blur_tracks_output_frames_on_a_trimmed_source(tmp_path):
+    from rushes.picture.camoverlay import _decode
+
+    cam = tmp_path / "cam.mkv"
+    textured_clip(cam, seconds=1)
+    src = dict(path=str(cam), f0=7, frames=3)
+    box = dict(rush="cam", t0=2.0, t1=2.0 + 1 / 30, x=0.0, y=0.0, w=1.0, h=1.0)
+    R.camera_source(src, [box], 59, 30, (W, H))
+    frames = list(_decode(src, (0, 0, W, H), (W, H), 30, "rgb24"))
+    before, hidden, after = [lap_var(frame[60:100, 100:220, 0]) for frame in frames]
+    assert hidden < 0.1 * min(before, after)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_redactions_reported_to_qa_mask_custom_patterns(ocr_ctx):
+    ocr_ctx.profile.values["scan.words"] = ["Settings"]
+    scan_mod.scan(ocr_ctx)
+    redacted = read_artifact(ocr_ctx.w("scan.json"), "scan")["redacted"]
+    assert any(h["kind"] == "word" for h in redacted)
+    assert "Settings" not in json.dumps(redacted)

@@ -85,6 +85,16 @@ def test_windows_without_overlays_is_one_window():
     assert split_windows(10.0, 30, []) == [Window(0.0, 10.0, 0, 300, ())]
 
 
+def test_render_piece_start_uses_audio_offset_plus_picture_delay():
+    from rushes.render.fastpath import piece_starts
+    from rushes.timeline import Piece, video_offset_s
+
+    p = Piece("main", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    ing = {"offsets": {"main": 0.2}, "video_delays": {"main": {"video_delay_ms": 300, "source": "measured"}}}
+    start, frames = piece_starts([p], 30.0, video_offset_s(ing, "main"))[0]
+    assert start == round((p.src0 + 0.2 + 0.3) * 30) == 75 and frames == 30
+
+
 # ---------------------------------------------------------------------------------------------------- media helpers
 
 
@@ -239,7 +249,9 @@ def _full_ctx(tmp_path: Path, **values) -> tuple[Ctx, dict]:
 
     take = _make_take(tmp_path)
     prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
-    prof.values.update(values)
+    prof.values.update(
+        {"matte.enabled": False, "skin.enabled": False, "bokeh.enabled": False} | values
+    )  # pixel stages only when a test asks
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     vs = video_stream(probe(take / "take.mp4"))
     fps = fps_of(vs)
@@ -265,7 +277,7 @@ def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers)
     from rushes.render import ff
     from rushes.stages.render import render
 
-    values = {"skin.enabled": True, "render.keep_mezzanine": True, "render.mezzanine": mezz_codec}
+    values = {"skin.enabled": True, "bokeh.enabled": False, "render.keep_mezzanine": True, "render.mezzanine": mezz_codec}
     values["graphics.enabled"] = True  # the hand-written graphics overlay below belongs to an enabled stage
     if bumpers:  # an intro (with audio) and an outro (no audio), other size and rate: parts of the same single encode
         intro, outro = tmp_path / "intro.mp4", tmp_path / "outro.mov"
@@ -384,13 +396,16 @@ def test_mezzanine_written_by_last_pixel_stage(ctx_factory):
         f = ctx.w("mezz") / "0000.mkv"
         return f.read_text() if f.exists() else None
 
-    assert mezzanine_writer(ctx_factory()) is None
-    assert run_all(ctx_factory()) is None
-    assert mezzanine_writer(ctx_factory(**{"skin.enabled": True})) == "skin"
-    assert run_all(ctx_factory(**{"skin.enabled": True})) == "skin"
-    both = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True})
+    off = {"skin.enabled": False, "bokeh.enabled": False, "matte.enabled": False}
+    assert mezzanine_writer(ctx_factory(**off)) is None
+    assert run_all(ctx_factory(**off)) is None
+    assert mezzanine_writer(ctx_factory(**off | {"skin.enabled": True})) == "skin"
+    assert run_all(ctx_factory(**off | {"skin.enabled": True})) == "skin"
+    both = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": True})
     assert mezzanine_writer(both) == "bokeh" and run_all(both) == "bokeh"
-    skipped = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "stages.skip": ["bokeh"]})
+    no_matte = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": False})
+    assert mezzanine_writer(no_matte) == "skin"  # bokeh without a matte passes through: it never owns the mezzanine
+    skipped = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": True, "stages.skip": ["bokeh"]})
     assert mezzanine_writer(skipped) == "skin"
 
 
@@ -400,7 +415,19 @@ def test_mezzanine_written_by_last_pixel_stage(ctx_factory):
 def _run(take: Path, out: Path, *extra: str) -> int:
     return main(
         ["run", str(take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(out)]
-        + ["--set", "render.width=640", "--set", "render.height=360", *extra]
+        + [
+            "--set",
+            "render.width=640",
+            "--set",
+            "render.height=360",
+            "--set",
+            "matte.enabled=false",
+            "--set",
+            "skin.enabled=false",
+            "--set",
+            "bokeh.enabled=false",
+            *extra,
+        ]
     )
 
 
@@ -435,7 +462,22 @@ def test_failed_gate_keeps_master_and_publish_refuses(sample_run, capsys):
     out, sample_take = sample_run.out, sample_run.take
     rc = main(
         ["run", str(sample_take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(out), "--json"]
-        + ["--set", "render.width=640", "--set", "render.height=360", "--set", "qa.max_pause=0.01", "--to", "qa"]
+        + [
+            "--set",
+            "render.width=640",
+            "--set",
+            "render.height=360",
+            "--set",
+            "matte.enabled=false",
+            "--set",
+            "skin.enabled=false",
+            "--set",
+            "bokeh.enabled=false",
+            "--set",
+            "qa.max_pause=0.01",
+            "--to",
+            "qa",
+        ]
     )  # only qa re-runs (it reads qa.max_pause)
     env = json.loads(capsys.readouterr().out)
     assert rc == 1 and env["error"]["kind"] == "gate_failed"
@@ -525,6 +567,9 @@ def test_publish_refused_when_render_gate_fails_after_a_pass(tmp_path, monkeypat
     assert not run_stage(ctx, st, force=True)
     qa = json.loads(ctx.o("qa.json").read_text())
     assert qa["pass"] is False and qa["failed"] == ["render.frame_count"]
+    (check,) = qa["failed_checks"]
+    assert check["id"] == "render.frame_count" and check["value"] == check["limit"] + 1
+    assert not check["fixable"] and check["command"] is None
     assert ctx.o("master.mp4").exists()  # kept for inspection
     rc = main(pub)
     env = json.loads(capsys.readouterr().out)
@@ -557,7 +602,14 @@ def test_vfr_phone_footage_renders_frame_exact(tmp_path, path):
         *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", take / "phone.mp4"),
     )
     prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
-    prof.values["graphics.enabled"] = True  # the windows path registers a graphics overlay below
+    prof.values.update(
+        {
+            "matte.enabled": False,
+            "skin.enabled": False,
+            "bokeh.enabled": False,
+            "graphics.enabled": True,  # the windows path registers a graphics overlay below
+        }
+    )
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ctx.stage = "ingest"
     ingest(ctx)
@@ -612,6 +664,89 @@ def test_untagged_hd_yuv_bumper_keeps_its_colour(tmp_path):
     assert abs(y - 63) <= 2 and abs(u - 102) <= 2 and abs(v - 240) <= 2, (y, u, v)
 
 
+@ffmpeg_only
+def test_bumper_dissolve_keeps_both_part_counts_and_softens_the_join(tmp_path):
+    from rushes.hardware import mezzanine_encoder
+    from rushes.media import Colour
+    from rushes.render.compose import soften_part_join
+
+    a, b = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    _ff("-f", "lavfi", "-i", "color=red:s=320x180:r=30:d=0.4", "-c:v", "ffv1", a)
+    _ff("-f", "lavfi", "-i", "color=blue:s=320x180:r=30:d=0.4", "-c:v", "ffv1", b)
+    da, db = tmp_path / "soft-a.mkv", tmp_path / "soft-b.mkv"
+    mix = soften_part_join(a, 12, b, 12, 5, 30.0, mezzanine_encoder("ffv1", "yuv420p"), Colour(), da, db)
+    assert mix == 5 and count_frames(da) == count_frames(db) == 12
+
+    def frames(path):
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", path, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, 180, 320, 3)
+
+    before, after = frames(da)[-1], frames(db)[0]
+    assert np.abs(before.astype(float) - after).mean() < 40
+
+
+@ffmpeg_only
+@pytest.mark.parametrize(("na", "nb", "mix"), [(30, 3, 3), (30, 36, 3), (3, 30, 3), (3, 3, 3), (12, 12, 5)])
+def test_a_dissolve_shows_every_frame_once_at_its_own_time(tmp_path, na, nb, mix):
+    """#1128: FFmpeg 6.1 lost the last blended frame when nothing came after it, and the one before was shown twice. Every
+    frame here is a grey of its own, brighter than the one before on each side of the join."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.media import Colour
+    from rushes.render.compose import soften_part_join
+
+    greys = {"a": [16 + 2 * k for k in range(na)], "b": [120 + 2 * k for k in range(nb)]}
+    for name, rows in greys.items():
+        raw = b"".join(bytes([g]) * (64 * 36) + bytes([128]) * (64 * 18) for g in rows)
+        cmd = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "64x36", "-r", "30000/1001", "-i", "-", "-c:v", "ffv1"]
+        subprocess.run(["ffmpeg", "-v", "error", *cmd, tmp_path / f"{name}.mkv"], input=raw, check=True)
+    soft = [tmp_path / "soft-a.mkv", tmp_path / "soft-b.mkv"]
+    enc = mezzanine_encoder("ffv1", "yuv420p")
+    soften_part_join(tmp_path / "a.mkv", na, tmp_path / "b.mkv", nb, mix, 30000 / 1001, enc, Colour(), *soft)
+    shown = []
+    for path in soft:
+        cmd = ["ffmpeg", "-v", "error", "-i", path, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+        raw = subprocess.run(cmd, check=True, capture_output=True).stdout
+        side = [int(f[0]) for f in np.frombuffer(raw, np.uint8).reshape(-1, 64 * 54)]
+        assert all(b > a for a, b in zip(side, side[1:])), side  # none twice, none out of order
+        assert _stamps(path) == _frame_times(len(side))
+        shown += side
+    assert len(shown) == na + nb
+    kept = [*range(na - mix), *range(na + mix, na + nb)]
+    assert [shown[k] for k in kept] == pytest.approx([[*greys["a"], *greys["b"]][k] for k in kept], abs=1)
+
+
+def _stamps(path):
+    """The time of every picture in a file (ms)."""
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts", "-of", "csv=p=0", str(path)]
+    return [int(x) for x in subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.replace(",", " ").split()]
+
+
+def _frame_times(n):
+    return pytest.approx([k * 1001 / 30 for k in range(n)], abs=1)  # the container counts whole ms
+
+
+@ffmpeg_only
+def test_a_conformed_intro_and_a_held_frame_have_one_time_per_frame(tmp_path):
+    """#1128: a stamp rounded down put the last two frames of a 29.97 intro at the same time."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.media import Colour
+    from rushes.render.compose import Source, WindowSources, conform_bumper, hold_frame
+
+    rate, fps, enc = "30000/1001", 30000 / 1001, mezzanine_encoder("ffv1", "yuv420p")
+    intro = tmp_path / "intro.mp4"
+    _ff("-f", "lavfi", "-i", f"testsrc=s=320x180:r={rate}", "-frames:v", "31", "-pix_fmt", "yuv420p", intro)
+    src = WindowSources(fps, rate, 320, 180, "yuv420p", [(0, Source(str(intro), 0, 6))], colour=Colour())
+    assert conform_bumper(intro, src, enc, tmp_path / "part.mkv") == 31
+    _ff("-i", intro, "-frames:v", "1", "-c:v", "ffv1", tmp_path / "one.mkv")
+    hold_frame(tmp_path / "one.mkv", tmp_path / "hold.mkv", 31, fps, enc, Colour())
+    for name in ("part", "hold"):
+        assert _stamps(tmp_path / f"{name}.mkv") == _frame_times(31), name
+
+
 @pytest.mark.parametrize(("plugin", "key"), [("bgblur", "bokeh.enabled"), ("skin", "skin.enabled"), ("glow", None)])
 def test_old_picture_plugins_point_to_their_stages(ctx_factory, plugin, key):
     """picture.plugins once reserved bgblur and skin for v0.2; they are the bokeh and skin stages now, so a profile
@@ -627,3 +762,48 @@ def test_old_picture_plugins_point_to_their_stages(ctx_factory, plugin, key):
     with pytest.raises(StageFailed) as e:
         picture(ctx)
     assert plugin in e.value.message and e.value.fix and (key is None or key in e.value.fix)
+
+
+@ffmpeg_only
+def test_ntsc_overlay_survives_last_frame_of_multi_piece_window(tmp_path):
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import Source, compose_window
+
+    fps, rate = 30000 / 1001, "30000/1001"
+    base, clip, dst = (tmp_path / name for name in ("base.mkv", "clip.mkv", "window.mkv"))
+    _base(base, 2, rate, "black")
+    _base(clip, 3, rate, "white")
+    ov = {"id": "map", "out0": 392 / fps, "out1": 470 / fps, "clip": str(clip)}
+    card = {"id": "card", "out0": 438 / fps, "out1": 470 / fps}
+    window = split_windows(470 / fps, fps, [ov, card])[1]
+    src = _sources(tmp_path, base, 36, fps, {"map": ov}, rate)
+    src.base = [(392, Source(str(base), 0, 36)), (428, Source(str(base), 0, 42))]
+    compose_window(window, src, None, mezzanine_encoder("ffv1", "yuv420p"), dst)
+    assert _gray_frames(dst, 320, 180).mean(axis=(1, 2)).min() > 245
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("rate,fps", [("30", 30.0), ("30000/1001", 30000 / 1001)])
+def test_reencoded_speech_window_preserves_every_frame(tmp_path, rate, fps):
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import compose_window, concat_windows
+
+    base = tmp_path / "counter.mkv"
+    _ff("-f", "lavfi", "-i", f"color=s=320x180:r={rate}:d=3", "-vf", "geq=lum='32+2*N':cb=128:cr=128", "-c:v", "ffv1", base)
+    src = _sources(tmp_path, base, 90, fps, {}, rate)
+    enc = mezzanine_encoder("ffv1", "yuv420p")
+    parts = []
+    for start, end in [(0, 17), (17, 64), (64, 90)]:
+        dst = tmp_path / f"part-{start}.mkv"
+        window = Window(start / fps, end / fps, start, end, ())
+        compose_window(window, src, None, enc, dst)
+        if start == 17:
+            compose_window(window, src, None, enc, dst)
+        parts.append((dst, window.frames))
+    manifest, master = tmp_path / "parts.ffconcat", tmp_path / "master.mkv"
+    concat_windows(parts, fps, manifest)
+    _ff("-safe", "0", "-i", manifest, "-c:v", "ffv1", master)
+    got = _gray_frames(master, 320, 180)
+    assert len(got) == count_frames(master) == 90
+    assert np.all(np.diff(got.mean(axis=(1, 2))) > 0)
+    np.testing.assert_array_equal(got, _gray_frames(base, 320, 180))

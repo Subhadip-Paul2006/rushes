@@ -4,6 +4,8 @@
 
 ## What it does
 
+Chapters go in the description. With cards off, the optional visual ideas prompt and its response schema allow only B-roll footage. Ideas never schedule overlays.
+
 Decides the chapters of the video and a short topic line. Rules always run first: chapters start where the topic changes, about one per `chapter_every` seconds of kept speech, at sentence starts, and each is titled with a short phrase of its own. The topic is the best phrase of the whole transcript. Then the model tier may propose chapters and a topic instead (see [models](../models.md#text-model-tier)): a local server first, a hosted provider only when you configured one. The model only picks sentence ids and wording. Code supplies every timestamp, checks every proposal, and keeps the rules result when no tier gives a valid one.
 
 ### Rules chapters start at topic changes
@@ -50,13 +52,13 @@ A rules topic or chapter title is always a contiguous span of the transcript, ne
 
 English function words only: other languages still get transcript spans, with weaker edge trimming.
 
-## v0.1 status
+## Status
 
-**Simple.** Rule-based chapters and phrase titles, plus model proposals from the text tier, validated by code. Hook and structure planning (which opening to lead with, which sections to reorder or trim) is on the roadmap. The planner never reorders footage in v0.1.
+**Simple.** Rule-based chapters and phrase titles, plus model proposals from the text tier, validated by code. Hook and structure planning (which opening to lead with, which sections to reorder or trim) is on the roadmap. The planner never reorders footage.
 
 ## Why this tool
 
-Deterministic code first, because a model that sets timestamps will sometimes get them wrong. A model answer must match a JSON schema, use only kept sentence ids, each once and in order, and every chapter title (1 to 6 words) and the topic (3 to 8 words) must end on a content word, or it is rejected after one repair round and the next tier, or the rules result, is used. The `cut` stage then maps chapters to output time and checks them against the platform's rules (first chapter at 0:00, at least 3 chapters, each at least 10 seconds).
+Deterministic code first, because a model that sets timestamps will sometimes get them wrong. A model answer must match a JSON schema, use only kept sentence ids, each once and in order, propose at least `plan.min_chapters` chapters whenever the kept sentences can hold that many `plan.chapter_min_gap` apart (fewer would make `cut` drop every chapter, and with them the chapter strip), and every chapter title (1 to 6 words) and the topic (3 to 8 words) must end on a content word, or it is rejected after one repair round and the next tier, or the rules result, is used. Labels and numbers in front of a title are taken off. A chapter title that names a place, person or company nobody said is replaced by the phrase the rules pick there; such a topic is not used. The `cut` stage then maps chapters to output time and checks them against the platform's rules (first chapter at 0:00, at least 3 chapters, each at least 10 seconds).
 
 Alternatives:
 
@@ -68,20 +70,20 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[plan]`, `[llm]` and `retakes.enabled`.
+`[plan]`, `[llm]`, `[graphics]`, `cards.enabled`, `retakes.enabled`, `lint.proper` and `scan.secrets`, `scan.pii` and `scan.words` (what is hidden from a hosted model).
 
 | Key | Default | Meaning |
 |---|---|---|
 | `plan.chapters` | `true` | Build chapters. |
 | `plan.chapter_every` | `120.0` | Rule-based chapters: target spacing in seconds. |
 | `plan.chapter_min_gap` | `10.0` | Minimum seconds between chapters (YouTube needs 10). Also read by `cut`. |
-| `plan.min_chapters` | `3` | Fewer chapters than this means none are published (YouTube needs 3). Also read by `cut`. |
+| `plan.min_chapters` | `3` | Fewer chapters than this means none are published (YouTube needs 3). Also read by `cut`; a model proposal with fewer is re-asked when the take holds that many. |
 | `plan.llm` | `true` | Let the model tier propose 3 to 8 chapters and a topic. With nothing detected or configured, the rules result is used. |
 | `llm.*` | see [models](../models.md#text-model-tier) | Tier settings: `provider` (`auto` by default), `base_url`, `detect`, `local_urls`, `local_model`, `detect_timeout`. |
 
 ## Inputs and outputs
 
-- Input: `work/sentences.json`, `work/flags.json` (flagged sentences are left out of the chapter choice).
+- Input: `work/sentences.json`, `work/flags.json` (flagged sentences are left out of the chapter choice), `edits.json`.
 - `work/plan.json`: `{chapters: [{id, title}], source, topic, topic_source, topic_why, text_tier, keywords}`. `source` is `edits.json`, `rules`, `llm` or `disabled`. `topic_source` is `rules`, `local`, `hosted` or `none`. `text_tier` is `{tier, why, attempts}`: which tier produced the chapters, why, and one record per model tier asked (`tier`, `why`, `ok`, `error`, never a key).
 - `work/plan_llm.json`: the validated model answer and its `tier`, when one was used.
 - `work/salience.json` (`rushes.salience/1`): `{source, why, dropped, sentences: [{id, score, reason, cues, source}]}`,

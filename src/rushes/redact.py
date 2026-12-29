@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from .artifacts import read_artifact
 from .contract import RushesError
+from .holds import split
 
 if TYPE_CHECKING:
     from .pipeline import Ctx
@@ -31,13 +32,22 @@ def pad_box(box: dict, pad: float) -> dict:
     return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
 
 
-def to_output_windows(pieces: list[Piece], s0: float, s1: float) -> list[tuple[float, float]]:
-    """Source seconds ``[s0, s1)`` -> output second windows, one per kept piece it overlaps (cut parts drop out)."""
+def to_output_windows(
+    pieces: list[Piece], s0: float, s1: float, hold_fps: float | None = None, role: str = "main"
+) -> list[tuple[float, float]]:
+    """Source seconds ``[s0, s1)`` -> output second windows, one per overlapping piece. With hold_fps, include every clone of a
+    covered donor in the picture of the rush ``role``."""
     out = []
     for p in pieces:
         a, b = max(s0, p.src0), min(s1, p.src1)
         if b > a:
-            out.append((round(p.out0 + (a - p.src0), 6), round(p.out0 + (b - p.src0), 6)))
+            lo, hi = p.out0 + (a - p.src0), p.out0 + (b - p.src0)
+            if hold_fps and p.held(role):
+                for k, donor, n, held in split(0, p.frames, p.held(role)):
+                    if held and s0 < p.src0 + (donor + 1) / hold_fps and s1 > p.src0 + donor / hold_fps:
+                        lo = min(lo, (p.f0 + k) / hold_fps)
+                        hi = max(hi, (p.f0 + k + n) / hold_fps)
+            out.append((round(lo, 6), round(hi, 6)))
     return out
 
 
@@ -55,13 +65,27 @@ def blur_filters(inp: str, out: str, box: dict, w: int, h: int, tag: str, enable
     """Filtergraph lines blurring ``box`` of ``[inp]`` (a ``w`` x ``h`` frame) into ``[out]``: crop, downscale 24x,
     upscale, Gaussian, put back (only where ``enable`` holds, when given)."""
     x, y, bw, bh = pixel_box(box, w, h)
-    dw, dh = max(2, round(bw / DOWN)), max(2, round(bh / DOWN))
     en = f":enable='{enable}'" if enable else ""
+    patch = box.get("patch")
+    if patch:  # #483: the region's pixels from a clean frame (rushes.patch), laid over it instead of a blur
+        return [
+            f"movie='{_graph_path(patch['file'])}',format=rgba,scale={bw}:{bh}[{tag}c]",
+            f"[{inp}][{tag}c]overlay={x}:{y}:format=auto:eof_action=repeat{en}[{out}]",
+        ]
+    dw, dh = max(2, round(bw / DOWN)), max(2, round(bh / DOWN))
     return [
         f"[{inp}]split[{tag}a][{tag}b]",
         f"[{tag}b]crop={bw}:{bh}:{x}:{y},scale={dw}:{dh}:flags=area,scale={bw}:{bh}:flags=bicubic,gblur=sigma={SIGMA}[{tag}c]",
         f"[{tag}a][{tag}c]overlay={x}:{y}:format=auto{en}[{out}]",
     ]
+
+
+def _graph_path(path: str) -> str:
+    """A file path quoted for a ``movie=`` source inside a filtergraph (option value in single quotes)."""
+    p = str(path)
+    if any(c in p for c in "'\n"):
+        raise RushesError("internal", f"a patch still path cannot be quoted in a filtergraph: {p!r}")
+    return p.replace("\\", "/").replace(":", "\\:")
 
 
 def frame_size(path) -> tuple[int, int]:
@@ -91,17 +115,48 @@ def as_windows(boxes: list[dict], sw: int, sh: int) -> list[dict]:
             fix="re-run the ingest stage",
         )
     return [
-        {"id": f"redact-{i:04d}", "kind": "redact", "out0": b["t0"], "out1": b["t1"], "box": {k: b[k] for k in "xywh"}, "z": -100}
+        {
+            "id": f"redact-{i:04d}",
+            "kind": "redact",
+            "rush": "main" if b.get("rush", "main") in MAIN_NAMES else str(b["rush"]),
+            "out0": b["t0"],
+            "out1": b["t1"],
+            "box": {k: b[k] for k in "xywh"} | ({"patch": b["patch"]} if b.get("patch") else {}),
+            "z": -100,
+        }
         for i, b in enumerate(boxes)
         if b["t1"] > b["t0"]
     ]
+
+
+def camera_source(src: dict, boxes: list[dict], at: int, fps: float, size: tuple[int, int]) -> None:
+    """Attach camera boxes in file frames, so trimming, splitting or holding a run preserves its blur."""
+    offset = src["f0"] - at
+    for box in boxes:
+        if box.get("rush") != "cam":
+            continue
+        a, b = round(box["t0"] * fps), round(box["t1"] * fps)
+        if a < at + src["frames"] and b > at:
+            src.setdefault("blurs", []).append((a + offset, b + offset, box, size))
+
+
+def camera_filters(src: dict, tag: str) -> str:
+    """Insert timed source blurs after trimming and resetting PTS, before any camera crop."""
+    graph = ""
+    for i, (a, b, box, size) in enumerate(src.get("blurs", ())):
+        key = f"{tag}r{i}"
+        enable = f"between(n,{a - src['f0']},{b - src['f0'] - 1})"
+        lines = blur_filters(key + "in", key + "out", box, *size, key, enable)
+        graph += f"null[{key}in];" + ";".join(lines) + f";[{key}out]"
+    return graph
 
 
 def short_graph(boxes: list[dict], inp: str, out: str, sw: int, sh: int, t0: float, t1: float, fps: float) -> list[str]:
     """Blur lines for a clip that shows master output time ``[t0, t1)`` at ``fps``: ``[inp]`` -> ``[out]`` on source
     frames, each box enabled on its own frames (counted from the clip's first frame). ``[]`` when none applies."""
     lines, cur = [], inp
-    hits = [(b, max(0.0, b["t0"] - t0), min(t1, b["t1"]) - t0) for b in boxes if b["t0"] < t1 and b["t1"] > t0]
+    main = [b for b in boxes if b.get("rush", "main") in MAIN_NAMES]  # this clip shows the main rush only
+    hits = [(b, max(0.0, b["t0"] - t0), min(t1, b["t1"]) - t0) for b in main if b["t0"] < t1 and b["t1"] > t0]
     if hits and not (sw > 0 and sh > 0):
         raise RushesError("internal", "redaction boxes exist but the source size is unknown", fix="re-run the ingest stage")
     for k, (b, a, e) in enumerate(hits):

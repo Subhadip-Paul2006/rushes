@@ -4,8 +4,8 @@ I / LRA / TP / M_max   EBU R128 integrated loudness, loudness range, true peak, 
 crest, crest_med       transient peak vs speech RMS; crest_med = median over 400 ms speech windows. Natural close-mic
                        speech: 14-20 dB raw, 10-14 dB well processed, < 8 dB sounds squashed
 crest999               like crest, with the 99.9th percentile of |x| in speech frames as the peak (robust to one stray peak)
-hf_ratio               speech-frame energy above 5 kHz relative to the whole band (dB): brightness / harshness; the qa
-                       ``harshness`` gate compares the master's with the source voice's
+hf_ratio               speech-frame energy above 5 kHz relative to the whole band (dB). The QA harshness gate excludes
+                       energy below 150 Hz from the reference for both the source and finished voice.
 lowmid_ratio           speech energy at 150-400 Hz relative to the whole band (dB): warmth / mud (qa ``lowmid``)
 sub150_ratio           speech energy under 150 Hz relative to the whole band (dB): boom (qa ``boom``)
 bands                  speech-frame energy per band relative to the 400-1k band (dB): boom < 120 Hz ... air 9-16 kHz
@@ -57,6 +57,27 @@ def pause_mask(nfr: int, n: int, sr: int, words: list[tuple[float, float]], gap:
     return ok
 
 
+SILENT_FLOOR = -100.0  # dBFS: the pause floor of a track whose pauses are digital silence
+SPARSE_SPEECH = 0.25  # share of the audio with words: under it, percentiles over the whole track no longer describe speech
+SPARSE_PAD_S = 0.3  # s: the speech region of a sparse track reaches this far around each word
+
+
+def sparse_speech(words: list[tuple[float, float]] | None, dur: float) -> bool:
+    """Whether the words cover so little of ``dur`` seconds that "loud speech" cannot be a percentile of the whole track
+    (a film with a line here and there). The usual talking recording is far over ``SPARSE_SPEECH``."""
+    if not words or dur <= 0:
+        return False
+    return sum(max(0.0, b - a) for a, b in speech_phrases(words, 0.0)) < SPARSE_SPEECH * dur
+
+
+def near_words(centres: np.ndarray, words: list[tuple[float, float]], pad: float = SPARSE_PAD_S) -> np.ndarray:
+    """Which times (s) lie within ``pad`` of a word."""
+    near = np.zeros(len(centres), bool)
+    for a, b in words:
+        near |= (centres >= a - pad) & (centres <= b + pad)
+    return near
+
+
 def window_crest(fr: np.ndarray, act: np.ndarray, per: int = 8) -> float | None:
     """Median over windows of ``per`` speech frames (8 x 50 ms = 400 ms) of sample peak / RMS, dB; None without speech.
 
@@ -93,15 +114,15 @@ BOOM_CUT = 150.0  # Hz: energy under this is boom (with the fundamental of a low
 BOOM_SOURCE_RISE = 1.0  # dB: QA allows this much more sub-150 share than the original source
 
 
-def band_ratio(sp: np.ndarray, sr: int, lo: float | None, hi: float | None) -> float | None:
-    """Energy of ``sp`` (speech frames, joined) between ``lo`` and ``hi`` Hz (None: open) relative to the whole band, dB;
-    None when too short or silent."""
+def band_ratio(sp: np.ndarray, sr: int, lo: float | None, hi: float | None, *, ref_lo: float = 0.0) -> float | None:
+    """Energy between ``lo`` and ``hi`` Hz (None means open) relative to energy from ``ref_lo`` Hz up, in dB.
+    Return None when the speech frames are too short or silent."""
     from scipy import signal  # noqa: PLC0415
 
     if sp.size < 4096:
         return None
     f, p = signal.welch(sp.astype(np.float64), sr, nperseg=4096)
-    tot = float(p.sum())
+    tot = float(p[f >= ref_lo].sum())
     if not np.isfinite(tot) or tot <= 0:
         return None
     sel = (f >= (lo or 0.0)) & (f < (hi or np.inf))
@@ -123,14 +144,18 @@ def _speech(x: np.ndarray, sr: int) -> np.ndarray | None:
     return fr[fdb > np.percentile(fdb, 95) - 30].ravel()
 
 
-def tone_ratios(x: np.ndarray, sr: int) -> dict[str, float | None]:
-    """The tone of the speech frames of ``x``: ``hf_ratio`` (> 5 kHz), ``lowmid_ratio`` (150-400 Hz) and
-    ``sub150_ratio`` (< 150 Hz), each relative to the whole band, dB."""
+def tone_ratios(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None = None) -> dict[str, float | None]:
+    """Speech energy ratios in dB over the kept words when timed. Exclude rumble from the HF reference so
+    high-pass filtering alone cannot raise the measured brightness. Low-mid and sub-150 shares use the whole band."""
+    # Select before estimating speech levels. A loud passage without words can drown out the voice.
+    spans = speech_phrases([(a, b) for a, b in words or [] if b > a], max_gap=0.0)
+    if spans:
+        x = np.concatenate([x[max(0, round(a * sr)) : max(0, round(b * sr))] for a, b in spans])
     sp = _speech(x, sr)
     if sp is None:
         return {"hf_ratio": None, "lowmid_ratio": None, "sub150_ratio": None}
     return {
-        "hf_ratio": hf_ratio(sp, sr),
+        "hf_ratio": band_ratio(sp, sr, HF_CUT, None, ref_lo=BOOM_CUT),
         "lowmid_ratio": band_ratio(sp, sr, *LOWMID),
         "sub150_ratio": band_ratio(sp, sr, None, BOOM_CUT),
     }
@@ -294,7 +319,10 @@ def dynamics_gates(
     }
 
 
-def measure(path: str | Path, words: list[tuple[float, float]] | None = None) -> dict:
+def measure(
+    path: str | Path, words: list[tuple[float, float]] | None = None, loud: list[tuple[float, float]] | None = None
+) -> dict:
+    """``loud``: stretches without words kept for their sound; they are no pauses, so no room tone is read in them."""
     x2, sr = sf.read(str(path), dtype="float32", always_2d=True)
     x = x2.mean(1)  # levels on the mid channel (a centred voice reads as one channel of it); peaks on every channel
     fr, n = frames(x, sr)
@@ -302,10 +330,15 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
         return {"file": str(path), "dur": 0.0, "I": -70.0, "TP": -70.0, "LRA": 0.0, "clipped": 0}
     frms = np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12
     fdb = 20 * np.log10(frms)
-    act = fdb > np.percentile(fdb, 95) - 30
+    pk = pk_sp = float(np.abs(x2).max())
+    near = near_words((np.arange(len(fr)) + 0.5) * n / sr, words) if words and sparse_speech(words, len(x) / sr) else None
+    if near is None or not near.any():
+        act = fdb > np.percentile(fdb, 95) - 30
+    else:  # a line here and there: speech is what is near the words, not the loudest 5 % of the whole track
+        act = near & (fdb > np.percentile(fdb[near], 95) - 30)
+        pk_sp = float(np.abs(x2[: len(near) * n].reshape(len(near), -1)[near]).max())
     sp = fr[act].ravel()
     rms_sp = np.sqrt((sp.astype(np.float64) ** 2).mean()) if sp.size else 1e-12
-    pk = float(np.abs(x2).max())
     live = np.sort(frms[frms > 1e-5])
     q = live[: max(1, len(live) // 10)] if live.size else np.array([1e-12])
     m = r128(path)
@@ -318,7 +351,7 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
         "M_max": m["M_max"],
         "peak": round(db(pk), 2),
         "rms_speech": round(db(rms_sp), 2),
-        "crest": round(db(pk) - db(rms_sp), 2),
+        "crest": round(db(pk_sp) - db(rms_sp), 2),
         "floor": round(db(np.sqrt((q**2).mean())), 1),
         "clipped": int((np.abs(x2) >= 0.999).sum()),
         "speech_frac": round(float(act.mean()), 3),
@@ -333,6 +366,10 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
     res["lowmid_ratio"] = band_ratio(sp, sr, *LOWMID)
     res["sub150_ratio"] = band_ratio(sp, sr, None, BOOM_CUT)
     if words:
-        pm = pause_mask(len(frms), n, sr, words) & (frms > 1e-5)
-        res["floor_pause"] = round(float(np.percentile(fdb[pm], 10)), 1) if pm.sum() >= 4 else None
+        pauses = pause_mask(len(frms), n, sr, [*words, *(loud or [])])
+        pm = pauses & (frms > 1e-5)
+        if pm.sum() >= 4:
+            res["floor_pause"] = round(float(np.percentile(fdb[pm], 10)), 1)
+        else:  # pauses of digital silence (a narration laid on an empty track) are measured: there is no room tone
+            res["floor_pause"] = SILENT_FLOOR if pauses.sum() >= 4 and not pm.any() else None
     return res

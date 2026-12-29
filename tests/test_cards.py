@@ -7,6 +7,7 @@ import json
 import ntpath
 import nturl2path
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -24,6 +25,9 @@ from PIL import Image
 from rushes.captions_place import place_cues
 from rushes.timeline import frame_pieces
 
+from . import programs
+from .conftest import pid_alive
+
 FPS = 30.0
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "source_cards"
 
@@ -33,6 +37,17 @@ FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "source_cards"
 WEDGE_S = 3.0
 # Budget for the detached-child tests: the browser worker starting Playwright cold on a busy machine.
 DETACHED_MS = 15_000
+
+
+def _group_gone(group: int) -> bool:
+    """Whether the worker's process group is gone (on Windows, which has none, the worker itself)."""
+    if os.name == "nt":
+        return not pid_alive(group)
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def _public_resolver(host, port, **_kwargs):  # noqa: ANN001
@@ -397,6 +412,7 @@ def test_js_off_page_fixtures_are_server_rendered_and_capture_ready(fixture_name
     assert len(visible) > 180
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
 @pytest.mark.parametrize(
     ("fixture_name", "phrase"),
     [
@@ -434,6 +450,7 @@ def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, monkeypatch, 
         assert image.width >= 1000 and image.height >= 700
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
 def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypatch):
     from rushes import cards
     from rushes.cards import capture_page
@@ -541,9 +558,13 @@ def test_wedged_dns_worker_is_killed_by_deadline_without_leaking_a_thread_or_pro
     pid = int(pid_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    assert set(threading.enumerate()) == threads_before
+    # The resolver runs in a child process and starts no thread, so nothing it started may still be alive. Compare
+    # only threads that are new since the snapshot: threads left by earlier tests in the same xdist worker (e.g. a
+    # server's daemon handler threads) can finish in the meantime and must not count (#492, #525).
+    assert [thread for thread in threading.enumerate() if thread not in threads_before] == []
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
 def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, monkeypatch):
     from rushes.cards import capture_page
 
@@ -563,8 +584,7 @@ def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, m
 
     assert time.monotonic() - started < WEDGE_S + 1.0
     group = int(group_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.killpg(group, 0)
+    assert _group_gone(group)
     assert "playwright.sync_api" not in sys.modules
 
 
@@ -679,7 +699,7 @@ def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding()
     assert got.body == b"public response"
     assert resolutions == [("example.com", 443)]
     assert backend.stream.connections == [("93.184.216.34", 443)]
-    assert backend.stream.timeouts[0] == pytest.approx(4.0, rel=0.01)
+    assert 2.0 < backend.stream.timeouts[0] <= 4.0 + 1e-6  # what is left of the deadline: less on a busy machine, never more
 
 
 def test_python_fetch_refuses_an_oversize_response_before_reading_its_body():
@@ -869,16 +889,31 @@ def test_python_fetch_cuts_off_a_slow_drip_at_the_absolute_request_deadline():
     assert len(backend.stream.timeouts) >= backend.stream.recv_calls
 
 
-def test_python_fetch_watchdog_interrupts_a_close_delimited_slow_body():
+def test_python_fetch_watchdog_interrupts_a_close_delimited_slow_body(monkeypatch):
+    """The watchdog closes a socket that is stalled mid-body. Its timer fires when the read has stalled, not after a real
+    wait, so the speed of the computer decides nothing."""
     from rushes.cards import _fetch_once
 
+    stalled = threading.Event()
     released = threading.Event()
+    seconds = []
+
+    class WhenStalled(threading.Thread):
+        def __init__(self, interval, function):
+            super().__init__(target=lambda: stalled.wait(30) and function())
+            seconds.append(interval)
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(threading, "Timer", WhenStalled)
 
     class SlowCloseDelimitedStream(_WireSocket):
         def recv(self, max_bytes):
             if self.chunks:
                 return super().recv(max_bytes)
-            released.wait(1.0)
+            stalled.set()
+            released.wait(30)
             return b""
 
         def close(self):
@@ -887,19 +922,18 @@ def test_python_fetch_watchdog_interrupts_a_close_delimited_slow_body():
 
     backend = _WireBackend([b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nx"], socket_class=SlowCloseDelimitedStream)
 
-    started = time.monotonic()
     with pytest.raises(RuntimeError, match="wall-clock deadline exceeded"):
         _fetch_once(
             "https://example.com/slow-close",
             method="GET",
             headers={},
             body=None,
-            timeout_s=0.05,
+            timeout_s=60,
             resolver=_public_resolver,
             **backend.fetch_args,
         )
-    assert released.is_set()
-    assert time.monotonic() - started < 0.5
+    assert stalled.is_set() and released.is_set()
+    assert len(seconds) == 1 and 0 < seconds[0] <= 60
 
 
 def test_pinned_h11_transport_sends_the_hostname_as_http_host_and_tls_sni():
@@ -1502,7 +1536,71 @@ def test_cards_edits_copy_never_persists_a_url_query_token(ctx_factory, monkeypa
     ]
 
 
-@pytest.mark.parametrize("local_html", [False, True])
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_source_card_notes_that_its_picture_was_generated(ctx_factory, tmp_path, monkeypatch):
+    """The upload details name it (#1063), so the step that copies the picture writes down what it is."""
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import load_stages
+    from rushes.stages.cut import timeline
+
+    shot = tmp_path / "note.png"
+    Image.new("RGB", (1200, 800), "white").save(shot)
+    (tmp_path / "note.png.json").write_text('{"generated": true, "capability": "image"}')
+    source = {"phrase": "field note", "url": "https://example.com/note", "screenshot": str(shot)}
+    ctx = ctx_factory(**{"cards.enabled": True, "cards.sources": [source], "render.width": 1920, "render.height": 1080})
+    words = _words("the field note is useful for this example today", start=1.0)
+    pieces = [{"src0": 0.0, "src1": 8.0, "sids": [0]}]
+    timeline(pieces, FPS)
+    write_artifact(ctx.w("words.json"), "words", words)
+    write_artifact(
+        ctx.w("sentences.json"),
+        "sentences",
+        [
+            {
+                "id": 0,
+                "w0": 0,
+                "w1": 8,
+                "t0": 1.0,
+                "t1": words[8]["t1"],
+                "text": "the field note is useful for this example today",
+            }
+        ],
+    )
+    write_artifact(
+        ctx.w("edl.json"),
+        "edl",
+        {
+            "engine": "words",
+            "fps": FPS,
+            "out_fps": FPS,
+            "source": "take.mp4",
+            "pieces": pieces,
+            "runtime": 8.0,
+            "source_duration": 8.0,
+            "cut_sentences": [],
+            "kept_sentences": [0],
+            "chapters": [],
+            "reject": [],
+            "warnings": [],
+        },
+    )
+
+    def drawn(req, _ctx):  # the drawing itself needs a browser
+        clip = tmp_path / "drawn.mov"
+        frames = str(round(req.duration * req.fps))
+        cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=s=64x36:r={req.fps}", "-frames:v", frames]
+        subprocess.run([*cmd, str(clip)], check=True)
+        return SimpleNamespace(clip=clip), "cpu", None
+
+    engine = SimpleNamespace(attempt=drawn, manifest=SimpleNamespace(id="graphics/drawn"))
+    monkeypatch.setattr(type(ctx.engines), "select", lambda *_a, **_k: engine)
+    ctx.stage = "cards"
+    load_stages()["cards"].fn(ctx)
+    [card] = read_artifact(ctx.w("cards.json"), "cards")["cards"]
+    assert card["capture_kind"] == "screenshot" and card["made"] == "picture"
+
+
+@pytest.mark.parametrize("local_html", [False, True, "gone", "twice"])
 def test_missing_playwright_skips_with_exact_notice(ctx_factory, tmp_path, monkeypatch, local_html):
     from rushes.artifacts import read_artifact, write_artifact
     from rushes.pipeline import load_stages, run_stage
@@ -1512,8 +1610,11 @@ def test_missing_playwright_skips_with_exact_notice(ctx_factory, tmp_path, monke
     source = {"phrase": "field note", "url": "https://example.com/note"}
     if local_html:
         html = tmp_path / "note.html"
-        html.write_text("<html><body>field note</body></html>")
+        if local_html != "gone":
+            html.write_text("<html><body>field note</body></html>")
         source["html"] = str(html)
+        if local_html == "twice":
+            source["screenshot"] = str(html)
     ctx = ctx_factory(**{"cards.enabled": True, "cards.sources": [source]})
     words = _words("the field note is useful for this example today", start=1.0)
     pieces = [{"src0": 0.0, "src1": 8.0, "sids": [0]}]
@@ -1552,9 +1653,16 @@ def test_missing_playwright_skips_with_exact_notice(ctx_factory, tmp_path, monke
         },
     )
     monkeypatch.setattr(stage, "browser_info", lambda: {"playwright": "missing", "chromium_exists": False})
-    assert not run_stage(ctx, load_stages()["cards"])
+    told, say = [], ctx.events.notice
+    monkeypatch.setattr(ctx.events, "notice", lambda *a, **kw: (told.append((a[1], kw.get("video_t"))), say(*a, **kw)))
+    done = run_stage(ctx, load_stages()["cards"])
     doc = read_artifact(ctx.w("cards.json"), "cards")
     assert doc["cards"] == []
+    ((message, at),) = told
+    assert "skipped" in message and at == doc["dropped"][0]["out0"] > 0  # and where, for the studio's Watch
+    assert done == (local_html in ("gone", "twice"))
+    if done:
+        return
     assert doc["notice"]["fix"] == "pip install 'rushes[cards]' && playwright install chromium"
 
 
@@ -1696,7 +1804,7 @@ def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch
     )
     from rushes.cards_browser import _chromium_launch_options
 
-    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.65.3")
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.66.0")
     options = _chromium_launch_options(5_000, 1234)
     disable_features = [arg for arg in options["args"] if arg.startswith("--disable-features=")]
     assert len(disable_features) == 1
@@ -1711,7 +1819,7 @@ def test_chromium_launch_refuses_unknown_playwright_minor_outside_namespace(monk
     from rushes.cards import UNSUPPORTED_PLAYWRIGHT_ERROR
     from rushes.cards_browser import _chromium_launch_options
 
-    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.66.0")
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.67.0")
     monkeypatch.delenv("_RUSHES_CARDS_NETWORK_NAMESPACE", raising=False)
 
     with pytest.raises(RuntimeError, match=f"^{UNSUPPORTED_PLAYWRIGHT_ERROR}$"):
@@ -1722,7 +1830,7 @@ def test_chromium_launch_allows_unknown_playwright_minor_inside_namespace(monkey
     from rushes.cards import _DISABLED_BROWSER_FEATURES
     from rushes.cards_browser import _chromium_launch_options
 
-    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.66.0")
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.67.0")
     monkeypatch.setenv("_RUSHES_CARDS_NETWORK_NAMESPACE", "1")
     monkeypatch.setattr("rushes.cards_browser.sys.platform", "linux")
 
@@ -1922,8 +2030,7 @@ def test_capture_deadline_kills_a_wedged_start_process_group(tmp_path, monkeypat
 
     assert time.monotonic() - started < WEDGE_S + 1.0
     group = int(group_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.killpg(group, 0)
+    assert _group_gone(group)
     assert not output.exists() and not output.with_suffix(".part.png").exists()
 
 
@@ -1939,8 +2046,7 @@ def test_browser_info_deadline_kills_a_wedged_start_process_group(tmp_path, monk
     assert time.monotonic() - started < WEDGE_S + 1.0
     assert got["chromium_error"] == "browser inspection timed out"
     group = int(group_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.killpg(group, 0)
+    assert _group_gone(group)
 
 
 def test_worker_exit_kills_a_detached_child(tmp_path, monkeypatch):
@@ -2037,6 +2143,33 @@ def test_capture_deadline_kills_chromium_started_in_a_detached_group(tmp_path, m
     assert not output.exists() and not output.with_suffix(".part.png").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows gives the number of an ended process out again")
+def test_the_end_of_the_browser_stops_only_what_it_started(tmp_path):
+    """It once went by process numbers. One of an ended browser process can by then be anybody's: the test run's, a person's."""
+    from rushes import procs
+    from rushes.cards import _kill_browser_tree
+
+    sleep = "import time; time.sleep(60)"
+    told = tmp_path / "child"
+    starts = f"import pathlib, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', {sleep!r}])"
+    starts += f"; pathlib.Path({str(told)!r}).write_text(str(p.pid)); time.sleep(60)"
+    stranger = subprocess.Popen([sys.executable, "-c", sleep])
+    browser = subprocess.Popen([sys.executable, "-c", starts], creationflags=procs.start_flags())
+    try:
+        procs.put_in_job(browser)
+        until = time.monotonic() + 30
+        while not (told.is_file() and told.read_text(encoding="utf-8")) and time.monotonic() < until:
+            time.sleep(0.05)
+        child = int(told.read_text(encoding="utf-8"))
+        assert programs.alive(child)
+        _kill_browser_tree(browser, {stranger.pid})
+        assert browser.poll() is not None and programs.gone(child)
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        browser.kill()
+
+
 def test_user_screenshot_is_copied_and_gets_word_timed_marker_boxes(tmp_path):
     from rushes.cards import capture_screenshot
 
@@ -2069,3 +2202,35 @@ def test_default_resolver_is_looked_up_at_call_time(monkeypatch):
 
     for fn in (cards._resolve_public_target, cards.validate_public_url, cards._run_browser):
         assert inspect.signature(fn).parameters["resolver"].default is None
+
+
+def test_the_source_card_keeps_out_of_the_caption_band():
+    from rushes.caption_band import Band
+    from rushes.cards import CARD_BOX
+    from rushes.stages.cards import card_box
+
+    band = Band(0.18, 0.7875, 0.64, 0.156, 0.915)
+    box, how = card_box(band)
+    assert how == "lift" and not band.hits(box) and box[2:] == CARD_BOX[2:]
+    assert box[1] >= 0.05
+    low = Band(0.18, 0.6, 0.64, 0.3, 0.85)  # too little room above for the full card: it shrinks
+    box, how = card_box(low)
+    assert how == "shrink" and not low.hits(box) and box[3] < CARD_BOX[3]
+    assert card_box(None) == (CARD_BOX, None)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows has no process groups")
+def test_a_name_that_takes_too_long_says_so_where_a_group_that_is_gone_may_not_be_signalled(monkeypatch):
+    """The program that looks it up can end in the moment it is given up; macOS then answers "not permitted"."""
+    from rushes import cards
+
+    real = os.killpg
+
+    def like_macos(pgid, sig):
+        real(pgid, sig)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", like_macos)
+    monkeypatch.setattr(cards, "_remaining_seconds", lambda *_a: 0.0)
+    with pytest.raises(TimeoutError, match="host resolution"):
+        cards._resolve_with_deadline(None, "example.invalid", 443, None, time.monotonic)

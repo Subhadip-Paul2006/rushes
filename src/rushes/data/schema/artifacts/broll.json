@@ -197,16 +197,119 @@
             "type": "integer",
             "minimum": 1,
             "description": "the window's end (exclusive clip frame): past it the clip holds, slows or loops"
+          },
+          "made": {"enum": ["picture", "clip", "none", "unknown"], "description": "Whether the file the person put in was itself generated (rushes.made_facts)."},
+          "generated": {
+            "type": "object",
+            "description": "only when the span shows generated media (an insert with a generate prompt, rushes#259): provider, model, prompt, asset; such a span keeps the speaker on screen (layout screen+cam)"
+          },
+          "picture": {
+            "type": "object",
+            "description": "the window's measured look and what the stage did: bars (pillarbox/letterbox shares), motion (mean luma change over 1 s), still, fit (cover | blur | null: picture.fit), box (the picture inside the bars, normalised x, y, w, h), push ([1.0, end scale] or null); focus (rushes.broll_focus: moves, settled boxes with scale, phone_px and clear_of_band, left_out, source) when the insert has a focus box or track; screen (mode, max_tilt_deg, frames) for a tilt or fan entry"
+          },
+          "min_on_screen_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "this span's on-screen floor: the larger of the insert's min_s and broll.min_on_screen_s scaled by picture detail (0 for a montage shot)"
+          },
+          "montage": {
+            "type": "boolean",
+            "description": "only on a montage shot: with broll.min_gap_s 0, a span whose floor would run into the next insert's phrase cuts straight to that picture (it ends where the next starts), with no floor"
+          },
+          "voice_out": {"$comment": "as voice, where the span ends (cut.split_edits): the next words lead the way back to the speaker by lead frames, then its fade out starts", "type": "object", "required": ["f", "lead", "onset", "prev_end"]},
+          "voice": {
+            "type": "object",
+            "required": [
+              "f",
+              "lead",
+              "onset",
+              "prev_end"
+            ],
+            "properties": {
+              "id": {"type": "string", "pattern": "^split:[0-9a-f]{10,}(-[0-9]+)?$", "description": "only with cut.split_edits: cut.straight_joins takes it back"},
+              "key": {"type": "array"},
+              "reason": {"type": "string"},
+              "f": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "lead": {
+                "type": "integer"
+              },
+              "onset": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "prev_end": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "description": "cut.voice_lead_frames: the change's output frame, the set lead, and when the next words start and the last ones end (output s)"
           }
         },
         "additionalProperties": true
       }
+    },
+    "suggestions": {
+      "description": "Advisory search phrases or crop changes for long gaps, in output seconds.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["out0", "out1", "at", "kind"],
+        "properties": {
+          "out0": {"type": "number", "minimum": 0},
+          "out1": {"type": "number", "minimum": 0},
+          "at": {"type": "number", "minimum": 0},
+          "kind": {"enum": ["search", "crop"]},
+          "query": {"type": "string", "minLength": 1}
+        },
+        "if": {"properties": {"kind": {"const": "search"}}},
+        "then": {"required": ["query"]},
+        "additionalProperties": false
+      }
+    },
+    "sources": {
+      "type": "object",
+      "description": "Where the pictures of others in the spans are from, by name, mostly the insert's (rushes.footage; within): what the source file beside each says. null: a found picture without a source that fits it",
+      "additionalProperties": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "required": [
+          "title",
+          "maker",
+          "page",
+          "licence"
+        ]
+      }
+    },
+    "within": {
+      "type": "object",
+      "description": "The names in sources of the pictures an insert shows, where they are not one of its own name: a reel, a wall or another video has several, or two inserts have a name in common",
+      "additionalProperties": {"type": "array", "items": {"type": "string"}}
     },
     "dropped": {
       "type": "array",
       "items": {
         "type": "object"
       }
+    },
+    "min_on_screen_s": {
+      "type": "number",
+      "minimum": 0,
+      "description": "broll.min_on_screen_s: the profile's on-screen floor for every span (seconds)"
+    },
+    "focus_min_phone_px": {
+      "type": "number",
+      "minimum": 0,
+      "description": "broll.focus_min_phone_px: qa's broll_focus_legible floor for a settled focus box's width on a 390 px phone"
     }
   },
   "additionalProperties": false

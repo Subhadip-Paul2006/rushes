@@ -1,10 +1,11 @@
 import { expect, test } from '@playwright/test';
+import { drawn, waitIdle } from './util';
 
 test('take list shows single and multi-file takes', async ({ page }) => {
   await page.goto('');
-  await expect(page.getByRole('heading', { name: 'Takes' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Projects/ })).toBeVisible();
   const sample = page.locator('[data-take="sample-take"]');
-  await expect(sample).toContainText(/Finished|Running/); // run.spec may be running it in the other worker
+  await expect(sample).toContainText(/Done|Running/); // run.spec may be running it in the other worker
   const obs = page.locator('[data-take="obs-take"]');
   await expect(obs).toContainText('3 files');
   await expect(obs.getByLabel('Sources')).toContainText('Camera');
@@ -15,6 +16,7 @@ test('take list shows single and multi-file takes', async ({ page }) => {
 
 test('shortcut sheet opens with ? and closes with Escape', async ({ page }) => {
   await page.goto('');
+  await drawn(page);
   await page.keyboard.press('Shift+?');
   const sheet = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
   await expect(sheet).toBeVisible();
@@ -36,9 +38,9 @@ test('the tokenised URL redirects to drop ?t= and the page runs on the per-port 
 
 test('a take that never ran: the event stream is refused (4404) and the run view says so calmly', async ({ page }) => {
   await page.goto('#/take/obs-take/screen-tutorial/run');
-  await expect(page.getByText('No run yet', { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'This take has not run yet' })).toBeVisible();
-  const src = page.getByLabel('Sources of this take');
+  await expect(page.getByRole('status').filter({ hasText: 'Not started' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'This project has not run yet' })).toBeVisible();
+  const src = page.getByLabel('Footage of this project');
   await expect(src).toContainText('Camera');
   await expect(src).toContainText('Screen');
   await expect(src).toContainText('Program');
@@ -46,13 +48,13 @@ test('a take that never ran: the event stream is refused (4404) and the run view
 
 test('bad deep links show an error instead of a fake run', async ({ page }) => {
   await page.goto('#/take/no-such-take/talking-head/run');
-  await expect(page.getByRole('heading', { name: 'No take called no-such-take' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Back to all takes' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Run', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'No project called no-such-take' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Back to projects' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0);
   await expect(page.getByText('Reconnecting', { exact: true })).toHaveCount(0);
 });
 
-test('Run again asks before starting a replacement run', async ({ page }) => {
+test('a finished project opens where its video can be watched and changed', async ({ page }) => {
   await page.route('**/api/takes', (route) =>
     route.fulfill({
       contentType: 'application/json',
@@ -64,23 +66,21 @@ test('Run again asks before starting a replacement run', async ({ page }) => {
     }),
   );
   await page.goto('');
-  let prompt = '';
-  page.once('dialog', async (d) => {
-    prompt = d.message();
-    await d.dismiss();
-  });
-  await page.getByRole('button', { name: 'Run again' }).click();
-  expect(prompt).toContain('Run finished-take again?');
+  await page.getByRole('button', { name: 'Open', exact: true }).click();
+  await expect(page).toHaveURL(/#\/take\/finished-take\/talking-head\/review$/);
+  await page.goBack();
+  await page.getByRole('button', { name: 'Outputs', exact: true }).click(); // the files it made are one press away too
+  await expect(page).toHaveURL(/#\/take\/finished-take\/talking-head\/outputs$/);
 });
 
 test('completed take detail asks before starting another run', async ({ page }) => {
+  await waitIdle(page);
   await page.goto('#/take/sample-take/talking-head/run');
-  await expect(page.getByText('Idle', { exact: true })).toBeVisible();
-  let prompt = '';
-  page.once('dialog', async (d) => {
-    prompt = d.message();
-    await d.dismiss();
-  });
-  await page.getByRole('button', { name: 'Run', exact: true }).click();
-  expect(prompt).toBe('Run sample-take again? A new full run may replace outputs for talking-head.');
+  // Another spec may have started a run on the shared mock take just now: wait for it to end.
+  await expect(page.getByRole('status').filter({ hasText: /Done|Stopped/ })).toBeVisible({ timeout: 40_000 });
+  await page.getByRole('button', { name: 'More: cancel run, output folder, shortcuts' }).click();
+  await page.getByRole('menuitem', { name: /Run again|Run from the start/ }).click();
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toContainText('Run “Welcome to the sample take” again? A new full run may replace its videos for the profile Talking head.');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
 });

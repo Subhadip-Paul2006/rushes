@@ -1,5 +1,7 @@
 Rushes
-Copyright 2026 The Rushes authors
+Copyright 2026 Jordan Allen Lewis and the Rushes contributors
+
+Rushes was created by Jordan Allen Lewis, who maintains it.
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
@@ -9,9 +11,27 @@ Third-party material included in this repository keeps its own licence:
   - skills/video-use/     MIT          (see skills/video-use/LICENSE and UPSTREAM.md)
   - src/rushes/vendor/video_use/  MIT  (timeline_view.py from video-use; see LICENSE and UPSTREAM.md there)
   - skills/packaging/     MIT          (see skills/packaging/LICENSE and UPSTREAM.md)
+  - skills/agent-video-editor/ MIT     (see skills/agent-video-editor/LICENSE and UPSTREAM.md)
   - examples/sample-take/ CC0-1.0      (see examples/sample-take/MANIFEST.md)
-  - src/rushes/data/fonts/  OFL-1.1  (Inter 400 and 700, Copyright 2016 The Inter Project Authors;
+  - src/rushes/data/fonts/  OFL-1.1  (Inter 400, 500 and 700, Copyright 2016 The Inter Project Authors;
                              see src/rushes/data/fonts/OFL-inter.txt)
+  - src/rushes/data/fonts/Anton-Regular.ttf  OFL-1.1
+                            (see src/rushes/data/fonts/OFL-anton.txt)
+  - src/rushes/data/fonts/ChauPhilomeneOne-Regular.ttf  OFL-1.1
+                            (see src/rushes/data/fonts/OFL-chau-philomene-one.txt)
+  - src/rushes/data/fonts/AbrilFatface-Regular.ttf  OFL-1.1
+                            (see src/rushes/data/fonts/OFL-abril-fatface.txt)
+  - src/rushes/data/scenes/icons.json  MIT  (outlines of Phosphor Icons 2.1.1, Copyright 2020 Phosphor Icons)
+  - src/rushes/data/scenes/world.json  public domain  (Natural Earth 5.1.2, naturalearthdata.com)
+  - src/rushes/data/scenes/coast.json  public domain  (Natural Earth 5.1.2, 1:50m countries, naturalearthdata.com)
+  - src/rushes/data/scenes/relief.png  free to use and redistribute  (averaged to a quarter degree from the ETOPO1 Global
+                            Relief Model, NOAA National Centers for Environmental Information, doi:10.7289/V5C8276M)
+  - src/rushes/data/fonts/instrument-serif/  OFL-1.1  (Instrument Serif Regular and Italic, Copyright 2022 The
+                            Instrument Serif Project Authors; see src/rushes/data/fonts/OFL-instrument-serif.txt)
+
+The optional example interview is an excerpt from NASA Earth Science Subject Matter Experts Interviews
+(https://svs.gsfc.nasa.gov/14553/). Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio
+(public domain). NASA does not endorse Rushes. See examples/example-interview/MANIFEST.md.
 
 Rushes calls external programs (for example FFmpeg, whisper.cpp, auto-editor, DeepFilterNet, gitleaks) as separate
 processes; they are not distributed with Rushes and keep their own licences. See components/registry.yaml.

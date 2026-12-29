@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -151,6 +152,32 @@ def test_choose_scores_mood_and_tempo_and_always_offers_none(pack):
     assert all(p["key"] == ["music", p["section"]] and p["reason"] for p in picks)
     one = ss.choose(cat, secs, mood="focus")
     assert {p["chosen"] for p in one} == {"focus-drone"}
+
+
+def test_a_reason_names_the_section_in_plain_words_and_the_takes_pace_without_repeating_itself(pack):
+    """#460: on a talking-head take "mood calm for a calm body" read as the speaker's body, and said calm twice."""
+    import re
+
+    cat = ss.catalogue(pack, None)
+    words = _words(50)  # under a minute: one section, all of it under the speech
+    (p,) = ss.choose(cat, ss.sections(50.0, words), words=words)
+    assert p["section"] == "body" and p["chosen"] == "calm-pad"  # the data keeps its key; only the words change
+    why = p["reason"]
+    assert "body" not in why
+    wpm = round(len([w for w in words if 0.0 <= w[0] < 50.0]) / (50.0 / 60.0))
+    assert f"speech at {wpm} words a minute" in why and "bpm" in why
+    said = re.findall(r"[a-z]+", why.lower())
+    assert [w for w in said if said.count(w) > 1 and len(w) > 3] == []
+    assert ss.say_section("body") == "the main section" and ss.say_section("intro") == "the intro"
+    # three sections: the intro that keeps the main section's track says so in the same words
+    secs = ss.sections(120.0, _words(120))
+    picks = ss.choose(cat, secs, mood="calm", words=_words(120))
+    assert all("body" not in q["reason"] for q in picks)
+    assert "kept from the main section" in picks[0]["reason"] and "as sound.music_mood asks" in picks[1]["reason"]
+    for q in picks:
+        said = re.findall(r"[a-z]+", q["reason"].lower())
+        assert [w for w in said if said.count(w) > 1 and len(w) > 3] == [], q["reason"]
+    assert "words a minute" not in ss.choose(cat, ss.sections(50.0, []))[0]["reason"]  # no words, no pace
 
 
 def test_forced_track_and_unknown_track(pack):
@@ -367,8 +394,7 @@ def test_mix_sfx_places_each_sound_on_its_event(pack):
     mix = np.zeros((n, 2), np.float32)
     snd = {"click-soft": sf.read(str(pack / "click-soft.flac"), dtype="float32")[0]}
     out, recs = ss.mix_sfx(mix, SR, [{"kind": "punch-in", "t": 2.0, "ref": "m", "asset": "click-soft"}], snd, -16.0, 16.0)
-    nz = np.flatnonzero(np.abs(out[:, 0]) > 1e-6)
-    assert abs(nz[0] / SR - 2.0) < 0.002 and recs[0]["gain_db"] < 0
+    assert abs(ss.accent_peak(out[:, 0], SR) / SR - 2.0) < 0.002 and recs[0]["gain_db"] < 0
     assert np.allclose(out[:, 0], out[:, 1])
 
 
@@ -474,3 +500,52 @@ def test_an_edit_that_opens_and_closes_on_words_still_fades(pack):
     kinds = [f["kind"] for f in info["fades"]]
     assert kinds[0] == "in" and kinds[-1] == "out"
     assert info["fades"][0]["t1"] == 0.2 and abs(bed[0]).max() < 1e-3
+
+
+def _bed(name, bpm, mood):
+    return ss.Asset(name, Path(name), "music", "pack", {"bpm": bpm, "mood": mood, "licence": "CC0-1.0"})
+
+
+@pytest.mark.parametrize("mood", ss.MOODS)
+def test_a_mood_a_person_asks_for_is_the_mood_that_plays(pack, mood):
+    """The main section's slow tempo range belongs to "auto": with it, a warm track beat the upbeat one for "upbeat"."""
+    from rushes.audio import library
+
+    cat = ss.catalogue(pack, None)
+    lo, hi = next((lo, hi) for m, lo, hi in library.MOOD_BANDS if m == mood)
+    beside = [_bed(f"near-{m}", b, m) for m, b in (("warm", 90), ("calm", 70), ("focus", 62), ("upbeat", 103)) if m != mood]
+    for tracks in (cat, [*beside, _bed("wanted", (max(lo, 50) + min(hi, 130)) / 2, mood)]):
+        moods = {a.id: a.mood for a in tracks}
+        for secs in (ss.sections(50.0, _words(50)), ss.sections(120.0, _words(120))):
+            picks = ss.choose(tracks, secs, mood=mood, words=_words(120))
+            assert {moods[p["chosen"]] for p in picks} == {mood}
+            assert not [p["reason"] for p in picks if "999" in p["reason"] or " 0-" in p["reason"]]
+            assert tracks is cat or all("inside" in p["reason"] for p in picks)  # the pack's warm track is 1 bpm under
+
+
+def test_auto_music_is_chosen_as_before(pack):
+    cat = ss.catalogue(pack, None)
+    picks = ss.choose(cat, ss.sections(120.0, _words(120)))
+    assert [(p["chosen"], p["mood"]) for p in picks] == [("upbeat-pulse", "upbeat"), ("calm-pad", "calm"), ("calm-pad", "warm")]
+    assert "inside the 60-95 range" in picks[1]["reason"]
+
+
+def test_only_a_chosen_mood_makes_the_stages_run_again():
+    from rushes.audio import soundrun
+
+    for same in ({"sound.music": "auto", "sound.music_mood": "auto"}, {"sound.music": "warm-keys", "sound.music_mood": "upbeat"}):
+        assert soundrun.mood_key(same) == same
+    one, two = (soundrun.mood_key({"sound.music": "auto", "sound.music_mood": m})["sound.music_mood"] for m in ("calm", "warm"))
+    assert one != "calm" and one != two
+
+
+def test_both_stages_that_choose_music_use_that_key(tmp_path):
+    from rushes.pipeline import REGISTRY, Ctx, load_stages
+    from rushes.profiles import load
+
+    load_stages()
+    prof = load("vlog", overrides=["sound.music=auto", "sound.music_mood=upbeat", "cut.engine=highlights", "cut.on_beat=always"])
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "x", profile=prof)
+    for name in ("cut", "audio"):
+        values = REGISTRY[name].key_values(ctx, prof.subset(REGISTRY[name].reads))
+        assert values["sound.music_mood"] != "upbeat", name

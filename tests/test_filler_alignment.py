@@ -8,8 +8,10 @@ import json
 
 import pytest
 
-from rushes import align, models
+from rushes import align, deps, models
 from rushes.models import CORE_CMD
+
+from .conftest import heard_voice
 
 TRIMS = {"transcribe.language": "en", "transcribe.align": "auto", "cut.fillers": "remove"}
 PIP = 'pip install "rushes[align]"'
@@ -79,10 +81,10 @@ def test_language_note_offers_a_real_option():
 def test_readiness_parses_the_registry_once(monkeypatch, ort):
     """Review: readiness parsed registry.yaml twice per call (about 200 ms); the parse is cached per file version."""
     ort(True)
-    models._LOAD_CACHE.clear()
+    deps._PARSED.clear()
     calls = []
-    real = models.yaml.safe_load
-    monkeypatch.setattr(models.yaml, "safe_load", lambda t: calls.append(1) or real(t))
+    real = deps.yaml.load
+    monkeypatch.setattr(deps.yaml, "load", lambda t, Loader: calls.append(1) or real(t, Loader=Loader))  # noqa: N803
     for _ in range(5):
         align.readiness()
     assert len(calls) == 1
@@ -253,7 +255,7 @@ def test_transcribe_writes_the_align_record(ctx_factory, ort, fetched):
     ort(True)
     ctx = ctx_factory(**TRIMS, **{"transcribe.engine": "auto"})
     (ctx.take / "transcript.srt").write_text("1\n00:00:00,500 --> 00:00:02,000\nSo uh we go.\n")
-    ctx.w("voice.wav").write_bytes(b"")
+    heard_voice(ctx.w("voice.wav"))
     tr.transcribe(ctx)
     rec = read_artifact(ctx.w("transcribe.json"), "transcribe")["align"]
     assert rec["problem"] == "model not fetched" and rec["fix"] == CORE_CMD and rec["rerun"] is True

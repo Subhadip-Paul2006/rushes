@@ -1,14 +1,18 @@
 # Rushes design
 
+> **Design record, written in December 2026.** It explains why Rushes is built this way. Parts of it are built, parts have
+> changed. For the live plan see [ROADMAP.md](../../ROADMAP.md); for how it works today see
+> [architecture.md](../architecture.md) and the [stage pages](../stages/README.md).
+
 ## North Star
 
-> Putting the user in the driver seat of this agentic automated AI video production studio tool and let them fully interact and shape and mold the video alongside the agent to produce exactly what they want; if they want to be totally hands off that should also be supported.
+The creator sits beside the AI and can shape any part of the video, down to a single cut. A creator who prefers to hand
+over the whole run can do that too.
 
-Every feature is checked against this: the creator can steer any decision the agent makes, and can also hand the
-whole run to the agent with the same quality gates.
+Every feature is checked against this, and the quality gates are the same either way.
 
-> It should also display what it's working on but also working on next, preparing, thinking about, deciding between,
-> etc. It needs to give full transparent visibility into the AI agent.
+Rushes shows what it is doing, what comes next, and which options it is weighing, so the work of the AI agent is fully
+visible.
 
 **Agent mind.** Transparency comes from structured events, never scraped logs. D1 events gain these types:
 
@@ -101,7 +105,7 @@ run on a laptop, safe to publish from, and good enough to replace manual editing
 - Generating footage, voices, faces or music. Rushes edits what was recorded.
 - Hosting or a cloud service. Rushes is a local tool; nothing runs on a server Rushes operates.
 - Recording. Rushes reads what any recorder produced; an optional cursor logger is the only capture helper (v0.3).
-- Beating Resolve or Premiere at manual colour, VFX or multitrack music editing.
+- Beating desktop NLEs at manual colour, VFX or multitrack music editing.
 
 **Anti-goals** (would make it a failure even if it technically works)
 
@@ -357,7 +361,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/plan.json` | `rushes.plan/1` | plan | chapters by sentence id, layout hints, proposals and their validation result |
 | `work/edl.json` | `rushes.edl/2` | cut (+ scan) | pieces `{rush, src0, src1, out0, out1, f0, f1}`, kept and cut sentence ids with reasons, chapters in output time, fps, runtime |
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
-| `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
+| `work/matte/<range>.mkv` | | matte | FFV1 gray16 alpha per consumer-scoped piece range (also in the range cache) |
 | `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
 | `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, chapterstrip, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |
@@ -477,7 +481,6 @@ Every family ships a fake engine and `rushes.testing.engine_contract(engine, sam
 | `face` | frames -> boxes, landmarks, blendshapes | MediaPipe, YuNet |
 | `ocr` | frames -> text boxes | RapidOCR, Tesseract |
 | `graphics` | template + params + window -> alpha clip | HyperFrames / Remotion 4.x |
-| `thumbnail_render` | template + params -> PNG + word boxes | HyperFrames still, Playwright, Pillow |
 | `llm` | prompt + schema -> proposal | none, openai-compatible (local first), openai, anthropic |
 
 ### 8.7 Hardware abstraction
@@ -523,6 +526,84 @@ v0.1's `rushes.llm` stays the only path to a model. Additions:
 - `skills/rushes/SKILL.md` is the procedure; it tells agents to edit profiles and edits files, never code, and to stop
   before publishing.
 - A thin MCP server may be generated from the contract after v1.0 (not a goal before).
+
+### 8.10 Web UI look and components
+
+The studio (`rushes serve`, ADR 0019), desktop window and setup use black, white and grey.
+Gold draws the eye to the playhead. Soft blue marks your choices. Keep both small. Never tint a pane, a control or the window; only a changed span on the voice track carries a light tint.
+The main button uses the text colour for its fill. Tabs and selected rows use weight and shades of grey.
+
+`ui/src/lib/tokens.ts` defines the palette. Components use its CSS variables. `ui/tests/unit/accents.test.ts`
+checks the desktop copies. The theme is System, Dark or Light. System follows the OS while the page is open.
+
+**What each mark means**
+
+Shape and words carry the same meaning in greyscale.
+
+| Meaning | Mark |
+|---|---|
+| Where you are | A gold line with a head. Windows setup uses it on the progress strip. On the Mac disk image, the last gold arrow points to Applications. |
+| What you picked | A blue ring around the selected piece or the control with keyboard focus |
+| What you changed | A blue edge and time label on a dragged cut. A dashed outline shows what comes back. Hatching shows what goes. |
+| Kept | Solid, in the text colour |
+| Cut out or rejected | Dim grey, hatched, struck through, hollow or half height |
+| Done | A tick in the text colour |
+| Needs a look | A warning icon and words in the text colour, or a broken outline |
+| Failure or deletion | Red with an icon and words that say what failed or what will go |
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `bg` / `surface` / `raised` / `hover` | `#0b0c0f` / `#121315` / `#18191c` / `#202225` | `#f9fafb` / `#ffffff` / `#f4f5f7` / `#e8e9ee` | sidebar and window, panes, controls and popovers, hover and selection |
+| `line` / `lineStrong` | `#26282b` / `#67696c` | `#dedfe4` / `#85868a` | hairlines between panes, borders that carry meaning |
+| `text` / `muted` / `faint` | `#ecedef` / `#afb1b5` / `#919296` | `#151619` / `#515256` / `#626367` | text by importance |
+| `accent` / `accentText` | `#ecedef` / `#0b0c0f` | `#151619` / `#ffffff` | the primary action |
+| `here` | `#ffc300` | `#a07a00` | playhead (`--c-playhead`) |
+| `you` / `youText` | `#6cc5ff` | `#0066a8` | keyboard focus (`--c-focus`), choices and pending edits |
+| `success` / `warning` | `#ecedef` | `#151619` | done, needs a look: the text colour, told apart by icon, word and shape |
+| `danger` / `dangerFill` | `#f2716a` / `#b63132` | `#b63132` / `#b63132` | what failed, errors, destructive buttons |
+
+**Measured contrast (WCAG 2)**
+
+Lines need 3:1 and words need 4.5:1. Both contrast settings give the same ratios on these backgrounds.
+
+| Theme and mark | `bg` | `surface` | `raised` | `hover` |
+|---|---|---|---|---|
+| Dark, gold line | 12.16:1 | 11.56:1 | 10.93:1 | 9.92:1 |
+| Dark, blue lines and words | 10.31:1 | 9.80:1 | 9.26:1 | 8.40:1 |
+| Light, amber line | 3.81:1 | 3.98:1 | 3.65:1 | 3.28:1 |
+| Light, blue lines and words | 5.80:1 | 6.06:1 | 5.55:1 | 5.00:1 |
+
+Scales, also from `tokens.ts`: text 11, 12, 13 (body), 15, 18, 22 and 28 px; spacing 2 to 64 px in twelve steps; four
+control heights (24, 28, 32, and 44 for touch); radii 3, 5, 8 and 12 px; motion 120 ms (fast, exit), 180 ms (enter),
+240 ms (panels), all off under `prefers-reduced-motion` or the Reduce motion setting. A Playwright census
+(`ui/tests/e2e/census.facelift.spec.ts`) checks on every screen, in both themes, that sizes, radii, control heights
+and colours are the scale's and that a screen has one primary action.
+
+Contrast, weight, size and spacing show what matters. Hairlines and one step in shade separate panes.
+Keyboard focus has a 2 px blue ring. A clicked text field shows a grey ring until you press Tab.
+The preview keeps its colours in both themes. The profile sets the colours of captions and graphics in the video.
+App chrome is not selectable text (no stray caret or selection when clicking around); paths, commands and transcripts
+stay selectable.
+
+The window is an inverted L: a sidebar (232 px, or a 52 px rail) with Projects, Profiles, Hardware and Settings, and
+beside it a 44 px toolbar (where you are, the views of the place, its one primary action), the view, a 320 px
+inspector where the view has one, and a 28 px status bar. Every action is a command in one registry
+(`ui/src/lib/commands.svelte.ts`): the command palette, the shortcut sheet, the rebinding in Settings, the status
+bar's hints and a native menu bar all read from it. What differs between a browser tab and a desktop window is in
+`ui/src/lib/platform.ts` alone (`ui/README.md`, "Native shell").
+
+Generic controls come from maintained open-source libraries, not hand-rolled code: shadcn-svelte components (MIT,
+copied into `ui/src/lib/components/ui`) on bits-ui primitives (MIT: dialog, tabs, radio group, select, dropdown menu,
+tooltip, slider, with their keyboard and focus behaviour), Tailwind CSS v4 (MIT, build time), Lucide icons (ISC) and
+svelte-sonner toasts (MIT). The shadcn colour variables are written from the same palette (`shadcnVars`). Domain views
+(timeline, before / after, live scrub, the preview box) stay custom.
+
+The home page lists projects (take folders) with a state and one next action each (not started, running with a
+percentage, needs review, done, stopped), and leads with **New project**: name a folder, add footage (upload, or copy
+files into the folder shown; files are picked up as they arrive), pick or make a profile, start. The run view's preview
+box is a state machine with something useful in every state: where to add footage, the take itself before a run (with
+its facts and Start run), the stage checklist while a run starts, the live frame, the cause and fix of a failure with
+Retry, and the finished video.
 
 ## 9. Profile system
 
@@ -736,14 +817,13 @@ grain measured on flat background and re-added; optional face sharpen (unsharp, 
 
 - **Does:** places the camera over the primary rush in screen formats. Styles: `rounded` (default; analytic
   anti-aliased rounded rectangle, inset ring, two-layer soft shadow), `circle`, `cutout` (uses the matte). Ported
-  framing: a static crop around the median face box (no tracker wobble). Ported smart corner: the corner under the
-  overlay is scored per sentence group by edge density plus frame difference; it moves only between sentence groups,
-  never mid-sentence, after at least `min_dwell` seconds, when the other corner is calmer than `calm_ratio` of the
-  busy one; when both corners are busy it ducks out. Morphs (0.35 s, cubic) between full-frame face and corner when a
-  face piece is adjacent; pops otherwise.
+  framing: one static crop around the median face box over visible spans (no tracker wobble). By default the scored
+  corners choose one take-wide placement; only at least 20 seconds of sustained obstruction permits a recorded cubic
+  move. Cut-outs union a cached stationary attached-foreground mask into their temporally clamped alpha. Morphs
+  (0.35 s, cubic) between full-frame face and corner when a face piece is adjacent; appearances ease otherwise.
 - **Output:** alpha overlay clips per run of screen pieces, boxes registered in `work/overlays/camoverlay.json` for caption avoidance.
-- **Gates:** overlay never overlaps a registered caption box or graphic; no moves mid-sentence; border <= 2 px at
-  1080p equivalent.
+- **Gates:** overlay never overlaps a registered caption box or graphic; geometry is fixed except recorded eased
+  changes; static foreground alpha does not flicker; border <= 2 px at 1080p equivalent.
 - **Tests:** corner chooser property tests (hysteresis: no move within `min_dwell`; deterministic), synthetic render
   of one frame per style compared with a golden still (SSIM >= 0.99).
 
@@ -816,8 +896,8 @@ ADR 0008. Templates (`lower-third/*`, `link-card/*`, `chapter-card/*`, `end-card
 a parameter schema, rendered once per cue as alpha clips by the `graphics` port (HyperFrames pinned, telemetry off; or
 Remotion 4.x plugin). Cues come from rules (lower third at the first sentence; link card when a registered link phrase
 is spoken, at most once per link, at least 20 s apart; chapter card at each chapter) or the edits file. Placement
-avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals are
-waterfall entries (binary opacity, overlapping 1-2 frames, power4.out), exits are mirrored power4.in, travel about 12 %
+avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals reveal
+the surface and text together (all content starts within two frames, binary opacity, power4.out), exits are mirrored power4.in, travel about 12 %
 of the frame; SFX for card in/out are optional CC0 sounds placed by the audio stage's SFX bus.
 
 - **Gates:** template lint (no remote URLs, fonts loaded, eases parsed, durations within bounds); rendered clip has an
@@ -827,10 +907,11 @@ of the frame; SFX for card in/out are optional CC0 sounds placed by the audio st
 
 ### 10.13b chapterstrip (picture) — new, off by default
 
-The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small current-chapter label
-uses those boundaries in one selected corner (`strip_corner`) as either a translucent pill or plain shadowed text
-(`strip_style`). It leaves the first chapter's first three seconds clean, fades at boundaries, and is suppressed under
-designed cards and full-frame base overlays. Each visible span is a transparent still registered in
+The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small chapter-start label
+uses the plan's specific title for `strip_duration` seconds as either a translucent pill or plain shadowed text
+(`strip_style`). Consecutive duplicate titles merge; screen layouts use `strip_screen_corner` in the lower third above
+captions and away from camera overlays, avoiding top chrome. It eases in/out and is suppressed under designed cards
+and full-frame base overlays. Each visible span is a transparent still registered in
 `work/overlays/chapterstrip.json`, so captions avoid it and the normal render composites it. Profiles targeting Shorts
 and derived Shorts omit it. The implementation uses the core image renderer and bundled font, with no graphics engine.
 
@@ -875,11 +956,10 @@ cut, ±1.5 s) and the contact sheet. Records every engine, backend and plugin wi
 
 - **package:** v0.1 (title scoring, description template, chapters, tags, lint, optional LLM variants validated by
   code). **New:** link list from the brand with UTM-free plain URLs by default; platform field limits from specs.
-- **thumbnails:** ADR 0010. Ported frame picker (blendshapes, eye contact relative to the take's median pose, blink,
-  sharpness), cut-out (matte port on a still, choke, translucent-edge decontamination, optional rim), HTML templates
-  with text-behind-subject occlusion rules, scorecard at 320x180 and 168x94 (OCR every word, contrast >= 4.5 behind
-  glyphs, words <= 4, face 20-55 % height, bottom-right clear, greyscale check, clutter), three candidates from
-  different templates.
+- **thumbnails:** one direct path: distinct real-frame picks, one cached head-and-shoulders matte per candidate,
+  schema-checked creative direction, deterministic assembly into `rushes.thumb-brief/1`, and the built-in compositor.
+  Retained gates cover face/eyes, privacy, 320 px legibility, clipped skin/text, subject bleed and candidate distance;
+  unavailable models or assets degrade to an honest procedural layout marked for review.
 - **shorts:** v0.1 window finder; **new** layouts: face-centred 9:16 crop from the face track (One-Euro smoothed),
   stacked screen-over-face for screen formats (neither cropped blind), word-highlight captions within platform safe
   zones; audio sliced from the finished master so loudness matches; gates on duration, safe zones and loudness.
@@ -1025,7 +1105,7 @@ contract); docs page updated in the right Diataxis quadrant; CHANGELOG line appe
 
 *(diataxis: four kinds, never mixed; documentation-and-adrs: ADRs, drift detection, prose review.)*
 
-Target layout of `docs/` (built with MkDocs Material, MIT, to GitHub Pages; the README stays the landing page):
+Target layout of `docs/` (built with MkDocs Material, MIT; the README stays the landing page):
 
 | Kind | Purpose | Pages (initial) |
 |---|---|---|
@@ -1113,7 +1193,7 @@ Only decisions that change what gets built and that the evidence cannot settle. 
 Decided by evidence (recorded so they are not re-asked): Apache-2.0; hosting under the maintainer's account; HyperFrames
 as the graphics renderer; BiRefNet + temporal filter as the default matte; no telemetry; GitHub Discussions instead of
 a chat server; no self-hosted CI runners on a public repository (fork PRs would execute on the maintainer's machine);
-docs on GitHub Pages without a custom domain.
+docs without a site of their own.
 
 ## 19. What is left to the builder
 

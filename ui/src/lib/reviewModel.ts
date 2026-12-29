@@ -1,8 +1,9 @@
 // The review pack (R2) as one decision list in output time, plus the feedback a person gives on it. Pure.
-import type { Feedback, FeedbackDecision, FeedbackNote, ReviewPack, SignoffGroup } from './types';
+import type { Feedback, FeedbackDecision, FeedbackNote, NoteMark, ReviewPack, SignoffGroup } from './types';
 import { DECISION_ID, PROPOSED } from './changes';
+import { overlayName, plainOverlay, plainReasons, plainTrim } from './decisionText';
 
-export type DecisionKind = 'chapter' | 'cut' | 'removed' | 'trim' | 'graphic' | 'overlay' | 'move' | 'caption';
+export type DecisionKind = 'chapter' | 'cut' | 'removed' | 'trim' | 'graphic' | 'overlay' | 'move' | 'caption' | 'picture' | 'sound';
 
 export interface Decision {
   id: string;
@@ -13,33 +14,35 @@ export interface Decision {
   t1: number;
   label: string;
   text: string;
+  reason?: string;
+  /** A piece or a removed stretch without words: its place in the recording (seconds), for its picture. */
+  shot?: { t0: number; t1: number };
   stale: boolean;
   /** Whether feedback can approve / reject it (rushes.feedback/1 ids; a word trim is shown, not voted on). */
   votable: boolean;
 }
 
-export const KIND_COLOR: Record<DecisionKind, string> = {
-  cut: 'var(--c-source)', removed: 'var(--c-safety)', chapter: 'var(--c-derived)', graphic: 'var(--c-derived)',
-  overlay: 'var(--c-picture)', caption: 'var(--c-words)', trim: 'var(--c-safety)', move: 'var(--c-picture)',
-};
+const ORDER: Record<DecisionKind, number> = { chapter: 0, cut: 1, removed: 2, trim: 3, graphic: 4, overlay: 5, move: 6, caption: 7, picture: 5, sound: 8 };
 
-const ORDER: Record<DecisionKind, number> = { chapter: 0, cut: 1, removed: 2, trim: 3, graphic: 4, overlay: 5, move: 6, caption: 7 };
+const SOUND: Record<string, string> = { music: 'Music', ambience: 'Room sound', sfx: 'Sound effect' };
 
-function trim(s: string, n = 140): string {
-  const t = s.replace(/\s+/g, ' ').trim();
+function trim(s: string | undefined, n = 140): string {
+  const t = (s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 }
+
+const silent = (e: { src0: number; src1: number }, words?: unknown[]) => (words?.length ? {} : { shot: { t0: e.src0, t1: e.src1 } });
 
 export function decisions(pack: ReviewPack): Decision[] {
   const out: Decision[] = [];
   const cuts = [...pack.cuts].sort((a, b) => a.out0 - b.out0);
   for (const c of cuts)
-    out.push({ id: c.id, rev: c.rev, kind: 'cut', t0: c.out0, t1: c.out1, label: `Piece ${c.n}`, text: trim(c.text), stale: c.stale, votable: true });
+    out.push({ id: c.id, rev: c.rev, kind: 'cut', t0: c.out0, t1: c.out1, label: `Piece ${c.n}`, text: trim(c.text) || trim(c.reason) || 'A piece without words', ...silent(c, c.sids), stale: c.stale, votable: true });
   for (const r of pack.removed) {
     // Where it was cut out: the output start of the first kept piece after it (the end of the video otherwise).
     const after = cuts.find((c) => c.src0 >= r.src1 - 1e-6);
     const t = after ? after.out0 : pack.runtime;
-    out.push({ id: r.id, rev: r.rev, kind: 'removed', t0: t, t1: t, label: 'Removed', text: `${trim(r.text)}${r.reasons.length ? ` — ${r.reasons.join(', ')}` : ''}`, stale: r.stale, votable: true });
+    out.push({ id: r.id, rev: r.rev, kind: 'removed', t0: t, t1: t, label: 'Removed', text: [trim(r.text) || 'A part without words', r.reasons.length ? plainReasons(r.reasons) : ''].filter(Boolean).join(' · '), ...silent(r, r.text ? [1] : []), stale: r.stale, votable: true });
   }
   // Trims are in take time: placed where that source time plays in the output (a cut trim, at its junction).
   const outAt = (src: number): number => {
@@ -49,13 +52,12 @@ export function decisions(pack: ReviewPack): Decision[] {
   for (const tr of Array.isArray(pack.trims) ? pack.trims : []) {
     if (typeof tr?.src0 !== 'number') continue;
     const t = outAt(tr.src0);
-    const what = `${tr.action === 'cut' ? 'Cut' : 'Kept'} ${tr.reason || 'trim'}`;
-    out.push({ id: tr.id, rev: tr.rev, kind: 'trim', t0: t, t1: t, label: 'Trim', text: trim(`${what}: “${tr.text}”${tr.why ? ` (${tr.why})` : ''}`), stale: !!tr.stale, votable: false });
+    out.push({ id: tr.id, rev: tr.rev, kind: 'trim', t0: t, t1: t, label: 'Trim', text: trim(plainTrim(tr)), stale: !!tr.stale, votable: false });
   }
   for (const m of Array.isArray(pack.moves) ? pack.moves : []) {
     if (typeof m?.out0 !== 'number') continue;
-    const zoom = typeof m.scale0 === 'number' && typeof m.scale1 === 'number' ? ` ${m.scale0.toFixed(2)}→${m.scale1.toFixed(2)}x` : '';
-    out.push({ id: m.id, rev: m.rev, kind: 'move', t0: m.out0, t1: typeof m.out1 === 'number' ? m.out1 : m.out0, label: `Camera ${String(m.kind).replace(/[-_]+/g, ' ')}`, text: trim(`${zoom.trim()}${m.reason ? `${zoom ? ' · ' : ''}${m.reason}` : ''}`), stale: !!m.stale, votable: true });
+    const zoom = typeof m.scale0 === 'number' && typeof m.scale1 === 'number' ? `Zoom ${Math.round(m.scale0 * 100)}% to ${Math.round(m.scale1 * 100)}%` : '';
+    out.push({ id: m.id, rev: m.rev, kind: 'move', t0: m.out0, t1: typeof m.out1 === 'number' ? m.out1 : m.out0, label: /^(punch-in|region-punch-in|reaction-punch-in|push-in|pull-out|screen-zoom|ken-burns)$/.test(m.kind) ? 'Camera zoom' : 'Camera movement', text: zoom, reason: m.reason, stale: !!m.stale, votable: true });
   }
   for (const c of pack.chapters)
     out.push({ id: c.id, rev: c.rev, kind: 'chapter', t0: c.t, t1: c.t, label: 'Chapter', text: c.title, stale: c.stale, votable: true });
@@ -64,7 +66,11 @@ export function decisions(pack: ReviewPack): Decision[] {
     out.push({ id: g.id, rev: g.rev, kind: 'graphic', t0: g.out0, t1: g.out1, label: titleCase(g.kind), text: trim(p || g.template), stale: g.stale, votable: true });
   }
   for (const o of pack.overlays)
-    out.push({ id: o.id, rev: o.rev, kind: 'overlay', t0: o.out0, t1: o.out1, label: `${titleCase(o.kind)} overlay`, text: `${o.owner}`, stale: o.stale, votable: true });
+    out.push({ id: o.id, rev: o.rev, kind: 'overlay', t0: o.out0, t1: o.out1, label: overlayName(String(o.kind)), text: plainOverlay(String(o.owner)), stale: o.stale, votable: true });
+  for (const [list, label] of [[pack.broll, 'Extra footage'], [pack.cards, 'Source card'], [pack.layout, 'Full-screen camera']] as const)
+    for (const b of list ?? []) out.push({ id: b.id, rev: b.rev, kind: 'picture', t0: b.out0, t1: b.out1, label, text: trim(b.phrase || b.text || b.kind), reason: b.reason, stale: b.stale, votable: true });
+  for (const x of pack.sound ?? [])
+    if (x.out0 != null && x.out1 != null && x.choice !== 'none') out.push({ id: x.id, rev: x.rev, kind: 'sound', t0: x.out0, t1: x.out1, label: SOUND[x.kind] ?? 'Sound', text: trim(x.choice), reason: x.reason, stale: x.stale, votable: true });
   for (const c of pack.captions)
     out.push({ id: c.id, rev: c.rev, kind: 'caption', t0: c.t0, t1: c.t1, label: 'Caption', text: trim(c.text), stale: c.stale, votable: true });
   for (const d of out) if (d.votable) d.votable = DECISION_ID.test(d.id);
@@ -80,13 +86,14 @@ function titleCase(s: string): string {
  * The decision the playhead is in: among the spans that contain t, the one that started last (ties: the later in
  * list order, so a caption inside a piece wins over the piece). Points (removed, chapters) count for 0.25 s.
  */
-export function currentIndex(list: Decision[], t: number, kinds?: Set<DecisionKind>): number {
+export function currentIndex(list: Decision[], t: number, kinds?: Set<DecisionKind>, picked?: string | null): number {
   let best = -1;
   for (let i = 0; i < list.length; i++) {
     const d = list[i];
     if (kinds && !kinds.has(d.kind)) continue;
     const end = d.t1 > d.t0 ? d.t1 : d.t0 + 0.25;
     if (d.t0 <= t + 1e-6 && t < end) {
+      if (picked && d.id === picked) return i;
       if (best < 0 || d.t0 >= list[best].t0) best = i;
     }
   }
@@ -112,17 +119,17 @@ export function emptyFeedback(): FeedbackState {
 }
 
 /** Toggle: the same action twice clears the vote. */
-export function vote(s: FeedbackState, d: Decision, action: 'approve' | 'reject'): FeedbackState {
+export function vote(s: FeedbackState, d: Pick<Decision, 'id' | 'rev'>, action: 'approve' | 'reject'): FeedbackState {
   const votes = { ...s.votes };
   if (votes[d.id]?.action === action) delete votes[d.id];
   else votes[d.id] = { action, rev: d.rev, note: votes[d.id]?.note };
   return { ...s, votes, dirty: true };
 }
 
-export function addNote(s: FeedbackState, t: number, text: string): FeedbackState {
+export function addNote(s: FeedbackState, t: number, text: string, mark?: NoteMark | null): FeedbackState {
   const clean = text.trim();
   if (!clean) return s;
-  const notes = [...s.notes, { t: Math.round(t * 1000) / 1000, text: clean }].sort((a, b) => a.t - b.t);
+  const notes = [...s.notes, { t: Math.round(t * 1000) / 1000, text: clean, ...(mark ? { mark } : {}) }].sort((a, b) => a.t - b.t);
   return { ...s, notes, dirty: true };
 }
 
@@ -141,10 +148,17 @@ export function fromFeedback(fb: Feedback | null | undefined): FeedbackState {
   const s = emptyFeedback();
   if (!fb) return s;
   for (const e of fb.decisions ?? []) {
+    if (e.note?.startsWith(PROPOSED)) continue; // a proposed reject (a typed direction) is a pending change, not a vote
     if (e.action === 'approve' || e.action === 'reject') s.votes[e.id] = { action: e.action, rev: e.rev ?? '', note: e.note };
   }
   s.notes = (fb.notes ?? []).filter((n) => !n.text.startsWith(PROPOSED));
   return s;
+}
+
+/** How many rejects Apply would act on. One for a decision the edit no longer has was applied already, from the command
+ *  line or by an agent, which leave feedback.json as it was. */
+export function openRejects(s: FeedbackState, list: Decision[]): number {
+  return list.filter((d) => s.votes[d.id]?.action === 'reject').length;
 }
 
 /** A vote given on an earlier rev of the decision: the decision changed since. */

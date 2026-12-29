@@ -10,12 +10,15 @@ copies it into a private temporary tree, and moves the files in only when every 
 if a later one fails. Another profile of the same take whose stage key is the same
 copies them in instead of re-running: switching profile never re-runs analyze or transcribe unless a key they read
 changed. Files are copied, never linked: some writers truncate in place. The newest ``KEEP`` keys per stage stay.
+
+``rushes.kept`` keeps the results of the other stages in the same format below the run folder (``home``).
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -25,7 +28,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .artifacts import plain_rel
 from .cache import file_lock
+from .contract import RushesError
+from .folders import SHORT_WAIT_S, move_folder
 from .util import log
 
 if TYPE_CHECKING:
@@ -34,15 +40,18 @@ if TYPE_CHECKING:
 SCHEMA = "rushes.stage_store/2"
 KEEP = 3
 MANIFEST = "manifest.json"
-_RECORD_SKIP = ("status", "at", "key", "secs", "inputs", "error", "kind", "fix", "note", "planned_key")
+LISTS = (".json", ".txt")  # in this order they go out, a list before the texts of what it names
+_RECORD_SKIP = ("status", "at", "key", "secs", "inputs", "error", "kind", "fix", "note", "planned_key", "asked_key")
 
 
 def root(ctx: Ctx) -> Path:
     return Path(ctx.take) / "_rushes" / ".stages"
 
 
-def entry(ctx: Ctx, name: str, key: str) -> Path:
-    return root(ctx) / name / key
+def entry(ctx: Ctx, name: str, key: str, home: Path | None = None) -> Path:
+    if plain_rel(key) is None or "/" in key:  # it names a folder, and a run folder's records hold keys
+        raise RushesError("internal", f"not a stage key: {key!r}", fix="run the project again")
+    return (Path(home) / ".stages" if home else root(ctx)) / name / key
 
 
 class _Hashing:
@@ -69,12 +78,7 @@ def _copy(src: Path, dst: Path) -> tuple[int, str]:
 
 def _safe_rel(rel: object) -> str | None:
     """``rel`` when it is a strictly relative POSIX path with no empty, ``.`` or ``..`` part (else None)."""
-    if not isinstance(rel, str) or not rel or "\\" in rel or "\0" in rel or rel.startswith("/"):
-        return None
-    parts = rel.split("/")
-    if any(p in ("", ".", "..") for p in parts):
-        return None
-    return rel
+    return plain_rel(rel)
 
 
 def _inside(base: Path, p: Path) -> bool:
@@ -91,10 +95,14 @@ def _locked(stage_dir: Path) -> Iterator[None]:
         yield
 
 
-def save(ctx: Ctx, name: str, key: str, produced: list[str], record: dict[str, Any]) -> bool:
+def save(
+    ctx: Ctx, name: str, key: str, produced: list[str], record: dict[str, Any], *, home: Path | None = None, **also: Any
+) -> bool:
     """Keep ``produced`` (run-folder relative files the stage wrote under ``key``) and the stage record. True when the
-    store holds the key afterwards (saved now, or already there); False when it could not (never fails a run)."""
-    d = entry(ctx, name, key)
+    store holds the key afterwards (saved now, or already there); False when it could not (never fails a run). ``home``:
+    the folder whose ``.stages`` is meant, instead of the take's; nothing is pruned there. ``also`` goes into the
+    manifest."""
+    d = entry(ctx, name, key, home)
     try:
         with _locked(d.parent):
             if (d / MANIFEST).exists():
@@ -108,12 +116,14 @@ def save(ctx: Ctx, name: str, key: str, produced: list[str], record: dict[str, A
                     size, sha = _copy(ctx.outdir / rel, tmp / "files" / rel)
                     files.append({"path": rel, "size": size, "sha256": sha})
                 rec = {k: v for k, v in record.items() if k not in _RECORD_SKIP}
-                man = {"schema": SCHEMA, "stage": name, "key": key, "files": files, "record": rec}
-                (tmp / MANIFEST).write_text(json.dumps(man))
-                tmp.replace(d)
+                man = {"schema": SCHEMA, "stage": name, "key": key, "files": files, "record": rec, **also}
+                man.update(take=str(ctx.take), outdir=str(ctx.outdir))
+                (tmp / MANIFEST).write_text(json.dumps(man), encoding="utf-8")
+                move_folder(tmp, d, seconds=SHORT_WAIT_S)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-            _prune(d.parent)
+            if home is None:
+                _prune(d.parent)
         return True
     except OSError as e:
         log(f"{name}: not kept in the take store ({e})")
@@ -264,15 +274,20 @@ def _copy_in(store: _Dirs, tmp: _Dirs, plan: list[tuple[str, dict]], name: str, 
 def _commit(tmp: _Dirs, bak: _Dirs, out: _Dirs, rels: list[str]) -> None:
     """Move every staged file into the run folder; on any failure, undo the moves already made (each file a restore
     replaced comes back from its backup) and raise. Backups live in their own temporary folder (``bak``), apart from
-    the staged tree, so no restored path can name one."""
+    the staged tree, so no restored path can name one. What says something about other files (``LISTS``) goes out before
+    the first of them changes and comes in after the last: a kill never leaves it beside those of another result."""
     done: list[tuple[str, str | None]] = []  # (rel, backup name in bak or None)
+    lists = [rel for end in LISTS for rel in rels if rel.endswith(end)]
     try:
-        for i, rel in enumerate(rels):
+        for i, rel in enumerate([*lists, *(rel for rel in rels if rel not in lists)]):
             backup = None
             if _exists(out, rel):
                 backup = str(i)
                 _move(out, rel, bak, backup)
             done.append((rel, backup))
+            if rel not in lists:
+                _move(tmp, rel, out, rel)
+        for rel in reversed(lists):
             _move(tmp, rel, out, rel)
     except BaseException:
         for rel, backup in reversed(done):
@@ -280,7 +295,8 @@ def _commit(tmp: _Dirs, bak: _Dirs, out: _Dirs, rels: list[str]) -> None:
                 if backup is None:
                     parent, _, leaf = rel.rpartition("/")
                     base = out.get(parent)
-                    os.unlink(leaf, dir_fd=base) if _FD else os.unlink(base / leaf)
+                    with contextlib.suppress(FileNotFoundError):  # it had not come yet
+                        os.unlink(leaf, dir_fd=base) if _FD else os.unlink(base / leaf)
                 else:
                     _move(bak, backup, out, rel)
             except OSError as e:
@@ -288,15 +304,31 @@ def _commit(tmp: _Dirs, bak: _Dirs, out: _Dirs, rels: list[str]) -> None:
         raise
 
 
-def restore(ctx: Ctx, name: str, key: str) -> dict | None:
+def _discard_ingest(store: _Dirs, d: Path) -> None:
+    """Free the key under the stage lock. Only remove the whole entry once it is under a private name."""
+    rel = d.relative_to(store.root).as_posix()
+    if not _safe_rel(rel):
+        return
+    store.get(rel)
+    with tempfile.TemporaryDirectory(prefix=".store-old-", dir=store.root) as trash:
+        store.get(Path(trash).name)
+        if _FD:
+            _move(store, rel, store, f"{Path(trash).name}/entry")
+        else:
+            store.recheck()
+            move_folder(d, Path(trash) / "entry", seconds=SHORT_WAIT_S, again=store.recheck)
+
+
+def restore(ctx: Ctx, name: str, key: str, *, home: Path | None = None) -> dict | None:
     """Copy a stored result for ``key`` into the run folder; its stage record, or None when there is none or it is not
     exactly what its manifest says (paths, links, sizes, SHA-256). Nothing is left in the run folder unless every file
     checks out and every move succeeds."""
-    d = entry(ctx, name, key)
+    d = entry(ctx, name, key, home)
+    anchor = Path(home or ctx.take)
     out = Path(ctx.outdir)
     try:
         with _locked(d.parent):
-            man = json.loads((d / MANIFEST).read_text())
+            man = json.loads((d / MANIFEST).read_text(encoding="utf-8"))
             if man.get("schema") != SCHEMA or man.get("key") != key or man.get("stage") != name:
                 return None
             plan = []
@@ -308,25 +340,34 @@ def restore(ctx: Ctx, name: str, key: str) -> dict | None:
                 plan.append((rel, f))
             # the store is walked from the take folder down (_rushes/.stages/<stage>/<key>/files/...), never following a
             # link, so no folder of it swapped after a check can point the restore at another tree
-            below = (d / "files").relative_to(ctx.take).as_posix()
+            below = (d / "files").relative_to(anchor).as_posix()
             out.mkdir(parents=True, exist_ok=True)
             tmp_path = Path(tempfile.mkdtemp(prefix=".store-", dir=out))
             bak_path = Path(tempfile.mkdtemp(prefix=".store-bak-", dir=out))
-            hs = [_Dirs(Path(ctx.take), create=False), _Dirs(tmp_path, create=True), _Dirs(bak_path, create=False)]
+            hs = [_Dirs(anchor, create=False), _Dirs(tmp_path, create=True), _Dirs(bak_path, create=False)]
             store, tmp, bak = hs
             try:
                 dest = _Dirs(out, create=True)
                 hs.append(dest)
                 if not _copy_in(store, tmp, [(rel, f) for rel, f in plan], name, below):
                     return None
-                _commit(tmp, bak, dest, [rel for rel, _ in plan])
+                files = [rel for rel, _ in plan]
+                # As in pipeline, keep path repairs out of the stage's code fingerprint.
+                relocate = importlib.import_module(".relocate", __package__)
+                record = relocate.restored(ctx, man, tmp_path, files)
+                if record is None:
+                    if name == "ingest":
+                        _discard_ingest(store, d)
+                    return None
+                _commit(tmp, bak, dest, files)
             finally:
                 for h in hs:
                     h.close()
                 shutil.rmtree(tmp_path, ignore_errors=True)
                 shutil.rmtree(bak_path, ignore_errors=True)
-            (d / MANIFEST).touch()  # most recently used
-            return dict(man.get("record") or {})
+            with contextlib.suppress(OSError):
+                (d / MANIFEST).touch()  # most recently used
+            return record
     except (OSError, ValueError, KeyError, TypeError) as e:
         if not isinstance(e, FileNotFoundError):
             log(f"{name}: not restored from the take store ({e})")

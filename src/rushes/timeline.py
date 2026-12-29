@@ -6,18 +6,35 @@ output seconds, and ``f0``/``f1`` are frame indices at the **output** frame rate
 deliberate gap: its conformed frame count separates the pieces around the hook, and the EDL records that insertion.
 Stored output frames are authoritative, so separately rendered parts never drift against the voice.
 
+A cold open (``rushes.cold_open``) copies a line from the body to the head: its pieces carry ``copy``, and the same
+take time then plays twice. Take time maps to the body (``to_output``), and the copies are a run of their own, before the
+body, wherever words are placed (``runs``).
+
 A word belongs to the output when at least ``min_share`` (default half) of its duration lies inside kept pieces; its
 output times are clipped to the piece(s) it lands in. A word that spans a cut between two kept pieces maps to one
 contiguous output interval, because the pieces are adjacent on the output.
+
+**Sound beside the picture.** ``src0``/``src1`` and ``f0``/``f1`` are the picture's. At a join the sound may change some
+frames before the picture (a J-cut) or after it (an L-cut, or a word that sounds on): the piece after the join carries
+``split`` with ``s``, the seconds the sound changes later than the picture (negative: earlier). Inside a piece picture and
+sound stay together, and no length changes. ``heard`` gives a piece as it is heard, ``heard_pieces`` the same for the
+EDL's rows; words and take times are placed by them (``words_in_pieces``, ``to_output``).
+
+Invariants:
+- An edit without ``split`` is heard exactly where it is seen. Test: tests/test_word_over_scene.py::test_without_an_offset_nothing_changes
+- The sound of a join moves whole samples, so no length changes. Test: tests/test_word_over_scene.py::test_the_sound_runs_on_under_the_next_picture
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 _EPS = 1e-6  # tolerance at piece edges, in seconds (far below one frame)
 _NDIGITS = 6  # output times are stored to the microsecond, so JSON round-trips them exactly
+MIN_CHAPTER_S = 10.0  # the shortest chapter YouTube takes
+TAIL_CLONE = 2  # baseline rounding guard past a rush's last conformed frame
 
 
 @dataclass(frozen=True)
@@ -29,10 +46,64 @@ class Piece:
     out1: float
     f0: int
     f1: int
+    hold: tuple[tuple[int, int], ...] = ()  # [k0, k1) frame offsets shown as a still (``rushes.holds``)
+    word_ends: tuple[tuple[float, float, float], ...] = ()  # (original start, original end, corrected end) in take time
+    copy: bool = False  # a cold open's copy of a line that also plays in the body
+    sound0: float = 0.0  # its sound starts this much later than its picture (s; negative: earlier)
+    sound1: float = 0.0  # and ends this much later
+    cam_hold: tuple[tuple[int, int], ...] = ()  # the same as ``hold``, for the picture of a separate camera file
 
     @property
     def frames(self) -> int:
         return self.f1 - self.f0
+
+    def held(self, role: str) -> tuple[tuple[int, int], ...]:
+        """The stretches of the piece shown as a still in the picture of the rush ``role`` ("main", "cam")."""
+        return self.cam_hold if role == "cam" else self.hold
+
+
+def heard(p: Piece) -> Piece:
+    """The piece as it is heard: the same piece unless a join beside it is split."""
+    if not p.sound0 and not p.sound1:
+        return p
+    a, b = p.sound0, p.sound1
+    return replace(p, src0=p.src0 + a, out0=p.out0 + a, src1=p.src1 + b, out1=p.out1 + b, sound0=0.0, sound1=0.0)
+
+
+def sound_shift(frames: int, fps: float) -> float:
+    """``frames`` of the output as seconds that are a whole number of samples at 48 kHz."""
+    return round(frames * 48000 / fps) / 48000
+
+
+def _shift(p: dict) -> float:
+    return float((p.get("split") or {}).get("s") or 0.0)
+
+
+def heard_pieces(pieces: list[dict]) -> list[dict]:
+    """The EDL's rows as they are heard: their times moved to where the sound changes. The same list without a split."""
+    if not any(p.get("split") for p in pieces):
+        return pieces
+    out = []
+    for p, q in zip(pieces, [*pieces[1:], {}]):
+        a, b = _shift(p), _shift(q)
+        row = {k: v for k, v in p.items() if k != "split"}
+        row |= {"src0": float(p["src0"]) + a, "src1": float(p["src1"]) + b}
+        if "out0" in p:
+            row |= {"out0": float(p["out0"]) + a, "out1": float(p["out1"]) + b}
+        out.append(row)
+    return out
+
+
+def heard_in(pieces: list[Piece], k: int) -> list[tuple[float, float]]:
+    """The take times heard while the picture of piece ``k`` shows, in order: its own, and at a split join the end of the
+    piece before it or the start of the one after it."""
+    p, out = pieces[k], []
+    if p.sound0 > 0 and k:
+        out.append((pieces[k - 1].src1, pieces[k - 1].src1 + p.sound0))
+    out.append((p.src0 + max(0.0, p.sound0), p.src1 + min(0.0, p.sound1)))
+    if p.sound1 < 0 and k + 1 < len(pieces):
+        out.append((pieces[k + 1].src0 + p.sound1, pieces[k + 1].src0))
+    return out
 
 
 def frame_pieces(spans: list[tuple[float, float]], fps: float, rush: str = "main") -> list[Piece]:
@@ -50,9 +121,29 @@ def frame_pieces(spans: list[tuple[float, float]], fps: float, rush: str = "main
     return pieces
 
 
-def to_output(pieces: list[Piece], t_take: float) -> float | None:
-    """Take time -> output time; None when the instant was cut. At a source instant shared by two pieces, the first."""
+def loud_spans(edl: dict) -> list[tuple[float, float]]:
+    """Where the edit plays a loud moment without words (output time): sound that is no room tone between the words."""
+    return [(float(p["out0"]), float(p["out1"])) for p in edl.get("pieces") or [] if p.get("loud")]
+
+
+def runs(pieces: list[Piece]) -> list[list[Piece]]:
+    """Source-ordered runs in playback order. Start fresh after a cold open or a jump back in the script."""
+    out: list[list[Piece]] = [[]]
     for p in pieces:
+        if out[-1]:
+            prev = out[-1][-1]
+            if p.copy != prev.copy or p.src0 < prev.src0:
+                out.append([])
+        out[-1].append(p)
+    return out
+
+
+def to_output(pieces: list[Piece], t_take: float) -> float | None:
+    """Take time -> output time in the body; None when the instant was cut. At a source instant shared by two pieces,
+    the first."""
+    for p in map(heard, pieces):
+        if p.copy:
+            continue
         if p.src0 - _EPS <= t_take <= p.src1 + _EPS:
             return min(p.out1, max(p.out0, p.out0 + (t_take - p.src0)))
     return None
@@ -67,14 +158,26 @@ def to_take(pieces: list[Piece], t_out: float) -> float | None:
     return None
 
 
+def edited_words(source: list[dict], pieces: list[dict], trimmed: set[int] | frozenset[int]) -> list[list]:
+    """Place the transcript in playback order, leaving out words removed by index even inside a kept piece."""
+    words = [w for k, w in enumerate(source) if int(w.get("i", k)) not in trimmed]
+    return words_in_pieces(words, from_dicts(pieces))
+
+
 def words_in_pieces(words: list[dict], pieces: list[Piece], min_share: float = 0.5) -> list[list]:
     """Words ``{w, t0, t1}`` in take time -> ``[[t0_out, t1_out, w]]`` for every word at least ``min_share`` inside.
 
-    Output times are clipped to the kept part of the word. A zero-length word is kept when its instant is kept.
+    Output times are clipped to the kept part of the word. A zero-length word is kept when its instant is kept. A word
+    of a cold open comes twice: in the copy, then in the body (``runs``).
     """
+    pieces = [heard(p) for p in pieces]
+    ends = {(a, b): end for p in pieces for a, b, end in p.word_ends}
     out: list[list] = []
+    if len(split := runs(pieces)) > 1:
+        return [w for run in split for w in words_in_pieces(words, [replace(p, copy=False) for p in run], min_share)]
     for w in words:
         a, b = float(w["t0"]), float(w["t1"])
+        b = ends.get((a, b), b)
         if b <= a:
             o = to_output(pieces, a)
             if o is not None:
@@ -89,6 +192,19 @@ def words_in_pieces(words: list[dict], pieces: list[Piece], min_share: float = 0
         t1 = min(p1.out1, p1.out0 + (z1 - p1.src0))
         out.append([round(t0, _NDIGITS), round(t1, _NDIGITS), w["w"]])
     return out
+
+
+def screen_indices(decisions: list[dict], pieces: list[Piece]) -> list[int] | None:
+    """Reuse a screen plan only when it covers the current EDL in piece order."""
+    if len(decisions) != len(pieces):
+        return None
+    for i, (d, p) in enumerate(zip(decisions, pieces)):
+        if (d.get("piece"), d.get("f0"), d.get("f1")) != (i, p.f0, p.f1):
+            return None
+        # Older plans only recorded output frames.
+        if (d.get("src0", p.src0), d.get("src1", p.src1)) != (p.src0, p.src1):
+            return None
+    return [i for i, d in enumerate(decisions) if d["source"] == "screen"]
 
 
 def output_fps(edl: dict, ing: dict | None = None) -> float:
@@ -135,9 +251,16 @@ def master_tail_s(edl: dict, master: dict | None = None) -> float:
 
 
 def master_chapters(edl: dict, master: dict | None = None) -> list[dict]:
-    """The EDL's chapters in master time (each ``t`` plus ``master_offset_s``)."""
+    """The EDL's chapters in master time (each ``t`` plus ``master_offset_s``). After a cold open chapter 1 starts at the
+    join, but a published list must start at 0:00: the opening is its own chapter when it is long enough
+    (``MIN_CHAPTER_S``), else it belongs to chapter 1."""
     off = master_offset_s(edl, master)
-    return [{**c, "t": round(float(c["t"]) + off, 3)} for c in edl.get("chapters", [])]
+    chs = [{**c, "t": round(float(c["t"]) + off, 3)} for c in edl.get("chapters", [])]
+    if chs and edl.get("cold_open") and float(edl["chapters"][0]["t"]) > 0:
+        if float(edl["chapters"][0]["t"]) >= MIN_CHAPTER_S:
+            return [{"t": round(off, 3), "title": "Intro"}, *chs]
+        chs[0]["t"] = round(off, 3)
+    return chs
 
 
 def master_runtime(edl: dict, master: dict | None = None) -> float:
@@ -170,16 +293,55 @@ def from_dicts(pieces: list[dict], fps: float = 30.0) -> list[Piece]:
             float(p["out1"]),
             int(p["f0"]) if "f0" in p else round(float(p["out0"]) * fps),
             int(p["f1"]) if "f1" in p else round(float(p["out1"]) * fps),
+            tuple((int(a), int(b)) for a, b in p.get("hold") or ()),
+            tuple((float(a), float(b), float(end)) for a, b, end in p.get("word_ends") or ()),
+            bool(p.get("cold_open")),
+            _shift(p),
+            _shift(q),
+            tuple((int(a), int(b)) for a, b in p.get("cam_hold") or ()),
         )
-        for p in pieces
+        for p, q in zip(pieces, [*pieces[1:], {}])
     ]
 
 
-def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # noqa: ANN001
-    """The EDL's pieces as seen from one rush: ``(piece, rush file, sync offset)`` per piece, in output order.
+def video_delay_ms(ingest: dict, role: str) -> float:
+    """The picture-only delay recorded for ``role``; zero for older ingest artifacts and unmeasured rushes."""
+    rec = (ingest.get("video_delays") or {}).get(role) or {}
+    return float(rec.get("video_delay_ms") or 0.0)
 
-    ``role`` is an ingest role ("main", "cam"). The piece keeps its Take-time ``src0``/``src1`` and output frames; the
-    rush time of a Take instant ``t`` is ``t + offset`` (ingest's sync offset for that role). Source frame ranges for
+
+def video_tail_clone_frames(ingest: dict, role: str, fps: float) -> int:
+    """Last-frame clones every picture consumer allows for ``role`` at ``fps``.
+
+    Positive picture delay reads later source frames, including past a recording's nominal end. Keep the baseline
+    rounding guard in addition to the whole shifted-frame span. Negative delay needs no extra tail. A picture that ends
+    before the take does (``ingest.json`` ``picture_end``: the sound runs on past the last video frame) holds its last
+    frame to the take's end, so a piece that keeps the end of the last line is never short.
+    """
+    shifted = max(0.0, video_delay_ms(ingest, role)) * float(fps) / 1000.0
+    end = (ingest.get("picture_end") or {}).get(role)
+    if end is not None and ingest.get("duration") is not None:
+        shifted = max(shifted, (float(ingest["duration"]) + video_offset_s(ingest, role) - float(end)) * float(fps))
+    return TAIL_CLONE + math.ceil(shifted - 1e-9)
+
+
+def video_offset_s(ingest: dict, role: str) -> float:
+    """Rush VIDEO time for Take time ``t`` is ``t + video_offset_s(ingest, role)``.
+
+    This is the only combination point: ingest's cross-correlated offset keeps every stream on the master audio clock,
+    then the picture-only delay selects the rush frame whose mouth belongs at that Take time. Audio callers continue
+    to read ``ingest["offsets"][role]`` directly.
+    """
+    audio_offset = float((ingest.get("offsets") or {}).get(role, 0.0) or 0.0)
+    return audio_offset + video_delay_ms(ingest, role) / 1000.0
+
+
+def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # noqa: ANN001
+    """The EDL's pieces as seen from one rush: ``(piece, rush file, video offset)`` per piece, in output order.
+
+    ``role`` is an ingest role ("main", "cam"). The piece keeps its Take-time ``src0``/``src1`` and output frames, and its
+    ``hold`` is that rush's own (``Piece.held``); the
+    VIDEO time of a Take instant ``t`` is ``t + offset`` (audio sync plus that role's picture-only delay). Source ranges for
     range engines come from ``rushes.range_cache.piece_range(piece, fps, out_fps, offset=offset)``. Every picture
     stage maps pieces to rushes through here."""
     from .artifacts import read_artifact  # noqa: PLC0415
@@ -190,6 +352,6 @@ def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # 
     if not ing.get(role):
         raise RushesError("stage_failed", f"the take has no {role} rush", fix="check ingest.json (ingest.main / ingest.cam)")
     rush = Path(ing[role])
-    offset = float((ing.get("offsets") or {}).get(role, 0.0) or 0.0)
+    offset = video_offset_s(ing, role)
     fps = output_fps(edl, ing)
-    return [(p, rush, offset) for p in from_dicts(edl["pieces"], fps)]
+    return [(replace(p, hold=p.held(role)), rush, offset) for p in from_dicts(edl["pieces"], fps)]

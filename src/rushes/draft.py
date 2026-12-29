@@ -22,20 +22,22 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 from . import overlays
 from .artifacts import read_artifact, write_artifact
+from .caption_band import reserved
 from .contract import ERROR_KINDS, RushesError
 from .draft_held import DIR, HELD, draft_dir
+from .fonts import BOLD, REGULAR, covering_font
 from .hardware import EncoderChoice
 from .media import audio_streams, count_frames, output_colour, probe, video_stream
 from .pipeline import Ctx, StageFailed, _edits_lock, _file_id, _run, load_state, run_lock, state_path
 from .profiles import Profile
-from .templates import FONTS_DIR
-from .util import jsave, log, now
+from .util import jsave, log, now, put_in_place
 
 HEIGHTS = (480, 720)
 DEFAULT_HEIGHT = 480
@@ -54,6 +56,8 @@ SUBTREE_STAGES = [
     "moves",
     "camoverlay",
     "chapterstrip",
+    "scenes",
+    "spokentype",
     "captions",
 ]  # + graphics placeholders and the draft render (always run)
 
@@ -144,7 +148,7 @@ def seed(ctx: Ctx, dctx: Ctx) -> list[str]:
                 os.link(src, tmp)
             except OSError:
                 shutil.copy2(src, tmp)  # keeps the mtime: the file id below still matches
-            tmp.replace(dst)
+            put_in_place(tmp, dst)
         files[rel] = {"stage": rec["stage"], "key": rec.get("key"), "id": _file_id(dst)}
         done.append(rel)
     write_artifact(state_path(dctx), "state", dst_state)
@@ -152,8 +156,8 @@ def seed(ctx: Ctx, dctx: Ctx) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------------------- placeholders
-def _font(size: int, bold: bool) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONTS_DIR / ("Inter-700.woff2" if bold else "Inter-400.woff2")), max(6, int(size)))
+def _font(size: int, bold: bool, text: str = "") -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(str(covering_font(BOLD if bold else REGULAR, text)), max(6, int(size)))
 
 
 def placeholder_png(dst: Path, w: int, h: int, kind: str, lines: list[str]) -> None:
@@ -169,15 +173,15 @@ def placeholder_png(dst: Path, w: int, h: int, kind: str, lines: list[str]) -> N
     shown = [s for s in lines if s]
     size = max(8, min(h * 0.22, (h - y - pad) / max(1, len(shown)) / 1.25))
     for i, s in enumerate(shown):
-        f = _font(size, bold=(i == 0))
+        f = _font(size, bold=(i == 0), text=s)
         while f.size > 8 and d.textlength(s, font=f) > w - 2 * pad:  # shrink to fit the box width
-            f = _font(f.size - 1, bold=(i == 0))
+            f = _font(f.size - 1, bold=(i == 0), text=s)
         d.text((pad, y), s, font=f, fill=TEXT)
         y += f.size * 1.25
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".part.png")
     im.save(tmp)
-    tmp.replace(dst)
+    put_in_place(tmp, dst)
 
 
 def _text_lines(params: dict) -> list[str]:
@@ -196,7 +200,7 @@ def place_placeholders(dctx: Ctx, full_size: tuple[int, int]) -> list[dict]:
     pdir = dctx.w(PLACEHOLDER_DIR)
     overlays.clear(dctx, "graphics")
     shutil.rmtree(pdir, ignore_errors=True)
-    if not dctx.p("graphics.enabled", False) or "graphics" in (dctx.p("stages.skip") or []):
+    if not overlays.live(dctx, "graphics") or not (dctx.p("graphics.enabled", False) or overlays.asked(dctx, "graphics")):
         return []
     edl = read_artifact(dctx.w("edl.json"), "edl")
     pieces = from_dicts(edl["pieces"], output_fps(edl))
@@ -214,6 +218,7 @@ def place_placeholders(dctx: Ctx, full_size: tuple[int, int]) -> list[dict]:
                 overlays.boxes_between(dctx, c["out0"], c["out1"]),
                 W,
                 H,
+                reserved(dctx, "graphics"),  # as the stage: clear of the caption band
             )  # noqa: SLF001
             if box is None:
                 continue
@@ -241,23 +246,25 @@ def render_draft(dctx: Ctx) -> dict:
     (``render.fastpath``), else its window path (picture plan, overlays incl. placeholders, redaction, bumpers,
     captions last), at the draft size, encoded once with the draft encoder to ``work/draft/draft.mp4``."""
     from . import redact as redact_mod  # noqa: PLC0415
-    from .render import fastpath  # noqa: PLC0415
+    from .render import fastpath, watermark  # noqa: PLC0415
     from .render.compose import edge_fades, join_audio  # noqa: PLC0415
     from .render.moves_io import load_dissolves  # noqa: PLC0415
+    from .stages.picture import load_plan  # noqa: PLC0415
     from .stages.render import (
         RENDER_DIR,
         _bumpers,
+        burn_fontsdir,
         in_source_order,
         lead_pad_frames,
         load_moves,
         tail_pad_frames,
         window_path,
     )  # noqa: PLC0415
-    from .timeline import from_dicts, output_fps  # noqa: PLC0415
+    from .timeline import from_dicts, output_fps, video_offset_s, video_tail_clone_frames  # noqa: PLC0415
 
     ing = read_artifact(dctx.w("ingest.json"), "ingest")
     edl = read_artifact(dctx.w("edl.json"), "edl")
-    plan = read_artifact(dctx.w("picture.json"), "picture")
+    plan = load_plan(dctx.w("picture.json"), dctx.profile)
     ass = dctx.w("captions.ass")
     burn = bool(dctx.p("captions.burn", True)) and ass.exists() and bool(read_artifact(dctx.w("words_out.json"), "words_out"))
     colour = output_colour(video_stream(probe(ing["main"])))
@@ -275,8 +282,8 @@ def render_draft(dctx: Ctx) -> dict:
         if fast:
             pieces = from_dicts(edl["pieces"], fps)
             cam = bool(plan.get("pip") and ing.get("cam"))
-            off = float(ing.get("offsets", {}).get("main", 0.0))
-            fontsdir = dctx.p("brand_values.font_dir") or None
+            off = video_offset_s(ing, "main")
+            fontsdir = burn_fontsdir(dctx) if burn else None
             fades = edge_fades(
                 float(edl.get("fade_in_s") or 0),
                 float(edl.get("fade_out_s") or 0),
@@ -296,6 +303,9 @@ def render_draft(dctx: Ctx) -> dict:
                 load_dissolves(dctx),
                 fades,
                 start_pad_frames=pad_n,
+                main_tail_clone=video_tail_clone_frames(ing, "main", fps),
+                cam_tail_clone=video_tail_clone_frames(ing, "cam", fps),
+                mark=watermark.chain(mark, plan["width"], plan["height"]) if (mark := watermark.from_ctx(dctx)) else None,
             )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             edit_frames = sum(p.frames for p in pieces if p.frames > 0)
@@ -350,7 +360,7 @@ def cpu_seconds() -> float:
     return t.user + t.system + t.children_user + t.children_system
 
 
-def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> dict:
+def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False, *, reviewer: Callable | None = None) -> dict:
     """Shared stages in the run folder, the rest in ``work/draft/``; returns the record written to ``draft.json``.
 
     Holds the run folder's lock throughout (a full run cannot change the shared files under a draft) and the
@@ -363,7 +373,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
     c0 = cpu_seconds()
     # an interrupted _run's straggling threads keep the run locks until they end; edits.json is held shared throughout
     with run_lock(ctx.outdir, sctx, dctx), _edits_lock(ctx):
-        for stale in (VIDEO, RECORD):  # a failed draft leaves no older proxy (or its record) behind as if current
+        for stale in (VIDEO, RECORD, "qa.json"):  # a failed draft leaves no older proxy (or its record) behind as if current
             (dctx.outdir / stale).unlink(missing_ok=True)
         t, c = time.perf_counter(), cpu_seconds()
         ok = _run(sctx, None, None, force, list(SHARED_STAGES))
@@ -380,16 +390,23 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
             full_size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
             ctx.failed = "draft:graphics"  # a failure below is reported under this name (the envelope's stage)
             placeholders = place_placeholders(dctx, full_size)
-            if not _run(dctx, None, None, force, ["chapterstrip", "captions"]):
+            if not _run(dctx, None, None, force, ["chapterstrip", "scenes", "spokentype", "captions"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             timings["subtree"] = round(time.perf_counter() - t, 2)
             t = time.perf_counter()
             ctx.failed = "draft:render"
             video = render_draft(dctx)
+            from .draft_review import after_render  # noqa: PLC0415
+
+            review = (reviewer or after_render)(sctx, dctx, video)
+            if review:
+                # A draft has no publish verdict. Its report stays beside the proxy.
+                jsave(dctx.outdir / "qa.json", {"tier": "draft", **review})
             ctx.failed = None
             timings["render"] = round(time.perf_counter() - t, 2)
     timings["total"], cpu["total"] = round(time.perf_counter() - t0, 2), round(cpu_seconds() - c0, 2)
     rec = {
+        **review,
         "schema": "rushes.draft/1",
         "tier": "draft",
         "at": now(),

@@ -6,6 +6,10 @@ documented order) that passes the licence gate and has a backend whose probe pas
 model-runtime backend (``ENGINE_BACKENDS``: cpu, cuda, rocm, ...) restricts engines to that one plus CPU; encoder-only
 values (vaapi, qsv, ...) do not. Subprocess (plugin) engines run only when listed in ``plugins.allow``. The selected
 engine's own params schema checks ``<family>.params`` (``profile_invalid`` on a bad or unknown key).
+
+Invariants:
+- CPU-only acceleration restricts engine selection to CPU. Test: tests/test_engines.py::test_accel_cpu_restricts_backends
+- Automatic selection skips engines that require an explicit choice. Test: tests/test_graphics_cinetic.py::test_auto_never_picks_an_explicit_only_engine
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from typing import TYPE_CHECKING
 import jsonschema
 
 from ..contract import RushesError
-from ..hardware import available_backends, model_backend
+from ..hardware import MODEL_BACKENDS, available_backends, model_backend
 from ..util import log
 from .ports import ENGINE_BACKENDS, PORTS, BoundEngine, Engine, EngineError, Port
 
@@ -83,7 +87,8 @@ def _resolve(  # noqa: ANN202
             stage=stage,
         )
     if choice == "auto":
-        cands = list(engines.values())
+        cands = [e for e in engines.values() if not e.manifest.explicit_only]
+        cands.sort(key=lambda e: not e.manifest.preferred)  # stable: the rest keep their registration order
     elif choice in engines:
         cands = [engines[choice]]
     elif "/" not in choice and f"{family}/{choice}" in engines:  # short name: matte.engine = "birefnet"
@@ -138,10 +143,25 @@ def plan_family(port: Port, profile, caps: dict | None = None, offered: Callable
     return eng.manifest.id, backends, eng.manifest
 
 
-def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
-    """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"``: never
-    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off).
-    ``probe`` is for cache keys: a busy remote worker is neither waited for nor failed on, and stays in front."""
+def ledger(ctx: Ctx):  # noqa: ANN201 - remote.Ledger | None
+    """What each paired computer does in this stage, kept in its record; one left out is said once per stage and reason."""
+    if not ctx.stage:
+        return None
+    remote_api = importlib.import_module("rushes.engines.remote")
+    stage, said = ctx.stage, ctx._shared.setdefault("said_left_out", set())
+
+    def notice(message: str, fix: str, models: list[str] | None) -> None:
+        if stage in ctx.events.open_stages and (stage, message) not in said:
+            said.add((stage, message))
+            ctx.events.notice("notice", message, fix=fix, models=models, stage=stage)
+
+    return remote_api.Ledger(lambda: ctx.state.setdefault("stages", {}).setdefault(stage, {}), notice)
+
+
+def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = False, choice: str | None = None) -> BoundEngine:
+    """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"`` never
+    asks a remote worker). ``probe`` is for cache keys: a busy worker is neither waited for nor failed on, and stays
+    in front. ``choice`` overrides ``<family>.engine`` (a stage's fallback from an optional engine to the built-in one)."""
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415
@@ -158,7 +178,7 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
             else "install the extra or plugin that provides one, or skip the stage",
             stage=ctx.stage,
         )
-    choice = ctx.p(f"{family}.engine", "auto") or "auto"
+    choice = choice or ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
     # Transport code is loaded only when selection runs.  Keeping the import out of the static stage-code graph means
     # an HTTP/lease change does not invalidate cached stage pixels.
@@ -176,6 +196,7 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
     )
     worker_only = not backends
     notices: list[dict] = []
+
     eng, backends = remote_api.wrap(
         eng,
         backends,
@@ -184,14 +205,41 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
         families=families,
         policy=remote_api.policy_from(ctx.p),  # busy policy changes where/when work runs, not its result
         notify=lambda s: ctx.events.progress(message=s),
+        resume=lambda: ctx.events.end_message(),
         notices=notices,
         probe=probe,
+        warn=lambda s: ctx.events.notice("warning", s, stage=ctx.stage) and None,
+        ledger=None if probe else ledger(ctx),
     )
     if not backends:  # chosen for the worker only, and the worker is not usable now: the local choice after all
         eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
         for n in notices:  # the busy notice could not name where the work goes: another engine, on this machine
             if n.get("to") == "a local engine":
                 n["to"] = f"{eng.manifest.id} on {backends[0]}"
+    if not probe and (n := _chosen_gpu_gone(eng, backends, accel)) is not None:
+        notices.append(n)
+        ctx.events.notice("warning", n["message"], fix="rushes doctor shows why", stage=ctx.stage)
+    where = str(ctx.p(f"hardware.where.{ctx.stage}", "auto") or "auto") if ctx.stage else "auto"
+    if not probe and where != "auto":
+        from ..hardware import where_problem  # noqa: PLC0415
+
+        why = where_problem(where, ctx.profile.get("hardware.remote", "auto"), tuple(backends))
+        if why is not None:  # the device chosen for this stage cannot run it: said, never a quiet move (#84)
+            n = {"kind": "device_unsupported", "engine": eng.manifest.id, "to": backends[0] if backends else None}
+            n["message"] = f"{ctx.stage}: {why}; it runs on {backends[0] if backends else 'nothing'} instead"
+            notices.append(n)
+            ctx.events.notice("warning", n["message"], fix="choose another device for it in Where steps run", stage=ctx.stage)
+    if (
+        not probe
+        and ctx.stage == family
+        and not backends[0].startswith("remote:")
+        and (n := _better_model(eng, backends[0], ctx))
+    ):
+        notices.append(n)
+        if n["message"] not in ctx.model_notices and ctx.events.notice(
+            "notice", n["message"], fix=n["fix"], models=n["models"], stage=ctx.stage
+        ):
+            ctx.model_notices.add(n["message"])  # once per run; not said while the run is only being planned
     bound = BoundEngine(eng, backends)
     bound.notices = notices
     check_params(port, bound, ctx)
@@ -204,6 +252,25 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
         except RushesError:
             pass  # nothing runs here: a refusal fails the stage, as before
     return bound
+
+
+def _better_model(eng: Engine, backend: str, ctx: Ctx) -> dict | None:
+    """The engine's own notice that its ``"auto"`` choice had to do with less than what fits this machine, if any."""
+    ask = getattr(getattr(eng, "inner", eng), "better_model", None)
+    return ask(BoundEngine(eng, (backend,))._given(ctx), backend) if callable(ask) else None
+
+
+def _chosen_gpu_gone(eng: Engine, backends: tuple[str, ...], accel: str) -> dict | None:
+    """``hardware.accel`` names a GPU this engine can use, but nothing except the CPU is left: said in the run and kept
+    in the stage record, never a quiet move to a much slower device."""
+    accel = model_backend(accel)
+    if accel not in MODEL_BACKENDS or accel in ("cpu", "openvino") or accel not in eng.manifest.backends:
+        return None
+    if tuple(backends) != ("cpu",):
+        return None
+    eid = eng.manifest.id
+    msg = f"the chosen GPU (hardware.accel = {accel}) cannot run {eid} here; running it on the CPU, which can be far slower"
+    return {"kind": "device_missing", "engine": eid, "from": accel, "to": "cpu", "message": msg}
 
 
 def check_params(port: Port, bound: BoundEngine, ctx: Ctx) -> None:
@@ -239,5 +306,5 @@ class Engines:
     def __init__(self, ctx: Ctx):
         self._ctx = ctx
 
-    def select(self, family: str, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
-        return select(family, self._ctx, remote=remote, probe=probe)
+    def select(self, family: str, *, remote: str | None = None, probe: bool = False, choice: str | None = None) -> BoundEngine:
+        return select(family, self._ctx, remote=remote, probe=probe, choice=choice)

@@ -2,13 +2,20 @@
 // draw from (status, words, EDL, peaks, the live run). Created by a view, closed when it unmounts.
 import { FrameHistory } from './frames.svelte';
 import { app } from './app.svelte';
-import { changesFrom, plainText, withChanges, type Change } from './changes';
-import { emptyRun, reduce, type RunView } from './runModel';
+import { changesFrom, DECISION_ID, plainText, withChanges, type Change } from './changes';
+import { emptyRun, omitWork, reduce, type RunView } from './runModel';
 import { agentReduce, emptyAgent, type AgentView } from './agentModel';
-import type { Edl, Feedback, Peaks, Run, RushesEvent, Source, Status, WordsOut } from './types';
+import type { CaptionEntry, Edl, Feedback, FeedbackApplied, Peaks, ProfileMissing, Run, RushesEvent, SignoffStatus, Source, Status, WordsOut } from './types';
 import { takeSources } from './sources';
 import { emptyFeedback, fromFeedback, toFeedback, type FeedbackState } from './reviewModel';
 import { ApiError } from './api';
+import { EditHistory } from './editHistory.svelte';
+import { leanedOn } from './editLog';
+import { clashes, markKept, rebase, takeKept, writeKept } from './kept';
+import { LiveEdit } from './live.svelte';
+import type { Waiting } from './livePlan';
+import { whileVisible } from './whileVisible';
+import { withText } from './words';
 
 /** norun: serve closed the stream with 4404 (this take never ran with this profile); it reconnects once a run starts.
  *  busy: 1013, too many event sockets; it retries slowly. */
@@ -23,18 +30,69 @@ export function usable(ev: unknown): ev is RushesEvent {
   return true;
 }
 
+/** Why a project cannot be shown: what is wrong, in the words of the page, and what to do about it. */
+export interface LoadError {
+  title: string;
+  text: string;
+}
+const noProject = (take: string): LoadError => ({ title: `No project called ${take}`, text: 'It may have been renamed, moved or deleted.' });
+
+/** Why the profile cannot be used. Only a profile that is not there is called missing: one that is there but points
+ * at a missing file names that file, and any other fault shows the reason the server gives. */
+export function profileProblem(profile: string, e: ApiError): LoadError {
+  const file = e.envelope?.error?.file?.split(/[\\/]/).pop();
+  if (file) return { title: `The brand file ${file} is missing`, text: `The profile ${profile} uses it. ${e.fix}` };
+  const gone = /^no (?:built-in )?profile named '([^']+)'|^the shared style (\S+) is not on this computer/.exec(e.message);
+  const name = gone?.[1] ?? gone?.[2]; // another name: a profile this one builds on
+  if (name && (profile === name || profile.endsWith(`:${name}`))) return { title: `No profile called ${profile}`, text: 'It may have been renamed or deleted. Open the project from the list to use the profile it was made with.' };
+  return { title: `The profile ${profile} cannot be used`, text: e.message };
+}
+
+/** Text in a box that was not sent or added yet. */
+interface Typing {
+  message: string; point: import('./conversation').Point | null; note: { at: number; text: string } | null;
+  caption?: { of: Pick<CaptionEntry, 'id' | 'rev' | 'text' | 't0' | 't1'>; text: string } | null;
+}
+/** Unsaved choices, and the feedback file they were made on. */
+interface Draft { base: string; file: Feedback }
+
 export class Session {
+  /** The message in the agent's box. */
+  draft = $state('');
+  /** The note in the bar under the picture. */
+  note = $state<{ at: number; text: string } | null>(null);
+  /** New words for a caption, while they are typed. */
+  caption = $state.raw<Typing['caption']>(null);
+  /** Messages that wait in this tab: another one never sends them. */
+  unsent = $state(0);
+  /** A field that adds its words when it is left (a caption) does it before the page goes. */
+  readonly finish = new Set<() => void>();
+  // Keep dismissals across desktop and phone layouts for this run only.
+  answers = $state<{ run: string | null; count: number; closed: Record<string, { time: number; line: string }> }>({ run: null, count: 0, closed: {} });
+  point = $state<import('./conversation').Point | null>(null);
+  board = $state.raw<import('./boardSession.svelte').BoardSession | null>(null);
+  review = $state.raw<{ list: import('./reviewModel').Decision[]; seek: (time: number) => void; saving: boolean; src: string; off: number } | null>(null);
+  hasCopilot = $state(false);
   run = $state<RunView>(emptyRun());
   agent = $state<AgentView>(emptyAgent());
   conn = $state<Conn>('connecting');
   status = $state<Status | null>(null);
+  // A browser can keep the old byte ranges while the file is replaced.
+  get masterUrl(): string {
+    const render = this.status?.stages.render;
+    return app.client.media(this.take, this.profile, 'master', { rev: render?.key ?? render?.at });
+  }
   words = $state<WordsOut | null>(null);
   sources = $state<Source[]>([]);
   edl = $state<Edl | null>(null);
   peaks = $state<Peaks | null>(null);
   active = $state<Run | null>(null);
+  /** the server has said whether a run is going */
+  runKnown = $state(false);
+  signoff = $state<SignoffStatus | null>(null);
   lastSecs = $state<Record<string, number>>({});
-  loadError = $state<{ status: number; message: string; fix: string } | null>(null);
+  /** the address names a project or a profile that is not there */
+  loadError = $state<LoadError | null>(null);
   /** #22 live scrub: frames each stage rendered so far in this run. */
   readonly frames: FrameHistory;
 
@@ -44,38 +102,89 @@ export class Session {
   changes = $state<Change[]>([]);
   /** The feedback file's own free text (not proposed changes), kept as it was. */
   private fbText = '';
+  /** The feedback file as last loaded or saved (#457): nothing yet is the empty file. */
+  private savedKey = JSON.stringify(withChanges(toFeedback(emptyFeedback()), []));
+  /** Which version of the file that is, so that a save never replaces what somebody else saved since. */
+  private savedRev: string | undefined = 'none';
   fbAvailable = $state<boolean | null>(null);
   private undoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
   private redoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
   canUndo = $state(false);
   canRedo = $state(false);
+  /** Every change that was applied, by you or the agent (#850). Unsaved decisions above are undone first. */
+  readonly edits: EditHistory;
+  /** The planned edit as it plays before it is rendered (#1050). */
+  readonly live: LiveEdit;
+  /** Which of the two the last steps back were in, so that Redo returns them in the same order. */
+  private wentBack: ('here' | 'applied')[] = [];
+  get canUndoAny(): boolean { return this.canUndo || this.edits.undoable; }
+  get canRedoAny(): boolean { return this.canRedo || this.edits.redoable; }
 
   private ws: WebSocket | null = null;
   private closed = false;
   private retry = 0;
-  private poll: ReturnType<typeof setInterval> | null = null;
+  private stopPoll: (() => void) | null = null;
   private pending: RushesEvent[] = [];
   private raf = 0;
   private statusTick = 0;
+  private statusRequest = 0;
+  private statusShown = 0;
+  private lastDone?: string;
 
   constructor(
     readonly take: string,
     readonly profile: string,
   ) {
     this.frames = new FrameHistory(take, profile);
+    this.edits = new EditHistory(take, profile);
+    this.live = new LiveEdit((rev) => app.client.planned(take, profile, rev), (w) => this.pickedUp(w));
+    this.edits.onstep = () => void this.board?.refresh();
+    const typed = takeKept<Typing>('typing', take, profile);
+    const newest = [...typed].reverse();
+    const said = (t: unknown) => (typeof t === 'string' && t.trim() ? [t] : []);
+    this.draft = [...new Set(typed.flatMap((t) => said(t?.message)))].join('\n'); // more than one: two tabs were closed
+    if (this.draft) this.point = newest.find((t) => t?.message)?.point ?? null;
+    const notes = typed.flatMap((t) => (typeof t?.note?.at === 'number' && said(t.note.text).length ? [t.note] : []));
+    if (notes.length) this.note = { at: notes.at(-1)!.at, text: [...new Set(notes.map((n) => n.text))].join(' ') };
+    this.back = takeKept<Draft[]>('unsaved', take, profile).flat().filter((d) => d?.file && typeof d.base === 'string');
+    const captions = typed.flatMap(t => t?.caption?.of?.id && said(t.caption.text).length ? [t.caption] : []);
+    this.caption = captions.pop() ?? null;
+    for (const c of captions) {
+      const file = withChanges({ schema: 'rushes.feedback/1' }, withText([], c.of, c.text));
+      this.back.push({ base: '{}', file });
+    }
+    this.keepDraft();
+    this.keepTyping();
   }
+
+  /** Something here would be gone, or left behind unsaved, when the page closes. */
+  get unsaved(): boolean { return this.fb.dirty || !!this.draft.trim() || !!this.note?.text.trim() || this.unsent > 0; }
+  /** The browser asks before it closes or reloads the page. */
+  leaving(e: Pick<BeforeUnloadEvent, 'preventDefault'>): void {
+    for (const f of this.finish) f(); // everything else was kept as it was typed
+    if (this.unsaved) e.preventDefault();
+  }
+  keepTyping(): void {
+    const note = this.note?.text.trim() ? this.note : null;
+    const message = this.draft.trim() ? this.draft : '';
+    const caption = this.caption;
+    writeKept('typing', this.take, this.profile, note || message || caption ? { message, point: message ? this.point : null, note, caption } satisfies Typing : null);
+  }
+  /** Whether this tab still has the project: another one may take over what a closed one left (lib/kept.ts). */
+  hold(open: boolean): void { markKept(this.take, this.profile, open); }
 
   open(): void {
     this.connect();
     void this.refresh();
-    this.poll = setInterval(() => void this.refreshRun(), 2000);
+    this.stopPoll = whileVisible(() => void this.refreshRun(), 2000);
   }
 
   close(): void {
     this.closed = true;
+    this.hold(false);
     this.frames.dispose();
     this.ws?.close();
-    if (this.poll) clearInterval(this.poll);
+    this.stopPoll?.();
     if (this.raf) cancelAnimationFrame(this.raf);
     this.conn = 'closed';
   }
@@ -132,7 +241,10 @@ export class Session {
     for (const e of batch) {
       try {
         r = reduce(r, e);
-        a = agentReduce(a, e);
+        if (e.type === 'run_start' && !r.unneeded && this.status?.unneeded) {
+          r = omitWork({ ...r, cutMode: this.status.cut_mode }, this.status.unneeded);
+        }
+        if (!e.stage || !r.unneeded?.[e.stage]) a = agentReduce(a, e);
       } catch {
         continue; // one malformed event is skipped; the rest of the batch still applies
       }
@@ -142,7 +254,10 @@ export class Session {
     }
     this.run = r;
     this.agent = a;
-    if (ended) void this.refresh();
+    if (ended) {
+      void this.refresh();
+      void this.edits.refresh();
+    }
   }
 
   private reconnect(): void {
@@ -154,65 +269,136 @@ export class Session {
 
   async refresh(): Promise<void> {
     const c = app.client;
-    const [status, words, edl, peaks, takes] = await Promise.allSettled([
-      c.status(this.take, this.profile),
+    const [status, words, edl, peaks, takes, signoff] = await Promise.allSettled([
+      this.readStatus(),
       c.words(this.take, this.profile),
       c.edl(this.take, this.profile),
       c.peaks(this.take, this.profile, 1600),
       c.takes(),
+      c.signoff(this.take, this.profile),
     ]);
     const knownTake = takes.status === 'fulfilled' ? takes.value.find((x) => x.take === this.take) : undefined;
     if (knownTake) this.sources = takeSources(knownTake);
-    else if (takes.status === 'fulfilled') this.failLoad(new ApiError(404, null), `No take called ${this.take}`);
+    else if (takes.status === 'fulfilled') this.failLoad(noProject(this.take));
     if (status.status === 'fulfilled') {
-      this.status = status.value;
+      if (this.run.run && !this.run.unneeded && status.value.unneeded) {
+        this.run = omitWork({ ...this.run, cutMode: status.value.cut_mode }, status.value.unneeded);
+      }
       const secs: Record<string, number> = {};
       for (const [k, v] of Object.entries(status.value.stages ?? {})) if (typeof v.secs === 'number') secs[k] = v.secs;
       this.lastSecs = secs;
       this.loadError = null;
     } else if (status.reason instanceof ApiError && status.reason.status === 400) {
-      this.failLoad(status.reason, `No profile called ${this.profile}`);
+      this.failLoad(profileProblem(this.profile, status.reason));
     } else if (status.reason instanceof ApiError && status.reason.status === 404 && takes.status === 'fulfilled' && !knownTake) {
-      this.failLoad(status.reason, `No take called ${this.take}`);
+      this.failLoad(noProject(this.take));
     }
     if (words.status === 'fulfilled') this.words = words.value;
     if (edl.status === 'fulfilled') this.edl = edl.value;
     if (peaks.status === 'fulfilled') this.peaks = peaks.value;
+    if (signoff.status === 'fulfilled') this.signoff = signoff.value;
     await this.refreshRun();
   }
 
-  private failLoad(e: ApiError, fallback: string): void {
-    this.loadError = { status: e.status, message: e.envelope?.error?.message || fallback, fix: e.fix };
+  private failLoad(missing: LoadError): void {
+    this.loadError = missing;
     this.conn = 'closed';
     this.ws?.close();
+  }
+
+  /** Polls, view changes and render events can overlap. A late reply must not restore an older master. */
+  private async readStatus(): Promise<Status> {
+    const request = ++this.statusRequest;
+    const status = await app.client.status(this.take, this.profile);
+    if (request < this.statusShown && this.status) return this.status;
+    this.statusShown = request;
+    this.status = status;
+    return status;
+  }
+
+  /** The status alone, once it was read: an edit changes what it says of the finished video. */
+  async refreshStatus(): Promise<void> {
+    if (!this.status) return; // `refresh` reads the first one
+    try { await this.readStatus(); } catch { /* keep the last status */ }
   }
 
   async refreshRun(): Promise<void> {
     try {
       const runs = await app.client.runs();
-      this.active = runs.find((r) => r.take === this.take && r.profile === this.profile && (r.state === 'running' || r.state === 'paused')) ?? null;
+      const here = runs.filter((r) => r.take === this.take && r.profile === this.profile);
+      this.active = here.find((r) => ['running', 'paused', 'checking'].includes(r.state)) ?? null;
+      // Newest first. A short edit can finish between polls while the event stream reconnects.
+      const done = here.find(r => r.state === 'done')?.run_id;
+      const finished = this.runKnown && done && done !== this.lastDone;
+      this.runKnown = true;
       // The stream was refused because nothing had run yet: open it now that a run exists.
       if (this.active && this.conn === 'norun') this.connect();
       // SCHED: run state carries each stage's lane and what it waits on; re-read it now and then while a run goes.
-      if (this.active && ++this.statusTick % 3 === 0) {
+      if (finished || (!this.active && this.run.failed === 'qa' && ++this.statusTick % 3 === 0)) {
+        // Edits, notes or a replacement recording can arrive while the strip stays open.
+        await this.readStatus();
+      } else if (!this.active && this.run.waitsFor?.waits_for === 'signoff' && !app.noSignoff && ++this.statusTick % 3 === 0) {
+        // Signed somewhere else, or the edit changed while the build waits.
+        this.signoff = await app.client.signoff(this.take, this.profile);
+      } else if (this.active && ++this.statusTick % 3 === 0) {
         try {
-          this.status = await app.client.status(this.take, this.profile);
+          const [, signoff] = await Promise.all([this.readStatus(), app.noSignoff ? null : app.client.signoff(this.take, this.profile)]);
+          this.signoff = signoff;
         } catch {
           /* keep the last status */
         }
       }
+      this.lastDone = done;
     } catch {
       /* the socket shows the connection state */
     }
+  }
+
+  /** #457: what is pending is unsaved only while it differs from the feedback file last loaded or saved, so undoing
+   * the only change (or back to what was saved) clears "Save feedback". */
+  private settle(fb: FeedbackState, changes: Session['changes']): void {
+    this.changes = changes;
+    this.fb = { ...fb, dirty: JSON.stringify(this.fileOf(fb, changes)) !== this.savedKey };
+    this.keepDraft();
+  }
+  /** Choices from an earlier visit, until the file was read and they are part of what is shown. */
+  private back: Draft[] = [];
+  private fileRead = false;
+  /** What is not saved yet stays in this browser, so neither a reload nor a closed tab loses it (lib/kept.ts). */
+  private keepDraft(): void {
+    if (this.closed) return; // a save that ends after the project was left: the page that is open now keeps its own
+    const drafts = [...this.back, ...(this.fb.dirty ? [{ base: this.savedKey, file: this.feedbackFile() }] : [])];
+    writeKept('unsaved', this.take, this.profile, drafts.length ? drafts : null);
+  }
+  /** Unsaved choices on the file as it is now: when somebody saved another one since, both are in what comes back. */
+  private together(drafts: Draft[]): { file: Feedback; clashed: number } {
+    const now = JSON.parse(this.savedKey) as Feedback;
+    let file = now;
+    let clashed = 0;
+    for (const d of drafts) {
+      let base: Feedback;
+      try { base = JSON.parse(d.base) as Feedback; } catch { base = { schema: 'rushes.feedback/1' }; }
+      if (file !== now && clashes(base, d.file, file)) {
+        this.edit(() => ({ fb: fromFeedback(file), changes: changesFrom(file) }));
+        app.toast('info', 'Two tabs had different answers. Undo shows the earlier one.');
+      }
+      clashed += clashes(base, d.file, now);
+      file = rebase(base, d.file, file);
+    }
+    return { file, clashed };
+  }
+  private fileOf(fb: FeedbackState, changes: Session['changes']): Feedback {
+    const f = toFeedback(fb);
+    return withChanges(this.fbText ? { ...f, text: this.fbText } : f, changes);
   }
 
   edit(fn: (fb: FeedbackState, changes: Session['changes']) => { fb: FeedbackState; changes: Session['changes'] }): void {
     this.undoStack.push({ fb: this.fb, changes: this.changes });
     if (this.undoStack.length > 200) this.undoStack.shift();
     this.redoStack = [];
+    this.wentBack = [];
     const next = fn(this.fb, this.changes);
-    this.fb = { ...next.fb, dirty: true };
-    this.changes = next.changes;
+    this.settle(next.fb, next.changes);
     this.canUndo = true;
     this.canRedo = false;
   }
@@ -220,8 +406,7 @@ export class Session {
     const prev = this.undoStack.pop();
     if (!prev) return;
     this.redoStack.push({ fb: this.fb, changes: this.changes });
-    this.fb = { ...prev.fb, dirty: true };
-    this.changes = prev.changes;
+    this.settle(prev.fb, prev.changes);
     this.canUndo = this.undoStack.length > 0;
     this.canRedo = true;
   }
@@ -229,39 +414,195 @@ export class Session {
     const next = this.redoStack.pop();
     if (!next) return;
     this.undoStack.push({ fb: this.fb, changes: this.changes });
-    this.fb = { ...next.fb, dirty: true };
-    this.changes = next.changes;
+    this.settle(next.fb, next.changes);
     this.canUndo = true;
     this.canRedo = this.redoStack.length > 0;
   }
 
-  async loadFeedback(): Promise<void> {
+  /** Undo the last thing: a decision not applied yet, else the last change of the edit. */
+  async undoAny(): Promise<void> {
+    if (this.canUndo) {
+      this.undo();
+      this.wentBack.push('here');
+    } else if (await this.edits.undo()) this.wentBack.push('applied');
+  }
+  /** Undo one change of the storyboard. When later ones stand on it the history names them and asks. */
+  undoOnBoard(op: string | null): void {
+    const b = this.board;
+    if (b && op && app.caps.edits && leanedOn(b.operations, b.state.undone, op)) void b.sent.then(() => this.edits.undo(op));
+    else b?.undo(op);
+  }
+  /** Yes to undoing the later changes with it. */
+  async undoTogether(): Promise<void> {
+    if (await this.edits.agree()) this.wentBack.push('applied');
+  }
+  async redoAny(): Promise<void> {
+    const last = this.wentBack.pop();
+    if (this.canRedo && last !== 'applied') this.redo();
+    else if (this.edits.redoable) await this.edits.redo();
+    else if (this.canRedo) this.redo();
+  }
+
+  private feedbackRead: () => void = () => undefined;
+  private feedbackRequest = 0;
+  /** The feedback file was read (or could not be). */
+  feedbackLoaded: Promise<void> = new Promise((done) => { this.feedbackRead = done; });
+  async loadFeedback(changedId?: string): Promise<void> {
+    const request = ++this.feedbackRequest;
+    const previous = this.savedKey;
     try {
       const f = await app.client.feedback(this.take, this.profile);
-      this.fb = fromFeedback(f);
-      this.changes = changesFrom(f);
+      if (request !== this.feedbackRequest || previous !== this.savedKey) return; // another read or save won
+      this.savedRev = f.rev;
+      const saved = fromFeedback(f);
       this.fbText = plainText(f);
+      const changes = changesFrom(f);
+      const latest = this.fileOf(saved, changes);
+      this.savedKey = JSON.stringify(latest);
+      // A typed change can remove a proposal while unrelated notes are unsaved. Carry the local
+      // edits onto the new file, including the undo steps, so Save cannot bring the proposal back.
+      if (this.fileRead) {
+        const base = JSON.parse(previous) as Feedback;
+        const sync = (fb: FeedbackState, pending: Change[]) => {
+          const file = rebase(base, this.fileOf(fb, pending), latest);
+          const next = fromFeedback(file);
+          if (changedId) { // a thread removal or its Undo decides this vote
+            if (saved.votes[changedId]) next.votes[changedId] = saved.votes[changedId];
+            else delete next.votes[changedId];
+          }
+          return { fb: next, changes: changesFrom(file) };
+        };
+        if (previous !== this.savedKey || changedId) {
+          for (const step of [...this.undoStack, ...this.redoStack]) Object.assign(step, sync(step.fb, step.changes));
+          const next = this.fb.dirty ? sync(this.fb, this.changes) : { fb: saved, changes };
+          this.settle(next.fb, next.changes);
+        }
+      } else {
+        // Choices made before the first reply belong on top of it, like what an earlier visit left.
+        const drafts = [...this.back, ...(this.fb.dirty ? [{ base: previous, file: this.feedbackFile() }] : [])];
+        this.cameBack = this.back.length > 0 || !!this.caption;
+        this.fileRead = true;
+        if (drafts.length) this.undoStack = [];
+        this.settle(saved, changes);
+        this.back = [];
+        const { file, clashed } = this.together(drafts);
+        // one step: Undo goes back to what is saved
+        if (drafts.length && JSON.stringify(this.fileOf(fromFeedback(file), changesFrom(file))) !== this.savedKey) this.edit(() => ({ fb: fromFeedback(file), changes: changesFrom(file) }));
+        else if (drafts.length) this.keepDraft();
+        if (clashed) app.toast('info', `Somebody else saved another answer to ${clashed === 1 ? 'one' : clashed} of your unsaved choices. Yours is shown here. Undo shows theirs, Save replaces it.`);
+        const typed = this.caption;
+        this.caption = null;
+        if (typed?.text.trim()) this.edit((fb, now) => ({ fb, changes: withText(now, typed.of, typed.text) }));
+      }
       this.fbAvailable = true;
     } catch (e) {
-      this.fbAvailable = e instanceof ApiError && e.notYet ? false : null;
+      if (request === this.feedbackRequest) this.fbAvailable = e instanceof ApiError && e.notYet ? false : null;
+    } finally {
+      if (request === this.feedbackRequest) this.feedbackRead();
     }
   }
 
+  /** Unsaved choices came back from an earlier visit. */
+  private cameBack = false;
+  /** The video may have been made again since that visit. A choice about a part it no longer has cannot be saved or taken
+   * back on the page, and would keep all the others from being saved: it goes, and the page says so. */
+  checkBack(known: Set<string>): void {
+    if (!this.cameBack) return;
+    this.cameBack = false;
+    const saved = new Set((JSON.parse(this.savedKey) as Feedback).decisions?.map((d) => d.id));
+    const gone = (id: string) => DECISION_ID.test(id) && !known.has(id) && !saved.has(id);
+    const votes = Object.fromEntries(Object.entries(this.fb.votes).filter(([id]) => !gone(id)));
+    const changes = this.changes.filter((c) => !gone(c.id));
+    const n = Object.keys(this.fb.votes).length - Object.keys(votes).length + this.changes.length - changes.length;
+    if (!n) return;
+    this.settle({ ...this.fb, votes }, changes);
+    app.toast('info', `${n === 1 ? 'One choice you had not saved was' : `${n} choices you had not saved were`} about a part that is no longer in the video.`);
+  }
+
   feedbackFile(): Feedback {
-    const f = toFeedback(this.fb);
-    return withChanges(this.fbText ? { ...f, text: this.fbText } : f, this.changes);
+    return this.fileOf(this.fb, this.changes);
   }
 
   async saveFeedback(): Promise<boolean> {
     try {
-      await app.client.saveFeedback(this.take, this.profile, this.feedbackFile());
-      this.fb = { ...this.fb, dirty: false };
+      const file = this.feedbackFile();
+      const done = await app.client.saveFeedback(this.take, this.profile, file, this.savedRev);
+      this.savedRev = done?.rev;
+      this.savedKey = JSON.stringify(file);
+      this.settle(this.fb, this.changes); // an edit made while the save was on its way stays unsaved
       return true;
     } catch (e) {
       if (e instanceof ApiError && e.notYet) this.fbAvailable = false;
-      app.error(e, 'Could not save the feedback');
+      if (e instanceof ApiError && e.changedElsewhere) {
+        app.toast('error', 'Not saved: somebody else changed these choices since you opened them. Yours are still here.', undefined, { label: 'Load theirs', run: () => void this.loadTheirs() });
+      } else app.error(e, 'Could not save the feedback');
       return false;
     }
+  }
+
+  /** What somebody else saved takes the place of the choices here. One step: Undo brings yours back, and Save then
+   * writes them over theirs, knowingly. */
+  private async loadTheirs(): Promise<void> {
+    try {
+      const f = await app.client.feedback(this.take, this.profile);
+      this.savedRev = f.rev;
+      this.fbText = plainText(f);
+      this.savedKey = JSON.stringify(this.fileOf(fromFeedback(f), changesFrom(f)));
+      this.edit(() => ({ fb: fromFeedback(f), changes: changesFrom(f) }));
+    } catch (e) {
+      app.error(e, 'Could not load the choices');
+    }
+  }
+
+  /** After Apply: the changes it applied, or found already applied, leave the studio and the feedback file, so neither
+   * a reload nor the next save brings them back (a re-run gives kept pieces new ids, so an applied `cut:` change would
+   * name a piece that no longer exists). Keep profile keys the backend skipped. Saved at
+   * once; not an undo step (undo cannot take back an Apply). False when the save failed. */
+  async dropApplied(ids: Iterable<string>, applied: FeedbackApplied['changes']): Promise<boolean> {
+    const done = new Set(ids);
+    const keys = new Set(applied.filter((c) => c.source === 'profile').map((c) => c.path));
+    const left: Change[] = [];
+    // changed again since it was sent: that one is not in the edit yet
+    const newer = (c: Change) => { const was = this.sent?.find((x) => x.id === c.id); return !!was && JSON.stringify(was) !== JSON.stringify(c); };
+    for (const c of this.changes) {
+      if (done.has(c.id) && !newer(c)) continue;
+      if (!c.profile) {
+        left.push(c);
+        continue;
+      }
+      const remaining = Object.entries(c.profile).filter(([k]) => !keys.has(`profile.${k}`));
+      if (remaining.length === Object.keys(c.profile).length) left.push(c);
+      // Apply accepts or refuses the whole subtitle choice, and reports only the keys that changed.
+      else if (remaining.length && c.id !== 'profile:captions.burn') left.push({ ...c, profile: Object.fromEntries(remaining) });
+    }
+    if (left.length === this.changes.length && left.every((c, i) => c === this.changes[i])) return true;
+    this.live.keep(this.changes.filter((c) => !left.some((x) => x.id === c.id)));
+    this.changes = left;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.canUndo = this.canRedo = false;
+    return this.saveFeedback();
+  }
+
+  /** The changes as they were when Apply sent them. */
+  sent: Change[] | null = null;
+  /** Write the applied changes off the list and keep them on the picture until the edit shows them. */
+  async written(r: FeedbackApplied): Promise<void> {
+    const ids = [...(r.applied ?? []), ...(r.already ?? [])].map((a) => a.id);
+    await this.dropApplied(ids, r.changes ?? []);
+  }
+  /** A run took a change that was made while it worked, or could not. */
+  private async pickedUp(w: Waiting): Promise<void> {
+    if (w.kind === 'review' && w.result) await this.written(w.result as FeedbackApplied);
+    if (w.why) app.toast('info', `Not applied: ${w.why}`);
+    else if (w.kind === 'review') app.toast('ok', 'Your change is in the edit.');
+    await this.edits.refresh();
+    if (w.kind === 'chat') await this.loadFeedback();
+  }
+
+  /** #352: the run's profile is not installed here, so the run is read-only (it shows; it does not re-run). */
+  get profileMissing(): ProfileMissing | null {
+    return this.status?.profile_missing ?? this.signoff?.profile_missing ?? null;
   }
 
   /** Output duration known so far (EDL runtime, else the peaks' duration). */

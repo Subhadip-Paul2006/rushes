@@ -1,4 +1,12 @@
-"""Source cards: capture named pages from local material or the network over a blurred A-roll plate."""
+"""Source cards: capture named pages from local material or the network over a blurred A-roll plate.
+
+The card box (``cards.CARD_BOX``) keeps out of the reserved caption band (``rushes.caption_band``): it moves up, or
+shrinks into the room above the band, and the captions keep their one position.
+
+Invariants:
+- Strip URL queries and fragments from both links and phrases in saved card edits. Test: tests/test_cards.py::test_cards_edits_copy_never_persists_a_url_query_token
+- Missing Playwright skips browser-dependent cards and reports the install command. Test: tests/test_cards.py::test_missing_playwright_skips_with_exact_notice
+"""
 
 from __future__ import annotations
 
@@ -8,8 +16,11 @@ from datetime import date
 from pathlib import Path
 
 from .. import cards as C
-from .. import overlays
+from .. import closed, made_facts, overlays
 from ..artifacts import read_artifact, schema_id, write_artifact
+from ..cache import read_text_shared
+from ..caption_band import KEYS as BAND_KEYS
+from ..caption_band import Band, clear_of, moved, reserved
 from ..engines.graphics import GraphicsReq
 from ..engines.ports import EngineError
 from ..media import count_frames
@@ -40,7 +51,7 @@ def cards_edits(ctx: Ctx) -> list[Path]:
         return []
     wanted = {"schema": schema_id("edits_cards"), "cards": items}
     try:
-        same = json.loads(path.read_text()) == wanted
+        same = json.loads(read_text_shared(path)) == wanted
     except (OSError, ValueError):
         same = False
     if not same:
@@ -58,6 +69,13 @@ def _source(source: dict, base: Path) -> dict:
     return item
 
 
+def _made(card: dict) -> dict:
+    """Whether the person's own picture or local page on a card was generated (`rushes.made_facts`)."""
+    if card.get("_screenshot"):
+        return {"made": made_facts.page([Path(card["_screenshot"])])}
+    return {"made": made_facts.page(C.local_page_files(Path(card["_html"])))} if card.get("_html") else {}
+
+
 def _sources(ctx: Ctx, edit_cards: list[dict] | None = None) -> list[dict]:
     profile_sources = [_source(item, ctx.profile.path.parent) for item in ctx.p("cards.sources") or []]
     edits = edit_cards if edit_cards is not None else ctx.edits().get("cards") or []
@@ -70,13 +88,13 @@ def _inputs(ctx: Ctx) -> list[Path]:
         return []
     daily = ctx.w("cards_date.txt")
     today = date.today().isoformat() + "\n"
-    if not daily.exists() or daily.read_text() != today:
+    if not daily.exists() or read_text_shared(daily) != today:
         daily.parent.mkdir(parents=True, exist_ok=True)
-        daily.write_text(today)
+        daily.write_text(today, encoding="utf-8")
     dependency = ctx.w("cards_playwright.txt")
     stamp = json.dumps(browser_info(), sort_keys=True) + "\n"
-    if not dependency.exists() or dependency.read_text() != stamp:
-        dependency.write_text(stamp)
+    if not dependency.exists() or read_text_shared(dependency) != stamp:
+        dependency.write_text(stamp, encoding="utf-8")
     local_files: list[Path] = []
     for source in _sources(ctx):
         for key in ("html", "screenshot"):
@@ -92,7 +110,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     template = resolve("source-card/clean")
     assets = sorted(p for p in template.rglob("*") if p.is_file())
     assets += sorted(p for p in RUNTIME_DIR.iterdir() if p.is_file())
-    assets += sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
+    assets += sorted(p for p in FONTS_DIR.rglob("*") if p.is_file())
     font_dir = ctx.p("brand_values.font_dir")
     if font_dir and Path(font_dir).is_dir():
         assets += sorted(p for p in Path(font_dir).iterdir() if p.is_file())
@@ -139,9 +157,10 @@ def opaque_frames(ctx: Ctx) -> list[list]:
     return [[int(c["f0"]), int(c["f1"]), str(c["id"]), round(float(c.get("fade") or 0.35) * fps)] for c in doc.get("cards") or []]
 
 
-def _notice(ctx: Ctx, message: str, fix: str) -> None:
+def _notice(ctx: Ctx, message: str, fix: str, cards: list[dict]) -> None:
+    """Say that ``cards`` are left out, and where in the video the first of them would be."""
     log(f"WARNING: {message}; fix: {fix}")
-    ctx.events.notice("warning", message, fix=fix)
+    ctx.events.notice("warning", message, fix=fix, video_t=min(c["out0"] for c in cards))
 
 
 def _events(ctx: Ctx, considered: list[dict]) -> None:
@@ -159,9 +178,18 @@ def _events(ctx: Ctx, considered: list[dict]) -> None:
         ctx.events.progress(piece=k, pieces=len(considered))
 
 
+def card_box(band: Band | None) -> tuple[tuple[float, float, float, float], str | None]:
+    """The source card's box clear of the caption ``band`` and how it moved (`caption_band.clear_of`: up first, else
+    shrunk into the room above the band). With no room at all (a band near the top of the frame) it stays where it was
+    designed and qa gate ``caption_band`` reports it."""
+    box, how = clear_of(C.CARD_BOX, band, top=0.05, left=0.05, right=0.95, shrink=True)
+    return box or C.CARD_BOX, how
+
+
 @stage(
     "cards",
-    reads=["cards", "render.width", "render.height", "brand_values"],
+    edits=("cards",),
+    reads=["cards", "render.width", "render.height", "brand_values", *BAND_KEYS],
     inputs=_inputs,
     outputs=["work/cards.json"],
     engine="graphics",
@@ -211,12 +239,12 @@ def cards(ctx: Ctx) -> None:
         if len(kinds) > 1:
             detail = "supply at most one local HTML file or screenshot image"
             dropped.append(card | {"reason": detail})
-            _notice(ctx, f"cards: {C.safe_url(card['url'])} skipped ({detail})", "remove one local material path")
+            _notice(ctx, f"cards: {C.safe_url(card['url'])} skipped ({detail})", "remove one local material path", [card])
             continue
         if kinds and not Path(card[kinds[0]]).is_file():
             detail = f"supplied local {kinds[0][1:]} file was not found"
             dropped.append(card | {"reason": detail})
-            _notice(ctx, f"cards: {C.safe_url(card['url'])} skipped ({detail})", "check the supplied local source file")
+            _notice(ctx, f"cards: {C.safe_url(card['url'])} skipped ({detail})", "check the supplied local source file", [card])
             continue
         renderable.append(card)
     if not renderable:
@@ -227,9 +255,9 @@ def cards(ctx: Ctx) -> None:
     browser = browser_info() if needs_browser else None
     if browser is not None and (browser["playwright"] == "missing" or not browser["chromium_exists"]):
         missing = "Playwright is not installed" if browser["playwright"] == "missing" else "Chromium is not installed"
-        skipped = sum(not card.get("_screenshot") for card in renderable)
-        msg = f"cards: {missing}; {skipped} browser source card(s) skipped"
-        _notice(ctx, msg, INSTALL_FIX)
+        skipped = [card for card in renderable if not card.get("_screenshot")]
+        msg = f"cards: {missing}; {len(skipped)} browser source card(s) skipped"
+        _notice(ctx, msg, INSTALL_FIX, skipped)
         dropped.extend({**card, "reason": missing} for card in renderable if not card.get("_screenshot"))
         renderable = [card for card in renderable if card.get("_screenshot")]
     if not renderable:
@@ -239,12 +267,12 @@ def cards(ctx: Ctx) -> None:
             dropped=dropped,
             notice={"message": msg, "fix": INSTALL_FIX},
         )
-        raise StageFailed(msg, fix=INSTALL_FIX)
+        raise StageFailed(msg, fix=INSTALL_FIX, detail="The browser needed to create source cards is unavailable.")
     try:
         engine = ctx.engines.select("graphics")
     except EngineError as e:
         msg = f"cards: graphics engine unavailable; {len(renderable)} source card(s) skipped"
-        _notice(ctx, msg, e.fix or "rushes tools install hyperframes")
+        _notice(ctx, msg, e.fix or "rushes tools install hyperframes", renderable)
         _record(
             ctx,
             msg,
@@ -257,11 +285,17 @@ def cards(ctx: Ctx) -> None:
     errors = lint_template(template)
     if errors:
         raise StageFailed(
-            f"template {template} fails the lint: {'; '.join(errors[:5])}", kind="gate_failed", fix="fix the template"
+            f"template {template} fails the lint: {'; '.join(errors[:5])}",
+            kind="gate_failed",
+            fix="fix the template",
+            detail="Check the design selected for the source cards.",
         )
     spec = load_spec(template)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    box = C.CARD_BOX
+    band = reserved(ctx, "cards")  # the captions' fixed strip: the card moves up (or shrinks) out of it, never the captions
+    box, how = card_box(band)
+    if how:
+        moved(ctx, "source cards", how, C.CARD_BOX, box, band)
     bw, bh = max(2, round(box[2] * W / 2) * 2), max(2, round(box[3] * H / 2) * 2)
     brand = ctx.profile.section("brand_values")
     accent = str(ctx.p("cards.accent", "#e7c85b"))
@@ -273,6 +307,7 @@ def cards(ctx: Ctx) -> None:
     done = []
     browser_failure = None
     today = date.today().isoformat()
+    told: set[str] = set()
     for n, card in enumerate(renderable):
         try:
             capture_image = folder / f"capture-{n:04d}.png"
@@ -310,13 +345,22 @@ def cards(ctx: Ctx) -> None:
                 assets={"page.png": Path(capture["image"])},
             )
             result, _backend, scratch = engine.attempt(req, ctx)
+            if (msg := closed.warning("cards", getattr(result, "network_why", ""))) and msg not in told:
+                told.add(msg)
+                log(f"WARNING: {msg}")
+                ctx.events.notice("warning", msg, fix=closed.WARNING_FIX)
             clip = folder / f"card-{n:04d}.mov"
             shutil.copyfile(result.clip, clip)
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
             expected = card["f1"] - card["f0"]
             if count_frames(clip) != expected:
-                raise StageFailed(f"{clip.name}: source card clip is not {expected} frames", kind="gate_failed")
+                raise StageFailed(
+                    f"{clip.name}: source card clip is not {expected} frames",
+                    kind="gate_failed",
+                    detail="A processed clip no longer matches the length of the original.",
+                    reportable=True,
+                )
             overlay_id = f"source-card-{n:04d}"
             overlays.register(
                 ctx,
@@ -333,15 +377,18 @@ def cards(ctx: Ctx) -> None:
             done.append(
                 card
                 | {
+                    "box": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]},
                     "overlay": overlay_id,
                     "clip": str(clip),
                     "capture": str(capture["image"]),
                     "capture_kind": str(capture.get("kind") or "network"),
+                    **_made(card),
                     "capture_cached": bool(capture.get("cached")),
                     "metadata": capture.get("metadata") or {},
                     "source_caption": params["source_caption"],
                     "tilt_deg": float(params["tilt_deg"]),
                     "accent": accent,
+                    **closed.record(getattr(result, "network", ""), getattr(result, "network_why", "")),
                 }
             )
         except (EngineError, StageFailed):
@@ -363,10 +410,15 @@ def cards(ctx: Ctx) -> None:
                     if card.get("_html") or card.get("_screenshot")
                     else "check the URL and try again"
                 ),
+                [card],
             )
     _events(ctx, [c for c in p.considered if c.get("decision_id") in {d["id"] for d in done}])
     reason = None if done else "no source material could be captured and rendered"
     _record(ctx, reason, done, dropped, engine=engine.manifest.id, fps=fps)
     if browser_failure:
-        raise StageFailed(f"cards: browser unavailable: {browser_failure}", fix=INSTALL_FIX)
+        raise StageFailed(
+            f"cards: browser unavailable: {browser_failure}",
+            fix=INSTALL_FIX,
+            detail="The browser needed to create source cards is unavailable.",
+        )
     log(f"cards: {len(done)} placed, {len(dropped)} skipped")

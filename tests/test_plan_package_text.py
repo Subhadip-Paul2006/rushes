@@ -175,7 +175,7 @@ def _pkg_ctx(take, out, **values):
     return Ctx(take=take, outdir=out, profile=prof)
 
 
-def test_package_without_model_uses_a_transcript_phrase(sample_run, tmp_path, monkeypatch):
+def test_package_without_model_uses_a_transcript_title(sample_run, tmp_path, monkeypatch):
     take = tmp_path / "Project test"
     take.mkdir()
     ctx = _pkg_ctx(take, sample_run.out)
@@ -187,15 +187,13 @@ def test_package_without_model_uses_a_transcript_phrase(sample_run, tmp_path, mo
     copy = read_artifact(ctx.w("copy.json"), "copy")
     assert copy["title_source"]["tier"] == "rules" and copy["text_tier"]["tier"] == "rules"
     assert all("tier" in t for t in read_artifact(ctx.w("titles.json"), "titles"))
-    assert [d["message"] for d in seen] == ["video title", "thumbnail text"]
-    tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text")
-    assert all(len(tokens(t)) <= 4 and "Project" not in t for t in tt)
+    assert [d["message"] for d in seen] == ["video title"]
 
 
 def test_package_local_proposal_accepted_and_bad_titles_dropped(sample_run, tmp_path, fake):
     fake.replies = [json.dumps({
         "titles": ["A short sample take about this pipeline and its parts", "Watch what happens when the", "x <b>"],
-        "lead": "A short sample take. It shows the pipeline.", "tags": ["sample"], "thumb_text": ["Sample take", "of the"],
+        "lead": "A short sample take. It shows the pipeline.", "tags": ["sample"],
     })]  # fmt: skip
     take = tmp_path / "Project test"
     take.mkdir()
@@ -210,8 +208,99 @@ def test_package_local_proposal_accepted_and_bad_titles_dropped(sample_run, tmp_
     meta = read_artifact(ctx.o("meta.json"), "meta")
     assert meta["snippet"]["title"] == "A short sample take about this pipeline and its parts"
     assert copy["title_source"]["tier"] == "local"
-    tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text")  # "of the" dangles; "Sample take" repeats the title
-    assert "of the" not in tt and "Sample take" not in tt and copy["thumb_source"]["tier"] in ("rules", "none")
+
+
+def _said_ctx(sample_run, tmp_path, fake, text: str):
+    """Package on a copy of the sample run whose speech is ``text``."""
+    out = tmp_path / "run"
+    for name in ("edl", "words", "plan"):
+        (out / "work").mkdir(parents=True, exist_ok=True)
+        (out / "work" / f"{name}.json").write_text((sample_run.out / "work" / f"{name}.json").read_text())
+    (tmp_path / "Project test").mkdir()
+    ctx = _pkg_ctx(tmp_path / "Project test", out, **{"llm.base_url": fake.url, "llm.local_urls": []})
+    words = [{"w": w, "t0": round(i * 0.2, 2), "t1": round(i * 0.2 + 0.18, 2), "i": i} for i, w in enumerate(text.split())]
+    write_artifact(ctx.w("words.json"), "words", words)
+    return ctx
+
+
+def test_package_copy_carries_no_prompt_labels(sample_run, tmp_path, fake):
+    fake.replies = [json.dumps({
+        "titles": [{"angle": "plain", "title": "Plain: A short sample take about this pipeline and its parts"},
+                   {"angle": "curiosity", "title": "2. Curiosity: \"what a short sample take shows about the pipeline\""}],
+        "lead": "Description: A short sample take. It shows the pipeline.", "tags": ["#sample", "Tags: pipeline"], "names": [],
+    })]  # fmt: skip
+    ctx = _said_ctx(sample_run, tmp_path, fake, "This is a short sample take about the pipeline and its parts.")
+    package(ctx)
+    copy = read_artifact(ctx.w("copy.json"), "copy")
+    assert copy["titles"] == [
+        "A short sample take about this pipeline and its parts",
+        "What a short sample take shows about the pipeline",
+    ]
+    assert copy["lead"].startswith("A short sample take.") and copy["tags"] == ["sample", "pipeline"]
+    title = read_artifact(ctx.o("meta.json"), "meta")["snippet"]["title"]
+    assert title in copy["titles"]
+    from rushes.projects import video_title  # what the studio shows as the project's name
+
+    assert video_title(ctx.outdir) == title
+
+
+def test_package_drops_names_nobody_said(sample_run, tmp_path, fake):
+    fake.replies = [json.dumps({
+        "titles": [{"angle": "plain", "title": "A short sample take about the pipeline in Ottawa"},
+                   {"angle": "search", "title": "Sample take about the pipeline and its many parts"}],
+        "lead": "A short sample take. It was made in Ottawa.", "tags": ["ottawa", "sample take", "Pipeline"],
+        "names": ["Ottawa"],
+    })]  # fmt: skip
+    ctx = _said_ctx(sample_run, tmp_path, fake, "This is a short sample take about the pipeline and its parts.")
+    package(ctx)
+    meta = ctx.o("meta.json").read_text() + ctx.o("description.txt").read_text() + ctx.w("titles.json").read_text()
+    assert "ottawa" not in meta.lower()
+    copy = read_artifact(ctx.w("copy.json"), "copy")
+    assert copy["titles"] == ["Sample take about the pipeline and its many parts"]
+    assert copy["tags"] == ["sample take", "Pipeline"] and copy["unsaid_names"] == ["Ottawa"]
+
+
+def test_plan_titles_are_clean_and_only_name_what_was_said(tmp_path, fake):
+    fake.replies = [json.dumps({"topic": "Topic: how stations track temperature anomalies", "chapters": [
+        {"id": 0, "title": "1. Intro"}, {"id": 2, "title": "Chapter 2: Why stations disagree"},
+        {"id": 4, "title": "Stations in Ottawa"}]})]  # fmt: skip
+    ctx = _ctx(tmp_path, **{"llm.base_url": fake.url, "llm.local_urls": []})
+    _sentences(ctx)
+    plan(ctx)
+    p = read_artifact(ctx.w("plan.json"), "plan")
+    assert p["source"] == "llm" and p["topic"] == "How stations track temperature anomalies"
+    titles = [c["title"] for c in p["chapters"]]
+    assert titles[:2] == ["Intro", "Why stations disagree"]
+    assert "Ottawa" not in titles[2] and titles[2]
+
+
+def test_package_uses_one_model_pass_without_a_network_server(sample_run, tmp_path, monkeypatch):
+    """Exercise the package model pass without relying on a loopback socket."""
+    from rushes.llm import TierAnswer
+    from rushes.stages import package as package_mod
+
+    calls = []
+
+    def ask(_cfg, _system, _user, _schema, check, **kwargs):
+        calls.append(kwargs)
+        return TierAnswer(
+            {
+                "titles": ["Why production pipelines hide their slowest failures"],
+                "lead": "A practical pipeline walkthrough. It exposes expensive handoffs.",
+                "tags": ["pipeline"],
+            },
+            "local",
+            "test tier",
+        )
+
+    monkeypatch.setattr(package_mod, "ask_tiers", ask)
+    take = tmp_path / "take"
+    take.mkdir()
+    ctx = _pkg_ctx(take, sample_run.out)
+    package_mod.package(ctx)
+    copy = read_artifact(ctx.w("copy.json"), "copy")
+    assert copy["text_tier"]["tier"] == "local"
+    assert [item["label"] for item in calls] == ["package"]
 
 
 def test_package_endpoint_down_falls_back_without_delay(sample_run, tmp_path, monkeypatch):
@@ -224,14 +313,6 @@ def test_package_endpoint_down_falls_back_without_delay(sample_run, tmp_path, mo
     assert time.perf_counter() - t0 < 3.0
     copy = read_artifact(ctx.w("copy.json"), "copy")
     assert copy["text_tier"]["tier"] == "rules" and "endpoint down" in copy["text_tier"]["attempts"][0]["error"]
-
-
-def test_rules_thumb_text_complements_the_title():
-    from rushes.stages.package import rules_thumb_text
-
-    tt = rules_thumb_text(SENTS, 4, "Why NASA tracks temperature anomalies")
-    assert all(not {w.lower() for w in tokens(t)} & {"temperature", "anomalies"} and len(tokens(t)) <= 4 for t in tt)
-    assert rules_thumb_text(SENTS, 0, "") == []
 
 
 # ------------------------------------------------------------------------- topic-shift chapters (finding 49)
@@ -308,7 +389,8 @@ def test_profile_llm_reaches_the_planner_and_package(tmp_path, sample_run, monke
     f = FakeLLM(
         [
             json.dumps({"topic": "How stations track temperature anomalies", "chapters": [
-                {"id": 0, "title": "Intro"}, {"id": 2, "title": "Why stations disagree"}]}),
+                {"id": 0, "title": "Intro"}, {"id": 2, "title": "Why stations disagree"},
+                {"id": 4, "title": "Averaging the anomalies"}]}),
             json.dumps({"titles": ["How weather stations agree on global warming"], "lead": "A short sample take here.",
                         "tags": ["climate"]}),
         ],
@@ -342,3 +424,77 @@ def test_fallback_to_rules_says_why(tmp_path, monkeypatch):
     _sentences(ctx)
     plan(ctx)
     assert any("rules" in x and "endpoint down" in x for x in lines), lines
+
+
+# ------------------------------------------- a model proposal with too few chapters (every chapter would be dropped)
+def test_plan_reasks_a_proposal_with_fewer_chapters_than_published(tmp_path, fake):
+    """cut drops every chapter when fewer than ``plan.min_chapters`` remain (YouTube needs 3), which also removes the
+    chapter strip. A model that proposed two chapters for a take that holds three passed validation and the run lost
+    both; the proposal is now re-asked, and the repaired one with three chapters is used."""
+    two = {"topic": "How stations track temperature anomalies",
+           "chapters": [{"id": 0, "title": "Intro"}, {"id": 3, "title": "Why stations disagree"}]}  # fmt: skip
+    three = {**two, "chapters": [*two["chapters"], {"id": 5, "title": "Filling the record gaps"}]}
+    fake.replies = [json.dumps(two), json.dumps(three)]
+    ctx = _ctx(tmp_path, **{"llm.base_url": fake.url, "llm.local_urls": [], "plan.min_chapters": 3})
+    _sentences(ctx)
+    plan(ctx)
+    p = read_artifact(ctx.w("plan.json"), "plan")
+    assert len(fake.completions) == 2
+    assert "need at least 3" in fake.completions[1]["body"]["messages"][-1]["content"]
+    assert p["source"] == "llm" and [c["id"] for c in p["chapters"]] == [0, 3, 5]
+
+
+def test_plan_accepts_fewer_chapters_when_the_take_cannot_hold_more(tmp_path, fake):
+    """Only as many chapters as fit ``plan.chapter_min_gap`` apart are asked for: a short take is not re-asked."""
+    two = {"topic": "How stations track temperature anomalies",
+           "chapters": [{"id": 0, "title": "Intro"}, {"id": 2, "title": "Why stations disagree"}]}  # fmt: skip
+    fake.replies = [json.dumps(two)]
+    ctx = _ctx(tmp_path, **{"llm.base_url": fake.url, "llm.local_urls": [], "plan.min_chapters": 3})
+    _sentences(ctx, SENTS[:3], step=8.0)  # 24 s: two chapters 10 s apart fit, three do not
+    plan(ctx)
+    p = read_artifact(ctx.w("plan.json"), "plan")
+    assert len(fake.completions) == 1 and p["source"] == "llm" and len(p["chapters"]) == 2
+
+
+def test_plan_checks_chapter_gaps_on_the_compressed_output_timeline(tmp_path, monkeypatch):
+    """Source starts 20 s apart become 5 s apart after cuts; that three-chapter proposal must be repaired."""
+    from rushes.stages import plan as plan_mod
+
+    three = {
+        "chapters": [
+            {"id": 0, "title": "Intro"},
+            {"id": 1, "title": "Second point"},
+            {"id": 2, "title": "Final point"},
+        ]
+    }
+    one = {"chapters": [{"id": 0, "title": "Intro"}]}
+    checked = []
+
+    class Answer:
+        data = one
+        tier = "test"
+        why = "repaired"
+
+        def record(self):
+            return {"tier": self.tier, "why": self.why, "attempts": []}
+
+        def where(self):
+            return "test repair"
+
+    def ask(_profile, _system, _prompt, _schema, check, **_kwargs):
+        checked.extend(check(three))
+        assert check(one) == []
+        return Answer()
+
+    monkeypatch.setattr(plan_mod, "ask_tiers", ask)
+    ctx = _ctx(tmp_path, **{"plan.min_chapters": 3})
+    sents = _sentences(ctx, SENTS[:3], step=20.0)
+    for sent in sents:
+        sent["t1"] = sent["t0"] + 5.0
+    write_artifact(ctx.w("sentences.json"), "sentences", sents)
+
+    plan(ctx)
+
+    p = read_artifact(ctx.w("plan.json"), "plan")
+    assert any("at least 10 s apart" in error for error in checked)
+    assert p["source"] == "llm" and p["chapters"] == one["chapters"]

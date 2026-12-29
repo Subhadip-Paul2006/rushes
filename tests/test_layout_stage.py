@@ -81,13 +81,76 @@ def _run_layout(ctx) -> dict:  # noqa: ANN001
 
 
 def test_stage_is_registered_after_broll():
-    from rushes.pipeline import EDITS_KEY_EXCLUDED, LAYERS, STAGE_NAMES, load_stages
+    from rushes.pipeline import LAYERS, STAGE_NAMES, load_stages
 
-    assert LAYERS["layout"] == "picture" and "layout" in EDITS_KEY_EXCLUDED
+    assert LAYERS["layout"] == "picture"
+    assert [n for n, s in load_stages().items() if "layout" in s.edits] == ["layout"]  # a veto re-keys no other stage
     assert STAGE_NAMES.index("broll") < STAGE_NAMES.index("layout") < STAGE_NAMES.index("moves")
     assert STAGE_NAMES.index("layout") < STAGE_NAMES.index("camoverlay") < STAGE_NAMES.index("captions")
     st = load_stages()["layout"]
     assert "layout" in st.reads and st.outputs == ["work/layout.json"]
+
+
+def test_face_clip_reads_picture_offset_at_the_exact_output_frame(tmp_path):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import cam_sources
+    from rushes.timeline import Piece
+
+    fps = 30.0
+    p = Piece("main", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    source = cam_sources(
+        [(p, tmp_path / "cam.mkv", 0.5)],
+        95,
+        100,
+        fps,
+        tmp_path / "cam.mkv",
+        0.5,
+        SimpleNamespace(matrix="bt709", src_range="tv"),
+    )[0]
+    # output frame N reads round((src0 + audio offset + video delay) * fps) + N - piece f0
+    assert source["f0"] == round((p.src0 + 0.5) * fps) + 95 - p.f0 == 80
+
+
+def test_face_clip_sources_carry_delay_aware_padding_and_processed_baseline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import cam_sources
+    from rushes.timeline import TAIL_CLONE, Piece
+
+    fps = 30.0
+    p = Piece("cam", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    args = ([(p, tmp_path / "cam.mkv", 0.5)], 95, 100, fps, tmp_path / "cam.mkv", 0.5)
+    col = SimpleNamespace(matrix="bt709", src_range="tv")
+    raw = cam_sources(*args, col, tail_clone=8)[0]
+    assert raw["tail_clone"] == 8
+
+    processed = tmp_path / "skin.mkv"
+    monkeypatch.setattr("rushes.stages.skin.skinned_piece", lambda *_a: processed)
+    done = cam_sources(*args, col, tail_clone=8, ctx=SimpleNamespace(), prefer="skin")[0]
+    assert done["path"] == str(processed) and done["tail_clone"] == TAIL_CLONE
+
+
+def test_face_clip_renderer_uses_each_sources_tail_padding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import render_face
+    from rushes.util import filter_script_flag
+
+    seen = {}
+
+    def ffmpeg(cmd):
+        script = Path(cmd[cmd.index(filter_script_flag()) + 1])  # -/filter_complex on FFmpeg 7+
+        seen["graph"] = script.read_text()
+        Path(cmd[-1]).touch()
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("rushes.stages.layout.ff.ffmpeg", ffmpeg)
+    monkeypatch.setattr("rushes.stages.layout.count_frames", lambda _path: 3)
+    col = SimpleNamespace(tag=lambda: "colorspace=all=bt709", args=lambda: [])
+    sources = [{"path": "cam.mkv", "f0": 10, "frames": 3, "tail_clone": 8}]
+    render_face(sources, (0, 0, 16, 9), (16, 9), 30.0, col, tmp_path / "face.mkv")
+    assert "tpad=stop_mode=clone:stop=8" in seen["graph"]
 
 
 def test_profiles_off_in_base_and_on_in_screen_tutorial():
@@ -220,6 +283,28 @@ def _morph_across_intro_gap(ctx, gap_frames, a, z, direction):  # noqa: ANN001
 
 
 @ffmpeg_only
+def test_camoverlay_morph_sources_carry_raw_tail_and_processed_baseline(ctx_factory, tmp_path, monkeypatch):
+    from rushes.stages.camoverlay import _morphs
+    from rushes.timeline import TAIL_CLONE, load_pieces
+
+    ctx, _ = _ctx(ctx_factory, tmp_path)
+    placed = load_pieces(ctx, "cam")
+    beat = {"id": "layout:tail", "f0": 0, "f1": 3, "transition_frames": [3, 0]}
+    lay = {"crop": [0, 0, 320, 180], "cam_size": [320, 180]}
+    runs = []
+    monkeypatch.setattr("rushes.picture.camoverlay.render_morph", lambda run, _dst: runs.append(run))
+    _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"), tail_clone=8)
+    assert runs[0]["sources"][0]["tail_clone"] == 8
+
+    processed = tmp_path / "skin.mkv"
+    monkeypatch.setattr("rushes.stages.skin.skinned_piece", lambda *_a: processed)
+    runs.clear()
+    _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"), tail_clone=8)
+    assert runs[0]["sources"][0]["path"] == str(processed)
+    assert runs[0]["sources"][0]["tail_clone"] == TAIL_CLONE
+
+
+@ffmpeg_only
 def test_camoverlay_pads_a_two_frame_morph_over_a_one_frame_intro(ctx_factory, tmp_path):
     ctx, _ = _ctx(ctx_factory, tmp_path)
     [got] = _morph_across_intro_gap(ctx, 1, 29, 31, "in")
@@ -321,3 +406,32 @@ def test_no_beat_where_the_presenter_left_the_camera(ctx_factory, tmp_path):
     assert doc["appearances"]
     assert all(a["out1"] <= 12.0 + 1.0 for a in doc["appearances"]), [(a["out0"], a["out1"]) for a in doc["appearances"]]
     assert any(d.get("dropped") == "no face in the camera" for d in doc["dropped"])
+
+
+@ffmpeg_only
+def test_camera_blurs_before_face_and_card_crops(ctx_factory, tmp_path, monkeypatch):
+    from rushes.artifacts import write_artifact
+    from rushes.picture import camoverlay as cards
+    from rushes.stages.camoverlay import camoverlay
+
+    ctx, _ = _ctx(ctx_factory, tmp_path, **{"camoverlay.enabled": True, "camoverlay.corner": "bottom-left"})
+    box = dict(rush="cam", t0=0.0, t1=SECS, x=0.0, y=0.0, w=1.0, h=1.0)
+    write_artifact(ctx.w("redact.json"), "redact", {"boxes": [box]})
+    doc = _run_layout(ctx)
+    clip = doc["appearances"][0]["clip"]
+    raw = subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-i", clip, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    )
+    frames = [np.frombuffer(raw, np.uint8).reshape(360, 640, 3)]
+
+    def capture(run, cfg, dst):
+        src = dict(run["sources"][0], frames=1)
+        frames.extend(cards._decode(src, run["crop"], (320, 180), FPS, "rgb24"))
+        dst.touch()
+
+    monkeypatch.setattr(cards, "render_run", capture)
+    ctx.stage = "camoverlay"
+    camoverlay(ctx)
+    assert len(frames) > 1
+    # Sharp vertical SMPTE bar edges disappear on both pictures.
+    assert all(np.abs(np.diff(frame.astype(int), axis=1)).max() < 40 for frame in frames)

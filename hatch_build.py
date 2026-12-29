@@ -31,7 +31,7 @@ def npm_cache_dir() -> Path | None:
 def _npm(npm: str, args: list[str], ui: Path, cache: Path | None) -> None:
     """Run one npm step in ``ui`` (output streams through; stderr kept for the error), with the private cache."""
     cmd = [npm, *args] + (["--cache", str(cache)] if cache is not None else [])
-    r = subprocess.run(cmd, cwd=ui, stderr=subprocess.PIPE, text=True, errors="replace")
+    r = subprocess.run(cmd, cwd=ui, stderr=subprocess.PIPE, text=True, errors="replace", encoding="utf-8")
     sys.stderr.write(r.stderr or "")
     if r.returncode == 0:
         return
@@ -58,7 +58,10 @@ def ui_dist(root: Path, *, prebuilt: bool, npm: str | None) -> Path | None:
         return None
     if not prebuilt:
         if not npm:
-            raise RuntimeError("building the rushes wheel needs Node.js/npm for the web UI (ui/); install Node >= 22")
+            raise RuntimeError(
+                "Building the Rushes studio needs Node.js and npm. Install Node.js 22.12 or newer with npm, "
+                "open a new terminal and retry. The published wheel includes the studio pages."
+            )
         cache = npm_cache_dir()
         _npm(npm, ["ci", "--ignore-scripts"], ui, cache)
         _npm(npm, ["run", "build"], ui, cache)
@@ -74,6 +77,7 @@ class UIBuildHook(BuildHookInterface):
     def initialize(self, version: str, build_data: dict) -> None:
         if self.target_name != "wheel" or version == "editable":
             return
-        dist = ui_dist(Path(self.root), prebuilt=os.environ.get("RUSHES_UI_PREBUILT") == "1", npm=shutil.which("npm"))
+        npm = shutil.which("node") and shutil.which("npm")
+        dist = ui_dist(Path(self.root), prebuilt=os.environ.get("RUSHES_UI_PREBUILT") == "1", npm=npm)
         if dist is not None:
             build_data["force_include"][str(dist)] = "rushes/data/ui"

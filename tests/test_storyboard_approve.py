@@ -1,0 +1,264 @@
+"""Nothing heavy starts before the storyboard is approved, whoever starts it, and a run nobody asks about is as before (#849)."""
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from rushes import origin, pipeline
+from rushes.cli import main
+from rushes.contract import RushesError
+from rushes.events import check_sequence
+from rushes.pipeline import STAGE_NAMES, Ctx, cache_key, load_stages, load_state
+from rushes.profiles import load
+from rushes.storyboard import approve
+
+from .conftest import SAMPLE_ARGS, SAMPLE_SET
+
+HEAVY = [s for s in STAGE_NAMES if s not in approve.LIGHT]
+PROF = "talking-head"
+
+
+def ctx_of(run, *sets, name=PROF):
+    return Ctx(take=run.take, outdir=run.out, profile=load(name, hardware="cpu", overrides=[*SAMPLE_SET, *sets]))
+
+
+def go(run, capsys, *args, ask="ask"):
+    sets = ["--set", f"review.storyboard={ask}"] if ask else []
+    capsys.readouterr()
+    with origin.acting(origin.PERSON):  # somebody at a terminal, unless the test says it is an agent session
+        rc = main(["run", str(run.take), *SAMPLE_ARGS, *sets, "--out", str(run.out), "--json", *args])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def board(run, capsys):
+    assert main(["storyboard", "make", str(run.take), *SAMPLE_ARGS, "--out", str(run.out), "--sketch", "--json"]) == 0
+    capsys.readouterr()
+
+
+def approve_cli(run, action="approve"):
+    return main(["storyboard", action, str(run.take), "--profile", PROF, "--out", str(run.out), "--json"])
+
+
+def edit(run, entry, to, op):
+    from rushes import edit_log
+
+    row = {"schema": edit_log.SCHEMA, "op": op, "by": "person", "at": "2026-01-01T00:00:00Z", "set": [{"entry": entry, "to": to}]}
+    edit_log.record(run.take, [row], lambda *_: None)
+
+
+def keys(ctx):
+    return {n: cache_key(ctx, st) for n, st in load_stages().items()}
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """The steps whose work really started."""
+    seen = []
+    stages = load_stages()
+
+    def spy(name, fn):
+        return lambda ctx: (seen.append(name), fn(ctx))[1]
+
+    for n, st in stages.items():
+        monkeypatch.setattr(st, "fn", spy(n, st.fn))
+    return seen
+
+
+def test_off_changes_nothing(sample_run, capsys, started):
+    files = {p: p.stat().st_mtime_ns for p in sample_run.out.rglob("*") if p.is_file() and "work" not in p.parts[-1]}
+    was = keys(ctx_of(sample_run))
+    rc, doc = go(sample_run, capsys, ask=None)
+    assert rc == 0 and started == [], doc
+    rc, doc = go(sample_run, capsys, ask="off")
+    assert rc == 0 and started == [], doc
+    assert keys(ctx_of(sample_run)) == was == keys(ctx_of(sample_run, "review.storyboard=ask"))
+    assert not (sample_run.out / approve.FILE).exists() and not (sample_run.out / "work/pins").exists()
+    assert not (sample_run.take / "_rushes" / approve.MODES_FILE).exists()
+    master = sample_run.out / "out/master.mp4"
+    assert master.stat().st_mtime_ns == files[master]
+
+
+@pytest.mark.parametrize("args", [[], ["--force"], ["--from", "cut"], ["--only", "render"], ["--only", "matte", "captions"]])
+def test_only_light_steps_run_before_approval(sample_run, capsys, started, args):
+    board(sample_run, capsys)
+    rc, doc = go(sample_run, capsys, *args)
+    assert rc != 0 and set(started) <= set(approve.LIGHT)
+    err = doc["error"]
+    assert err["kind"] == "gate_failed" and "waiting for your approval" in err["message"]
+    assert "rushes storyboard approve" in err["fix"]
+    evs = [json.loads(x) for x in (sample_run.out / "work/events.ndjson").read_text().splitlines()]
+    assert check_sequence(evs) == [] and not [e for e in evs if e["type"] == "error"]
+    assert evs[-1]["waits_for"] == doc["data"]["waits_for"] == "storyboard" and evs[-1]["failed"] is None
+    assert approve_cli(sample_run) == 0
+    rc, doc = go(sample_run, capsys, "--only", "cut")
+    assert rc == 0, doc
+
+
+def test_a_waiting_run_plans_no_step_it_may_not_start(sample_run, capsys, started):
+    board(sample_run, capsys)
+    go(sample_run, capsys)
+    plan = json.loads((sample_run.out / "work/schedule.json").read_text())["plan"]
+    assert plan["steps"] and set(plan["steps"]) <= set(approve.LIGHT), "no time or device is promised for a held step"
+
+
+def test_without_a_storyboard_the_next_step_is_to_make_one(sample_run, capsys, started):
+    rc, doc = go(sample_run, capsys)
+    assert rc != 0 and not set(started) & set(HEAVY)
+    assert "rushes storyboard make" in doc["error"]["fix"]
+
+
+def test_a_step_added_later_waits_by_itself(sample_run, capsys):
+    board(sample_run, capsys)
+    ctx = ctx_of(sample_run, "review.storyboard=ask")
+    ctx._shared["storyboard"] = approve.open_run(ctx)
+    ran = []
+    later = pipeline.Stage(name="hologram", fn=lambda c: ran.append(1), reads=[], inputs=[], outputs=[], summary="")
+    assert pipeline.run_stage(ctx, later) is False and not ran
+    assert load_state(ctx)["stages"]["hologram"]["status"] == "held"
+
+
+def test_a_held_step_that_was_finished_is_not_done_again(sample_run, capsys, started):
+    board(sample_run, capsys)
+    assert go(sample_run, capsys)[0] != 0
+    assert approve_cli(sample_run) == 0
+    approve.withdraw(sample_run.out)
+    started.clear()
+    rc, doc = go(sample_run, capsys, ask="off")
+    assert rc == 0 and started == [], doc
+
+
+def test_what_was_asked_for_stays_for_a_run_that_says_nothing(sample_run, capsys, started):
+    board(sample_run, capsys)
+    assert go(sample_run, capsys)[0] != 0
+    assert go(sample_run, capsys, ask=None)[0] != 0  # a plain run
+    assert not set(started) & set(HEAVY)
+    assert go(sample_run, capsys, ask="off")[0] == 0  # said by a person on the command line
+    assert go(sample_run, capsys, ask=None)[0] == 0
+
+
+def test_the_draft_waits_too(sample_run, capsys, started):
+    board(sample_run, capsys)
+    capsys.readouterr()
+    args = ["--set", "review.storyboard=ask", "--out", str(sample_run.out), "--tier", "draft", "--json"]
+    assert main(["run", str(sample_run.take), *SAMPLE_ARGS, *args]) != 0
+    assert "waiting for your approval" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert not set(started) & set(HEAVY)
+
+
+def test_an_agent_cannot_approve_a_persons_storyboard(sample_run, capsys, monkeypatch):
+    from rushes.setkeys import is_safe_set_key
+
+    board(sample_run, capsys)
+    monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    seen = ["--seen", "00000000"]
+    where = [str(sample_run.take), "--profile", PROF, "--out", str(sample_run.out), "--json"]
+    assert main(["storyboard", "approve", *where, *seen]) != 0
+    assert "this project is the person's" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert approve_cli(sample_run, "withdraw") != 0
+    assert not (sample_run.out / approve.FILE).exists()
+    assert not is_safe_set_key("review.storyboard")
+
+
+def test_an_agents_run_waits_as_well(sample_run):
+    from rushes.agent.tools import call_tool
+
+    take = sample_run.take
+    run = take / "_rushes" / PROF
+    run.parent.mkdir(exist_ok=True)
+    shutil.copytree(sample_run.out, run)
+    approve.remember(take, PROF, "ask")
+    try:
+        got = json.dumps(call_tool("rushes_run_stage", {"take": str(take), "profile": PROF, "stage": "cut"}, root=take.parent))
+    except RushesError as e:
+        got = str(e)
+    assert "waiting for your approval" in got or "no storyboard yet" in got, got
+    assert load_state(Ctx(take=take, outdir=run, profile=load(PROF, hardware="cpu")))["stages"]["cut"]["status"] == "held"
+
+
+def test_auto_approves_by_the_profile_and_goes_on(sample_run, capsys, started):
+    board(sample_run, capsys)
+    rc, doc = go(sample_run, capsys, "--to", "cut", ask="auto")
+    assert rc == 0, doc
+    got = approve.load(sample_run.out)
+    assert got["by"] == "profile" and got["parts"]
+
+
+def test_one_changed_part_keeps_the_other_approvals(sample_run, capsys):
+    board(sample_run, capsys)
+    assert approve_cli(sample_run) == 0
+    first = approve.load(sample_run.out)
+    assert len(first["parts"]) >= 2
+    a = first["parts"][0]
+    t1 = next(w[2] for w in a["words"][1:] if w[2] - a["t0"] > 0.6)
+    edit(sample_run, f"beats/{a['id']}/end", {"t1": t1}, "one")
+    rc, doc = go(sample_run, capsys, "--to", "cut")
+    assert rc != 0
+    message = doc["error"]["message"]
+    assert "part 1" in message and "part 2" not in message
+    assert approve_cli(sample_run) == 0
+    second = approve.load(sample_run.out)
+    assert second["parts"][0]["rev"] != a["rev"]
+    assert [p["approved"] for p in second["parts"][1:]] == [p["approved"] for p in first["parts"][1:]]
+
+
+def test_what_was_not_seen_is_not_approved(sample_run, capsys):
+    board(sample_run, capsys)
+    with pytest.raises(RushesError, match="changed since you looked"):
+        approve.approve(sample_run.take, sample_run.out, PROF, seen="00000000")
+    assert not (sample_run.out / approve.FILE).exists()
+
+
+def test_the_words_of_a_change():
+    rows = [
+        {"id": "a", "n": 4, "title": "We measured it", "what": "changed"},
+        {"id": "b", "n": 7, "title": "The end", "what": "removed"},
+        {"id": "", "n": 0, "title": "the music", "what": "changed"},
+        {"id": "c", "n": 8, "title": "X", "what": "added"},
+    ]
+    assert approve.name_changes(rows) == 'part 4 ("We measured it"), part 7 ("The end") was removed, the music and 1 more'
+
+
+def test_steps_wait_for_all_light_ones(sample_run, capsys):
+    """The answer comes once, after every light step of the run: words that change are never judged half way."""
+    board(sample_run, capsys)
+    go(sample_run, capsys)
+    deps = json.loads((sample_run.out / "work/schedule.json").read_text())["deps"]
+    assert all(set(approve.LIGHT) <= set(deps[n]) for n in HEAVY)
+    assert not any(set(deps[n]) & set(HEAVY) for n in approve.LIGHT)
+    assert Path(sample_run.out / "work/schedule.json").is_file()
+
+
+@pytest.mark.parametrize("value", ["off", "auto"])
+@pytest.mark.parametrize("who", ["an agent session", "a program", "the studio", "a person"])
+def test_only_the_person_takes_back_the_question(tmp_path, monkeypatch, capsys, who, value):
+    """`rushes run --set review.storyboard=...` after a person asked to see the storyboard first (#1119)."""
+    from rushes.lease import STUDIO_ENV
+
+    approve.remember(tmp_path, PROF, "ask")
+    monkeypatch.setattr("rushes.util.QUIET", False)  # a --json command before this one leaves it on
+    monkeypatch.delenv(STUDIO_ENV, raising=False)
+    monkeypatch.setattr("sys.stdin", None)  # no terminal, as in every command a program runs
+    if who == "an agent session":
+        monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    elif who == "the studio":
+        monkeypatch.setenv(STUDIO_ENV, "1")
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "_rushes" / PROF, profile=load(PROF, overrides=[f"review.storyboard={value}"]))
+    with origin.acting(origin.PERSON) if who == "a person" else origin.acting(None):
+        gate = approve.open_run(ctx)
+    if who in ("the studio", "a person"):
+        assert approve.asked_by_person(tmp_path, PROF) == (None if value == "off" else "auto")
+        assert (gate.mode if gate else "off") == value
+        return
+    assert approve.asked_by_person(tmp_path, PROF) == "ask" and gate.mode == "ask" and gate.closed
+    said = capsys.readouterr()
+    if ctx.profile.source["review.storyboard"] == "--set":  # an agent that asks for what the style says anyway said nothing
+        assert "only they can change that" in said.out + said.err
+
+
+def test_what_nobody_asked_is_set_as_before(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.stdin", None)
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "_rushes" / PROF, profile=load(PROF, overrides=["review.storyboard=auto"]))
+    assert approve.mode_of(ctx) == "auto" and approve.open_run(ctx).mode == "auto"
+    assert approve.asked_by_person(tmp_path, PROF) == "auto"

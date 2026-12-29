@@ -94,6 +94,23 @@ def test_cold_worker_that_answers_inside_window_is_planned_without_fallback(ctx_
     assert client.blocked_engines == {}
 
 
+def test_worker_on_an_old_wheel_plans_local_with_the_reason(ctx_factory, monkeypatch):
+    """A worker whose engine version differs (an older wheel) is not used: the plan says so and why, in run_start."""
+    builtin_ports()
+    engine = PORTS["matte"].engines()["matte/birefnet"]
+    monkeypatch.setattr(engine, "_probe", lambda backend: backend == "cpu")
+    monkeypatch.setattr("rushes.models.model_path", lambda model: Path(f"/{model}"))
+    answer = _health(engine, models=["birefnet-general-lite"])
+    answer["engines"][engine.manifest.id]["version"] = "old-wheel"
+    _fake_client(monkeypatch, engine, [answer], [0.0])
+    ctx = _matte_ctx(ctx_factory, **{"hardware.accel": "auto"})
+
+    plan = preflight_plan(ctx, {"matte": _matte_stage()}, ["matte"])["matte"]
+
+    assert plan["backend"] == "cpu" and plan["decision"] == "local_remote_version_mismatch"
+    assert "old-wheel" in plan["remote_reason"] and "update the worker" in plan["remote_reason"]
+
+
 def test_worker_missing_resolved_model_plans_local_and_doctor_explains_fix(ctx_factory, monkeypatch):
     from rushes import hardware
     from rushes.engines.remote import RemoteStatus
@@ -151,6 +168,9 @@ def test_missing_auto_model_fails_in_preflight_with_exact_command(ctx_factory, m
     assert "preflight" in rec["error"] and rec["secs"] == 0.0
     events = [json.loads(line) for line in ctx.w("events.ndjson").read_text().splitlines()]
     assert [event["type"] for event in events] == ["run_start", "run_end"]
+    assert events[-1]["message"] == rec["error"]
+    for key in ("kind", "title", "detail", "fix"):
+        assert events[-1][key] == rec[key]
     assert events[0]["stage_plan"]["matte"]["model"] == "birefnet-general-lite"
     scheduled = load_schedule(ctx.outdir)["stages"]["matte"]
     assert scheduled["state"] == "failed" and scheduled["model"] == "birefnet-general-lite"

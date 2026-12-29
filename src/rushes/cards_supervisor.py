@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import json
 import os
 import signal
@@ -12,33 +11,14 @@ import sys
 import time
 from pathlib import Path
 
-_CLONE_NEWUSER = 0x10000000
-_CLONE_NEWNET = 0x40000000
+from .closed import unshare_network as _isolate_browser_network
+
 _NETWORK_NAMESPACE_WARNING = "network namespace unavailable; using the closed-loopback proxy fallback"
 
 
 def _become_child_subreaper() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-
-
-def _isolate_browser_network() -> None:
-    """Enter a fresh user-owned network namespace containing only loopback."""
-    flags = _CLONE_NEWUSER | _CLONE_NEWNET
-    unshare = getattr(os, "unshare", None)
-    if callable(unshare):
-        unshare(flags)
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    try:
-        libc_unshare = libc.unshare
-    except AttributeError:
-        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from None
-    libc_unshare.argtypes = [ctypes.c_int]
-    libc_unshare.restype = ctypes.c_int
-    if libc_unshare(flags) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
 
@@ -55,7 +35,8 @@ def _write_namespace_failure(path: Path) -> None:
                 "error": NETWORK_CAPTURE_NAMESPACE_ERROR,
                 "playwright_error": False,
             }
-        )
+        ),
+        encoding="utf-8",
     )
     temporary.replace(path)
 
@@ -68,7 +49,9 @@ def _descendants() -> set[int]:
         parent = pending.pop()
         try:
             child_files = (Path("/proc") / str(parent) / "task").glob("*/children")
-            children = {int(pid) for child_file in child_files for pid in child_file.read_text().split() if pid.isdigit()}
+            children = {
+                int(pid) for child_file in child_files for pid in child_file.read_text(encoding="utf-8").split() if pid.isdigit()
+            }
         except OSError:
             continue
         new = children - found - {root}
@@ -98,7 +81,7 @@ def _kill_and_reap_descendants() -> None:
 def main() -> int:
     _become_child_subreaper()
     try:
-        request = json.loads(Path(sys.argv[1]).read_text())
+        request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         request = {}
     local_operation = request.get("operation") in ("info", "capture_local")
@@ -125,7 +108,7 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, stop)
     worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned worker module
-        [sys.executable, "-m", "rushes.cards_browser", *sys.argv[1:]],
+        [sys.executable, "-P", "-m", "rushes.cards_browser", *sys.argv[1:]],
         stdin=None,
         stdout=None,
         stderr=None,
