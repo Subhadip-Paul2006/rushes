@@ -168,10 +168,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=OUT)
     ap.add_argument("--stdout", action="store_true", help="print instead of writing the file")
     ap.add_argument("--update-issue", action="store_true", help=f'refresh the "{ISSUE_TITLE}" issue (needs a token)')
+    ap.add_argument("--github-output", type=Path, help="append refreshed=true/false for the tracking workflow")
     args = ap.parse_args(argv)
     if not args.repo:
         ap.error("no --repo and no GitHub origin remote")
+    if args.github_output and not args.update_issue:
+        ap.error("--github-output needs --update-issue")
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if args.update_issue:
+        if not token:
+            print("gen_todo: --update-issue needs GITHUB_TOKEN", file=sys.stderr)
+            return 1
+        try:
+            metadata = api(f"/repos/{args.repo}", token)
+        except urllib.error.URLError as exc:
+            print(f"gen_todo: could not read repository settings: {exc}", file=sys.stderr)
+            return 1
+        enabled = metadata.get("has_issues") if isinstance(metadata, dict) else None
+        if enabled is False:
+            # The issue list of a fork with Issues disabled is not the upstream backlog. Keep its tracked docs intact;
+            # inform the workflow not to regenerate the roadmap or propose a generated-docs PR either.
+            print("gen_todo: Issues disabled; skipping the tracking refresh", file=sys.stderr)
+            if args.github_output:
+                with args.github_output.open("a", encoding="utf-8") as output:
+                    output.write("refreshed=false\n")
+            return 0
+        if enabled is not True:
+            print("gen_todo: repository metadata has no boolean has_issues", file=sys.stderr)
+            return 1
     try:
         items = fetch_open(args.repo, token)
     except urllib.error.URLError as exc:
@@ -184,10 +208,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         args.out.write_text(text, encoding="utf-8")
     if args.update_issue:
-        if not token:
-            print("gen_todo: --update-issue needs GITHUB_TOKEN", file=sys.stderr)
-            return 1
         update_issue(args.repo, token, text)
+        if args.github_output:
+            with args.github_output.open("a", encoding="utf-8") as output:
+                output.write("refreshed=true\n")
     return 0
 
 
